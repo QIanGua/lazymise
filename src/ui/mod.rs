@@ -978,6 +978,10 @@ mod tests {
             },
             Overlay::JumpHints { prefix: None },
             Overlay::JumpHints { prefix: Some('m') },
+            Overlay::UsageStats {
+                scope: crate::app::state::StatsScope::Global,
+                scroll: 0,
+            },
         ];
 
         for ov in overlays {

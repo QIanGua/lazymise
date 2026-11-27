@@ -12,7 +12,7 @@ use crate::app::reducer::{
 };
 use crate::app::state::{
     AppState, ArgFieldKind, ConfirmAction, GenerateKind, JumpHint, JumpTarget, Overlay,
-    RegistryStep, TextInput,
+    RegistryStep, StatsScope, TextInput,
 };
 use crate::mise::loader::MiseLoader;
 use crate::model::env::EnvRow;
@@ -273,6 +273,76 @@ pub fn handle_overlay_key(
                 }
             }
             _ => {}
+        },
+        Overlay::UsageStats {
+            mut scope,
+            mut scroll,
+        } => match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {}
+            KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+                scope = scope.next();
+                scroll = 0;
+                state.overlay = Overlay::UsageStats { scope, scroll };
+            }
+            KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
+                scope = scope.prev();
+                scroll = 0;
+                state.overlay = Overlay::UsageStats { scope, scroll };
+            }
+            KeyCode::Char('1') => {
+                state.overlay = Overlay::UsageStats {
+                    scope: StatsScope::Global,
+                    scroll: 0,
+                };
+            }
+            KeyCode::Char('2') => {
+                state.overlay = Overlay::UsageStats {
+                    scope: StatsScope::CurrentProject,
+                    scroll: 0,
+                };
+            }
+            KeyCode::Char('3') => {
+                state.overlay = Overlay::UsageStats {
+                    scope: StatsScope::Projects,
+                    scroll: 0,
+                };
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                scroll = scroll.saturating_add(1);
+                state.overlay = Overlay::UsageStats { scope, scroll };
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                scroll = scroll.saturating_sub(1);
+                state.overlay = Overlay::UsageStats { scope, scroll };
+            }
+            KeyCode::PageDown => {
+                scroll = scroll.saturating_add(8);
+                state.overlay = Overlay::UsageStats { scope, scroll };
+            }
+            KeyCode::PageUp => {
+                scroll = scroll.saturating_sub(8);
+                state.overlay = Overlay::UsageStats { scope, scroll };
+            }
+            KeyCode::Char('c') => {
+                let current_only = scope == StatsScope::CurrentProject;
+                match state.stats.reset_scope(current_only) {
+                    Ok(()) => {
+                        let msg = if current_only {
+                            "Cleared usage stats for current project"
+                        } else {
+                            "Cleared all usage stats"
+                        };
+                        state.push_toast(ToastLevel::Info, msg);
+                    }
+                    Err(e) => {
+                        state.push_toast(ToastLevel::Error, format!("Reset stats failed: {e}"));
+                    }
+                }
+                state.overlay = Overlay::UsageStats { scope, scroll: 0 };
+            }
+            _ => {
+                state.overlay = Overlay::UsageStats { scope, scroll };
+            }
         },
         Overlay::Help {
             mut query,

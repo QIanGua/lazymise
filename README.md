@@ -96,6 +96,7 @@ lazymise -E dev                   # Start with MISE_ENV=dev (long flag: --env)
 lazymise -E dev,local -t tools    # Start with combined profile on the Tools panel
 lazymise --tab config             # Start on Config & Health (legacy alias: --tab templates)
 lazymise --tab jobs               # Start focused on Command Log & Jobs
+lazymise stats                    # View global & per-project usage frequency report (--cwd, --project <DIR>, --json, --reset)
 ```
 
 | Flag | Values / Default | Description |

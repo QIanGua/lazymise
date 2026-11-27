@@ -96,6 +96,7 @@ lazymise -E dev                   # 以 MISE_ENV=dev 启动（长选项：--env�
 lazymise -E dev,local -t tools    # 以组合配置档启动并直接聚焦 Tools 面板
 lazymise --tab config             # 启动后聚焦 Config & Health（兼容旧别名：--tab templates）
 lazymise --tab jobs               # 启动后聚焦 Command Log & Jobs
+lazymise stats                    # 查看全局与按项目维度的功能使用频次统计（支持 --cwd、--project <DIR>、--json、--reset）
 ```
 
 | 参数 | 可选值 / 默认值 | 说明 |

@@ -999,6 +999,40 @@ fn e2e_streamlined_modals_template_scaffold_args_env_profile_registry_and_filter
     app.handle_event(key(KeyCode::Char('g')));
     assert!(matches!(app.state.overlay, Overlay::None));
     assert_eq!(app.state.list_states.tools.selected(), Some(20));
+
+    // 9. Usage Stats modal via Command Palette (`:` -> "Usage Stats") with Global / Project / Projects scopes
+    app.handle_event(key(KeyCode::Char(':')));
+    send_str(&mut app, "Usage Stats");
+    app.handle_event(key(KeyCode::Enter));
+    assert!(matches!(app.state.overlay, Overlay::UsageStats { .. }));
+    let stats_global = render_frame(&mut app, 140, 40);
+    assert!(stats_global.contains("Usage Frequency Stats"));
+    assert!(stats_global.contains("TOP MISE FEATURES"));
+    assert!(stats_global.contains("TOP UI WORKFLOWS"));
+    // Switch to CurrentProject (`2`) and Projects (`3`)
+    app.handle_event(key(KeyCode::Char('2')));
+    let stats_proj = render_frame(&mut app, 140, 40);
+    assert!(stats_proj.contains("Project:"));
+    app.handle_event(key(KeyCode::Char('3')));
+    let stats_all_proj = render_frame(&mut app, 140, 40);
+    assert!(stats_all_proj.contains("PROJECTS BY ACTIVITY"));
+    // `c` resets global stats cleanly
+    app.handle_event(key(KeyCode::Char('1')));
+    app.handle_event(key(KeyCode::Char('c')));
+    assert_eq!(app.state.stats.effective_store().global.total_events, 0);
+    app.handle_event(key(KeyCode::Esc));
+
+    // 10. CLI `lazymise stats` subcommand parsing
+    let stats_cli = Cli::try_parse_from(["lazymise", "stats", "--cwd", "--json", "-n", "5"]).unwrap();
+    assert!(matches!(
+        stats_cli.command,
+        Some(lazymise::cli::Command::Stats {
+            cwd: true,
+            json: true,
+            top: 5,
+            ..
+        })
+    ));
 }
 
 #[test]

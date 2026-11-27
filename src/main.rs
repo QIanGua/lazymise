@@ -16,9 +16,10 @@ use ratatui::backend::CrosstermBackend;
 
 use lazymise::action::ToastLevel;
 use lazymise::app::{App, ForegroundRequest};
-use lazymise::cli::Cli;
+use lazymise::cli::{Cli, Command};
 use lazymise::events::AppEvent;
 use lazymise::runner::{BackgroundRunner, build_editor_args, run_foreground, split_shell_words};
+use lazymise::stats::{UsageStore, default_stats_path, format_cli_report, normalize_project_key};
 use lazymise::ui;
 
 const TICK_INTERVAL: Duration = Duration::from_millis(100);
@@ -108,6 +109,18 @@ fn spawn_input_thread(tx: mpsc::Sender<AppEvent>) -> InputPauseHandle {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+
+    if let Some(Command::Stats {
+        project,
+        cwd,
+        top,
+        json,
+        reset,
+    }) = cli.command
+    {
+        return run_stats_cli(project, cwd, top, json, reset);
+    }
+
     if std::env::var_os("LAZYMISE_NESTED")
         .is_some_and(|v| !v.is_empty() && v != "0")
     {
@@ -142,8 +155,10 @@ fn main() -> Result<()> {
     let (tx, rx) = mpsc::channel::<AppEvent>();
     let input_handle = spawn_input_thread(tx.clone());
 
-    let app = App::new(workdir, cli.env, cli.tab.into(), tx);
-    let res = run_app(&mut terminal, app, rx, &input_handle);
+    let mut app = App::new(workdir, cli.env, cli.tab.into(), tx);
+    app.state.stats.enable_persistence(default_stats_path());
+    let (res, mut app) = run_app(&mut terminal, app, rx, &input_handle);
+    let _ = app.state.stats.flush();
 
     input_handle.shutdown();
 
@@ -158,9 +173,65 @@ fn main() -> Result<()> {
     res
 }
 
+fn run_stats_cli(
+    project: Option<std::path::PathBuf>,
+    cwd: bool,
+    top: usize,
+    json: bool,
+    reset: bool,
+) -> Result<()> {
+    let path = default_stats_path();
+    let project_filter = if let Some(p) = project {
+        Some(p)
+    } else if cwd {
+        Some(std::env::current_dir()?)
+    } else {
+        None
+    };
+
+    if reset {
+        let mut store = UsageStore::load_from(&path).unwrap_or_default();
+        if let Some(ref proj) = project_filter {
+            let key = normalize_project_key(proj);
+            store.projects.remove(&key);
+            store.save_atomic(&path)?;
+            println!("Cleared usage stats for project: {key}");
+        } else {
+            store = UsageStore::default();
+            store.save_atomic(&path)?;
+            println!("Cleared all usage stats at {}", path.display());
+        }
+        return Ok(());
+    }
+
+    let store = UsageStore::load_from(&path)?;
+    if json {
+        if let Some(ref proj) = project_filter {
+            let key = normalize_project_key(proj);
+            let scope = store.projects.get(&key).cloned().unwrap_or_default();
+            println!("{}", serde_json::to_string_pretty(&scope)?);
+        } else {
+            println!("{}", serde_json::to_string_pretty(&store)?);
+        }
+    } else {
+        print!("{}", format_cli_report(&store, project_filter.as_deref(), top));
+    }
+    Ok(())
+}
+
 fn run_app(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     mut app: App,
+    rx: mpsc::Receiver<AppEvent>,
+    input_handle: &InputPauseHandle,
+) -> (Result<()>, App) {
+    let res = run_app_loop(terminal, &mut app, rx, input_handle);
+    (res, app)
+}
+
+fn run_app_loop(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut App,
     rx: mpsc::Receiver<AppEvent>,
     input_handle: &InputPauseHandle,
 ) -> Result<()> {
@@ -173,7 +244,7 @@ fn run_app(
         }
 
         if let Some(req) = app.state.pending_fg.take() {
-            handle_foreground(terminal, &mut app, req, input_handle);
+            handle_foreground(terminal, app, req, input_handle);
             // Drain any stale queued input events that arrived right before pause
             while let Ok(ev) = rx.try_recv() {
                 if !matches!(ev, AppEvent::Key(_) | AppEvent::Mouse(_)) {

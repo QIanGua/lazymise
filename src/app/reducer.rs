@@ -181,6 +181,7 @@ pub fn apply_action(
     loader: &MiseLoader,
     runner: &BackgroundRunner,
 ) {
+    record_action_usage(state, &action);
     match action {
         Action::Quit => {
             let running = state.running_jobs_count();
@@ -402,6 +403,12 @@ pub fn apply_action(
         }
         Action::OpenJumpHints => {
             state.overlay = Overlay::JumpHints { prefix: None };
+        }
+        Action::OpenUsageStats => {
+            state.overlay = Overlay::UsageStats {
+                scope: crate::app::state::StatsScope::Global,
+                scroll: 0,
+            };
         }
         Action::ReloadAll => {
             state.script_cache.clear();
@@ -1228,6 +1235,7 @@ pub fn execute_confirmed(
             label,
         } => {
             if foreground {
+                state.stats.record_mise_args(&args);
                 state.pending_fg = Some(ForegroundRequest::RunMiseCommand {
                     args,
                     wait_for_enter: true,
@@ -1267,6 +1275,8 @@ pub fn launch_task_execution(
     force: bool,
 ) {
     state.last_task = Some(task_name.clone());
+    state.stats.record_mise_feature("run");
+    state.stats.record_task(&task_name);
     let requires_tty = state
         .task_info_cache
         .get(&task_name)
@@ -1636,6 +1646,112 @@ pub fn jump_to_task(state: &mut AppState, task_name: &str, loader: &MiseLoader) 
 // -----------------------------------------------------------------------------
 // Internal helpers
 // -----------------------------------------------------------------------------
+
+/// Record meaningful user UI actions & read-only mise feature triggers (zero secrets/args).
+fn record_action_usage(state: &mut AppState, action: &Action) {
+    match action {
+        // High-frequency cursor/scroll motions are excluded so real feature usage stands out
+        Action::MoveUp
+        | Action::MoveDown
+        | Action::MoveTop
+        | Action::MoveBottom
+        | Action::HalfPageDown
+        | Action::HalfPageUp
+        | Action::CycleFocusNext
+        | Action::CycleFocusPrev
+        | Action::FocusLeft
+        | Action::FocusRight
+        | Action::Quit
+        | Action::ForceQuit
+        | Action::ClearFilter
+        | Action::OpenUsageStats => {}
+
+        Action::FocusPanel(p) => {
+            state
+                .stats
+                .record_ui_action(&format!("panel:{}", p.short_title()));
+        }
+        Action::NextSubView | Action::PrevSubView => {
+            state.stats.record_ui_action("ui:SwitchSubView");
+        }
+        Action::ZoomIn | Action::ZoomOut => state.stats.record_ui_action("ui:Zoom"),
+        Action::ToggleLogPanel => state.stats.record_ui_action("ui:LogDrawer"),
+        Action::OpenFilter => state.stats.record_ui_action("ui:Filter"),
+        Action::OpenHelp => state.stats.record_ui_action("ui:Help"),
+        Action::OpenContextMenu => state.stats.record_ui_action("ui:ContextMenu"),
+        Action::OpenCommandPalette => state.stats.record_ui_action("ui:CommandPalette"),
+        Action::OpenProfileSwitcher => state.stats.record_ui_action("ui:ProfileSwitcher"),
+        Action::OpenJumpHints => state.stats.record_ui_action("ui:JumpHints"),
+        Action::ReloadAll => state.stats.record_ui_action("ui:Reload"),
+        Action::RerunLastTask | Action::JobRerunSelected => {
+            state.stats.record_ui_action("ui:Rerun");
+        }
+
+        // Read-only mise feature queries explicitly triggered by the user
+        Action::ToolRunAudit => {
+            state.stats.record_mise_feature("audit");
+            state.stats.record_ui_action("tools:Audit");
+        }
+        Action::ToolRefreshOutdated => {
+            state.stats.record_mise_feature("outdated");
+            state.stats.record_ui_action("tools:Outdated");
+        }
+        Action::ToolLockPreview => {
+            state.stats.record_mise_feature("lock --dry-run");
+            state.stats.record_ui_action("tools:LockPreview");
+        }
+        Action::ConfigRefreshDoctor => {
+            state.stats.record_mise_feature("doctor");
+            state.stats.record_ui_action("config:Doctor");
+        }
+
+        // Other panel workflows
+        Action::TaskRunWithArgs => state.stats.record_ui_action("tasks:ArgsForm"),
+        Action::TaskRunForce => state.stats.record_ui_action("tasks:ForceRun"),
+        Action::TaskEditSource => state.stats.record_ui_action("tasks:EditSource"),
+        Action::TaskCopyCommand => state.stats.record_ui_action("tasks:CopyCmd"),
+        Action::TaskToggleHidden => state.stats.record_ui_action("tasks:ToggleHidden"),
+        Action::TaskToggleMonorepoAll => state.stats.record_ui_action("tasks:MonorepoAll"),
+        Action::ToolOpenRegistry => state.stats.record_ui_action("tools:RegistryPicker"),
+        Action::ToolCycleScope => state.stats.record_ui_action("tools:CycleScope"),
+        Action::ToolOpenUrl => state.stats.record_ui_action("tools:OpenUrl"),
+        Action::ToolEditSource => state.stats.record_ui_action("tools:EditSource"),
+        Action::EnvAddNew => state.stats.record_ui_action("env:Add"),
+        Action::EnvAddOrEdit => state.stats.record_ui_action("env:Edit"),
+        Action::EnvToggleReveal => state.stats.record_ui_action("env:RevealSecret"),
+        Action::EnvCopyValue | Action::EnvCopyPair => state.stats.record_ui_action("env:Copy"),
+        Action::EnvCycleFilter => state.stats.record_ui_action("env:CycleFilter"),
+        Action::ConfigEditSelected => state.stats.record_ui_action("config:EditFile"),
+        Action::ConfigOpenGenerate => state.stats.record_ui_action("config:GenerateMenu"),
+        Action::JobInspect => state.stats.record_ui_action("jobs:Inspect"),
+        Action::JobKillSelected => state.stats.record_ui_action("jobs:Kill"),
+        Action::JobCopyCommand => state.stats.record_ui_action("jobs:CopyCmd"),
+        Action::JobClearFinished => state.stats.record_ui_action("jobs:Clear"),
+        Action::ToggleInternalCommands => state.stats.record_ui_action("jobs:ToggleInternal"),
+        Action::TaskRunBackground
+        | Action::TaskRunForeground
+        | Action::TaskWatch
+        | Action::TaskToggleFold
+        | Action::TaskValidate
+        | Action::TaskToggleAutoFollow
+        | Action::JobToggleAutoFollow
+        | Action::ToolInstallAll
+        | Action::ToolUpgradeSelected
+        | Action::ToolUpgradeAll
+        | Action::ToolUpgradeVulnerable
+        | Action::ToolRemoveSelected
+        | Action::ToolPrune
+        | Action::ToolLockApply
+        | Action::EnvUnset
+        | Action::ConfigToggleTrust
+        | Action::ConfigFormat
+        | Action::ConfigDoctorReshim
+        | Action::ConfigDoctorProject
+        | Action::DaemonToggleSelected
+        | Action::DaemonRestartSelected
+        | Action::DepsSync => {}
+    }
+}
 
 fn is_daemon_running(status: &str) -> bool {
     status.eq_ignore_ascii_case("running")
@@ -2016,6 +2132,10 @@ fn spawn_user_mise_job(
     label: String,
     task_name: Option<String>,
 ) -> JobId {
+    state.stats.record_mise_args(&args);
+    if let Some(ref t) = task_name {
+        state.stats.record_task(t);
+    }
     let cmd_display = state.format_mise_command_safe(&args);
     let job_id = runner.spawn_mise_command(state.workdir.clone(), state.profile.clone(), args);
     let record = JobRecord {

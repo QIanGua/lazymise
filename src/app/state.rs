@@ -18,6 +18,7 @@ use crate::model::task_tree::{ScriptCache, TaskRow, TaskTree};
 use crate::model::template::{ScaffoldKind, WorkspaceTemplate, build_scaffold_catalog};
 use crate::model::tools::{RegistryMatch, ToolViewModel, filter_registry_entries};
 use crate::runner::CommandLog;
+use crate::stats::UsageTracker;
 
 /// Default auto-re-mask duration for revealed secrets in the Env panel.
 pub const SECRET_REVEAL_TTL: Duration = Duration::from_secs(30);
@@ -323,6 +324,33 @@ impl JumpHint {
     }
 }
 
+/// Scope tab inside the TUI Usage Stats modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StatsScope {
+    #[default]
+    Global,
+    CurrentProject,
+    Projects,
+}
+
+impl StatsScope {
+    pub fn next(self) -> Self {
+        match self {
+            StatsScope::Global => StatsScope::CurrentProject,
+            StatsScope::CurrentProject => StatsScope::Projects,
+            StatsScope::Projects => StatsScope::Global,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            StatsScope::Global => StatsScope::Projects,
+            StatsScope::CurrentProject => StatsScope::Global,
+            StatsScope::Projects => StatsScope::CurrentProject,
+        }
+    }
+}
+
 /// Active modal overlay state.
 #[derive(Debug, Clone, Default)]
 pub enum Overlay {
@@ -330,6 +358,10 @@ pub enum Overlay {
     None,
     JumpHints {
         prefix: Option<char>,
+    },
+    UsageStats {
+        scope: StatsScope,
+        scroll: u16,
     },
     Help {
         query: TextInput,
@@ -562,12 +594,16 @@ pub struct AppState {
     pub command_log: CommandLog,
     pub show_internal_commands: bool,
     pub selected_job_id: Option<JobId>,
+
+    // Local usage frequency analytics (in-memory delta + optional disk persistence)
+    pub stats: UsageTracker,
 }
 
 impl AppState {
     pub fn new(workdir: PathBuf, profile: ProfileSpec, initial_panel: Panel) -> Self {
         let mut collapsed_groups = BTreeSet::new();
         collapsed_groups.insert("[global]".to_string());
+        let stats = UsageTracker::in_memory(&workdir);
         Self {
             workdir,
             profile: profile.filter(|s| !s.trim().is_empty()),
@@ -622,6 +658,7 @@ impl AppState {
             command_log: CommandLog::default(),
             show_internal_commands: false,
             selected_job_id: None,
+            stats,
         }
     }
 

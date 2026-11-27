@@ -1487,6 +1487,13 @@ pub fn palette_items(state: &AppState, query: &str) -> Vec<MenuItem> {
             action: Action::ToggleInternalCommands,
             command_preview: None,
         },
+        MenuItem {
+            key_hint: "Stats".into(),
+            label: "Usage Stats (Frequency)".into(),
+            description: "View most-used mise features, tasks & UI workflows (Global / Project)".into(),
+            action: Action::OpenUsageStats,
+            command_preview: Some("lazymise stats".into()),
+        },
     ];
 
     // Append current panel's contextual items that aren't duplicated by action

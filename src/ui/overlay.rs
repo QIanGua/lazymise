@@ -11,10 +11,11 @@ use crate::app::overlay::{compute_jump_hints, filtered_profile_candidates};
 use crate::app::reducer::validate_scaffold_project_name;
 use crate::app::state::{
     AppState, ArgField, ArgFieldKind, ConfirmAction, GenerateItem, GenerateKind, MenuItem, Overlay,
-    RegistryStep, TextInput,
+    RegistryStep, StatsScope, TextInput,
 };
 use crate::model::env::EnvRow;
 use crate::model::fuzzy::fuzzy_match;
+use crate::stats::{CounterEntry, ScopeStats, ascii_bar};
 use crate::ui::layout::LayoutMap;
 use crate::ui::theme::{self, glyphs};
 use crate::ui::widgets::{
@@ -28,6 +29,9 @@ pub fn render(frame: &mut Frame, state: &AppState, layout_map: &mut LayoutMap) {
         Overlay::None => {}
         Overlay::JumpHints { prefix } => {
             render_jump_hints(frame, state, *prefix, layout_map);
+        }
+        Overlay::UsageStats { scope, scroll } => {
+            render_usage_stats_modal(frame, state, *scope, *scroll, layout_map);
         }
         Overlay::Help { query, selected } => {
             render_help_modal(frame, state, query, *selected, layout_map);
@@ -262,6 +266,245 @@ fn render_jump_hints(
         ])
     };
     frame.render_widget(Paragraph::new(line).style(theme::surface_bg()), banner_rect);
+}
+
+fn render_usage_stats_modal(
+    frame: &mut Frame,
+    state: &AppState,
+    scope: StatsScope,
+    scroll: u16,
+    layout_map: &mut LayoutMap,
+) {
+    let area = frame.area();
+    let modal = centered_rect(area, 88, 26);
+    layout_map.overlay_area = Some(modal);
+    frame.render_widget(Clear, modal);
+
+    let store = state.stats.effective_store();
+    let proj_key = state.stats.project_key();
+    let proj_events = store
+        .projects
+        .get(proj_key)
+        .map(|s| s.total_events)
+        .unwrap_or(0);
+
+    let block = modal_block(
+        "Usage Frequency Stats (`lazymise stats`)",
+        "Tab/1-3: scope  j/k: scroll  c: reset scope  Esc: close",
+        theme::border(true),
+    );
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+    if inner.height < 4 || inner.width < 16 {
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+        ])
+        .split(inner);
+
+    let tab_style = |active: bool| {
+        if active {
+            theme::label().add_modifier(Modifier::REVERSED)
+        } else {
+            theme::muted()
+        }
+    };
+    let tabs_line = Line::from(vec![
+        Span::styled(
+            format!(" [1] Global ({}) ", store.global.total_events),
+            tab_style(scope == StatsScope::Global),
+        ),
+        Span::styled(" │ ", theme::subtle()),
+        Span::styled(
+            format!(" [2] This Project ({proj_events}) "),
+            tab_style(scope == StatsScope::CurrentProject),
+        ),
+        Span::styled(" │ ", theme::subtle()),
+        Span::styled(
+            format!(" [3] Projects ({}) ", store.projects.len()),
+            tab_style(scope == StatsScope::Projects),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(tabs_line), chunks[0]);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "─".repeat(chunks[1].width as usize),
+            theme::subtle(),
+        ))),
+        chunks[1],
+    );
+
+    let body = chunks[2];
+    let max_w = body.width.saturating_sub(2) as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    match scope {
+        StatsScope::Global => {
+            if store.global.total_events == 0 {
+                lines.push(Line::from(Span::styled(
+                    "  No usage events recorded yet. Interact with lazymise to see top mise features.",
+                    theme::muted(),
+                )));
+            } else {
+                append_stats_scope_lines(&mut lines, &store.global, max_w, 8);
+            }
+        }
+        StatsScope::CurrentProject => {
+            lines.push(Line::from(vec![
+                Span::styled("  Project: ", theme::muted()),
+                Span::styled(
+                    shorten_path(proj_key, max_w.saturating_sub(11)),
+                    theme::accent().add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            lines.push(Line::from(""));
+            if let Some(proj_stats) = store.projects.get(proj_key) {
+                append_stats_scope_lines(&mut lines, proj_stats, max_w, 8);
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "  No usage events recorded for this project yet.",
+                    theme::muted(),
+                )));
+            }
+        }
+        StatsScope::Projects => {
+            let ranked = store.sorted_projects(20);
+            if ranked.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "  No per-project stats recorded yet.",
+                    theme::muted(),
+                )));
+            } else {
+                let max_ev = ranked
+                    .first()
+                    .map(|(_, s)| s.total_events)
+                    .unwrap_or(1)
+                    .max(1);
+                lines.push(Line::from(Span::styled(
+                    "  PROJECTS BY ACTIVITY",
+                    theme::label(),
+                )));
+                for (proj, stats) in ranked {
+                    let bar = ascii_bar(stats.total_events, max_ev, 10);
+                    let is_cur = proj == proj_key;
+                    let top_feats: Vec<String> = stats
+                        .top_mise_features(3)
+                        .into_iter()
+                        .map(|(k, v)| format!("{k}({})", v.count))
+                        .collect();
+                    let feat_str = if top_feats.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  {}", top_feats.join(", "))
+                    };
+                    let path_budget = max_w.saturating_sub(22 + feat_str.len().min(28)).max(12);
+                    lines.push(Line::from(vec![
+                        Span::styled(if is_cur { "▸ " } else { "  " }, theme::label()),
+                        Span::styled(bar, theme::accent()),
+                        Span::styled(format!(" {:>4}  ", stats.total_events), theme::warning()),
+                        Span::styled(
+                            shorten_path(&proj, path_budget),
+                            if is_cur {
+                                theme::primary().add_modifier(Modifier::BOLD)
+                            } else {
+                                theme::primary()
+                            },
+                        ),
+                        Span::styled(
+                            truncate_display(&feat_str, 28),
+                            theme::muted(),
+                        ),
+                    ]));
+                }
+            }
+        }
+    }
+
+    let total_lines = lines.len();
+    let max_scroll = total_lines.saturating_sub(body.height as usize) as u16;
+    let clamped_scroll = scroll.min(max_scroll);
+    frame.render_widget(Paragraph::new(lines).scroll((clamped_scroll, 0)), body);
+    render_scrollbar(
+        frame,
+        modal,
+        total_lines,
+        body.height as usize,
+        clamped_scroll as usize,
+        true,
+    );
+}
+
+fn append_stats_scope_lines(
+    lines: &mut Vec<Line<'static>>,
+    scope: &ScopeStats,
+    max_w: usize,
+    limit: usize,
+) {
+    append_stats_section_lines(
+        lines,
+        "TOP MISE FEATURES",
+        &scope.top_mise_features(limit),
+        scope.mise_total(),
+        max_w,
+    );
+    lines.push(Line::from(""));
+    append_stats_section_lines(
+        lines,
+        "TOP TASKS",
+        &scope.top_tasks(limit),
+        scope.tasks_total(),
+        max_w,
+    );
+    lines.push(Line::from(""));
+    append_stats_section_lines(
+        lines,
+        "TOP UI WORKFLOWS",
+        &scope.top_ui_actions(limit),
+        scope.ui_total(),
+        max_w,
+    );
+}
+
+fn append_stats_section_lines(
+    lines: &mut Vec<Line<'static>>,
+    title: &str,
+    rows: &[(String, CounterEntry)],
+    total: u64,
+    max_w: usize,
+) {
+    lines.push(Line::from(vec![
+        Span::styled(format!("  {title} "), theme::label()),
+        Span::styled(format!("(total: {total})"), theme::muted()),
+    ]));
+    if rows.is_empty() {
+        lines.push(Line::from(Span::styled("    (none yet)", theme::muted())));
+        return;
+    }
+    let max_count = rows.first().map(|(_, e)| e.count).unwrap_or(1).max(1);
+    let name_w = max_w.saturating_sub(36).clamp(12, 26);
+    let bar_w = max_w.saturating_sub(name_w + 18).clamp(8, 18);
+    for (name, entry) in rows {
+        let bar = ascii_bar(entry.count, max_count, bar_w);
+        let pct = if total > 0 {
+            (entry.count as f64 * 100.0) / (total as f64)
+        } else {
+            0.0
+        };
+        lines.push(Line::from(vec![
+            Span::raw("    "),
+            Span::styled(pad_display_width(name, name_w), theme::primary()),
+            Span::raw(" "),
+            Span::styled(bar, theme::accent()),
+            Span::styled(format!(" {:>4}", entry.count), theme::warning()),
+            Span::styled(format!(" ({:>4.1}%)", pct), theme::muted()),
+        ]));
+    }
 }
 
 fn render_help_modal(
