@@ -18,7 +18,7 @@ use lazymise::action::ToastLevel;
 use lazymise::app::{App, ForegroundRequest};
 use lazymise::cli::Cli;
 use lazymise::events::AppEvent;
-use lazymise::runner::{BackgroundRunner, run_foreground, split_shell_words};
+use lazymise::runner::{BackgroundRunner, build_editor_args, run_foreground, split_shell_words};
 use lazymise::ui;
 
 const TICK_INTERVAL: Duration = Duration::from_millis(100);
@@ -255,15 +255,15 @@ fn handle_foreground(
             run_foreground(terminal, &workdir, "mise", &full, true, true)
                 .map(|(code, ms)| (code, ms, false))
         }
-        ForegroundRequest::EditFile { path } => {
+        ForegroundRequest::EditFile { path, line } => {
             let editor_raw = std::env::var("EDITOR")
                 .or_else(|_| std::env::var("VISUAL"))
                 .unwrap_or_else(|_| "nvim".to_string());
             match split_shell_words(&editor_raw) {
                 Ok(mut words) if !words.is_empty() => {
                     let program = words.remove(0);
-                    words.push(path.display().to_string());
-                    run_foreground(terminal, &workdir, &program, &words, false, true)
+                    let final_args = build_editor_args(&program, &words, path, *line);
+                    run_foreground(terminal, &workdir, &program, &final_args, false, true)
                         .map(|(code, ms)| (code, ms, true))
                 }
                 Ok(_) => Err(anyhow::anyhow!("$EDITOR is empty")),

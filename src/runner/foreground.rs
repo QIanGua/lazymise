@@ -190,6 +190,186 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+/// Build editor CLI arguments for opening `path`, optionally jumping directly to 1-based `line`.
+pub fn build_editor_args(
+    program: &str,
+    base_args: &[String],
+    path: &Path,
+    line: Option<usize>,
+) -> Vec<String> {
+    let mut args = base_args.to_vec();
+    let path_str = path.display().to_string();
+
+    if let Some(n) = line.filter(|&n| n > 0) {
+        let bin = Path::new(program)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(program)
+            .to_ascii_lowercase();
+        let stem = bin.strip_suffix(".exe").unwrap_or(&bin);
+        match stem {
+            "nvim" | "vim" | "vi" | "nano" | "emacs" | "emacsclient" | "hx" | "helix" | "kak"
+            | "micro" | "joe" | "pico" | "less" | "most" => {
+                args.push(format!("+{n}"));
+                args.push(path_str);
+            }
+            "code" | "code-insiders" | "cursor" | "codium" | "windsurf" => {
+                args.push("--goto".to_string());
+                args.push(format!("{path_str}:{n}"));
+            }
+            "zed" | "subl" | "subl3" | "subl4" | "mate" | "idea" | "goland" | "rustrover" => {
+                args.push(format!("{path_str}:{n}"));
+            }
+            _ => {
+                args.push(path_str);
+            }
+        }
+    } else {
+        args.push(path_str);
+    }
+    args
+}
+
+/// Find the 1-based line number of a tool definition inside a `mise.toml` / `config.toml` file.
+pub fn find_tool_line_in_file(
+    path: &Path,
+    tool_name: &str,
+    backend: Option<&str>,
+) -> Option<usize> {
+    let content = std::fs::read_to_string(path).ok()?;
+    find_tool_line_in_toml(&content, tool_name, backend)
+}
+
+/// Pure TOML scanner locating a tool entry under `[tools]`, `[tools.<key>]`, or `tools.<key> =`.
+pub fn find_tool_line_in_toml(
+    content: &str,
+    tool_name: &str,
+    backend: Option<&str>,
+) -> Option<usize> {
+    let mut in_tools_section = false;
+    let mut fallback_match: Option<usize> = None;
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(header) = parse_toml_section_header(trimmed) {
+            in_tools_section = header == "tools";
+            if let Some(rest) = header.strip_prefix("tools.") {
+                let key = unquote_toml_key(rest.split('.').next().unwrap_or(rest));
+                if key == tool_name || backend.is_some_and(|b| key == b) {
+                    return Some(line_no);
+                }
+                if fallback_match.is_none() && tool_key_matches_suffix(key, tool_name) {
+                    fallback_match = Some(line_no);
+                }
+            }
+            continue;
+        }
+
+        if let Some(lhs) = trimmed.split_once('=').map(|(k, _)| k.trim()) {
+            if in_tools_section {
+                let key = unquote_toml_key(lhs);
+                if key == tool_name || backend.is_some_and(|b| key == b) {
+                    return Some(line_no);
+                }
+                if fallback_match.is_none() && tool_key_matches_suffix(key, tool_name) {
+                    fallback_match = Some(line_no);
+                }
+            } else if let Some(rest) = lhs.strip_prefix("tools.") {
+                let key = unquote_toml_key(rest);
+                if key == tool_name || backend.is_some_and(|b| key == b) {
+                    return Some(line_no);
+                }
+                if fallback_match.is_none() && tool_key_matches_suffix(key, tool_name) {
+                    fallback_match = Some(line_no);
+                }
+            }
+        }
+    }
+
+    fallback_match
+}
+
+/// Find the 1-based line number of a task definition inside a `mise.toml` file.
+pub fn find_task_line_in_file(path: &Path, task_name: &str) -> Option<usize> {
+    if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+        return None;
+    }
+    let content = std::fs::read_to_string(path).ok()?;
+    find_task_line_in_toml(&content, task_name)
+}
+
+/// Pure TOML scanner locating `[tasks.<name>]` or `<name> =` inside `[tasks]`.
+pub fn find_task_line_in_toml(content: &str, task_name: &str) -> Option<usize> {
+    let mut in_tasks_section = false;
+    let leaf = task_name.rsplit_once(':').map(|(_, l)| l).unwrap_or(task_name);
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(header) = parse_toml_section_header(trimmed) {
+            in_tasks_section = header == "tasks";
+            if let Some(rest) = header.strip_prefix("tasks.") {
+                let key = unquote_toml_key(rest);
+                if key == task_name || key == leaf {
+                    return Some(line_no);
+                }
+            }
+            continue;
+        }
+        if in_tasks_section
+            && let Some((lhs, _)) = trimmed.split_once('=')
+        {
+            let key = unquote_toml_key(lhs.trim());
+            if key == task_name || key == leaf {
+                return Some(line_no);
+            }
+        }
+    }
+    None
+}
+
+fn parse_toml_section_header(trimmed: &str) -> Option<&str> {
+    if !trimmed.starts_with('[') {
+        return None;
+    }
+    // Strip trailing inline comment outside brackets if present
+    let end = trimmed.rfind(']')?;
+    let inner = trimmed[1..end].trim();
+    let inner = inner.strip_prefix('[').unwrap_or(inner).trim();
+    Some(inner)
+}
+
+fn unquote_toml_key(raw: &str) -> &str {
+    let t = raw.trim();
+    if (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
+        || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)
+    {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
+}
+
+fn tool_key_matches_suffix(key: &str, tool_name: &str) -> bool {
+    if let Some((_, after_colon)) = key.rsplit_once(':')
+        && (after_colon == tool_name
+            || after_colon
+                .rsplit_once('/')
+                .is_some_and(|(_, tail)| tail == tool_name))
+    {
+        return true;
+    }
+    key.rsplit_once('/')
+        .is_some_and(|(_, tail)| tail == tool_name)
+}
+
 /// Format the exit status banner shown after a foreground command completes.
 pub fn format_exit_banner(code: i32, duration_ms: u128) -> String {
     let secs = duration_ms as f64 / 1000.0;
@@ -317,5 +497,70 @@ mod tests {
             format_exit_banner(2, 500),
             "[failed: exit 2 in 0.50s] Press Enter to return to lazymise..."
         );
+    }
+
+    #[test]
+    fn builds_editor_line_jump_args_across_editors() {
+        let p = Path::new("/tmp/mise.toml");
+        assert_eq!(
+            build_editor_args("/opt/homebrew/bin/nvim", &[], p, Some(42)),
+            vec!["+42", "/tmp/mise.toml"]
+        );
+        assert_eq!(
+            build_editor_args("code", &["--wait".into()], p, Some(12)),
+            vec!["--wait", "--goto", "/tmp/mise.toml:12"]
+        );
+        assert_eq!(
+            build_editor_args("zed", &[], p, Some(7)),
+            vec!["/tmp/mise.toml:7"]
+        );
+        assert_eq!(
+            build_editor_args("my-custom-editor", &[], p, Some(9)),
+            vec!["/tmp/mise.toml"]
+        );
+        assert_eq!(
+            build_editor_args("nvim", &[], p, None),
+            vec!["/tmp/mise.toml"]
+        );
+    }
+
+    #[test]
+    fn finds_tool_and_task_lines_in_mise_toml() {
+        let toml = r#"
+[env]
+FOO = "bar"
+
+[tools]
+# comment mentioning fd = "1.0"
+rust = "stable"
+"aqua:sharkdp/fd" = "latest"
+ripgrep = { version = "14", auto_update = true }
+
+[tools.bat]
+version = "0.26"
+
+[tasks.check]
+run = "cargo test"
+
+[tasks."exp:baseline"]
+run = "python train.py"
+
+[tasks]
+lint = "cargo clippy"
+"#;
+        assert_eq!(find_tool_line_in_toml(toml, "rust", None), Some(7));
+        assert_eq!(
+            find_tool_line_in_toml(toml, "fd", Some("aqua:sharkdp/fd")),
+            Some(8)
+        );
+        assert_eq!(find_tool_line_in_toml(toml, "fd", None), Some(8));
+        assert_eq!(find_tool_line_in_toml(toml, "ripgrep", None), Some(9));
+        assert_eq!(find_tool_line_in_toml(toml, "bat", None), Some(11));
+        assert_eq!(find_tool_line_in_toml(toml, "nonexistent", None), None);
+
+        assert_eq!(find_task_line_in_toml(toml, "check"), Some(14));
+        assert_eq!(find_task_line_in_toml(toml, "exp:baseline"), Some(17));
+        assert_eq!(find_task_line_in_toml(toml, "lint"), Some(21));
+        assert_eq!(find_task_line_in_toml(toml, "missing"), None);
     }
 }

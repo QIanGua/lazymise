@@ -51,7 +51,13 @@ impl App {
     pub fn handle_event(&mut self, ev: AppEvent) {
         match ev {
             AppEvent::Key(key) => {
-                if overlay::handle_overlay_key(&mut self.state, key, &self.loader, &self.runner) {
+                if overlay::handle_overlay_key(
+                    &mut self.state,
+                    key,
+                    &self.layout_map,
+                    &self.loader,
+                    &self.runner,
+                ) {
                     return;
                 }
                 if let Some(action) = resolve(key, &self.state, &mut self.chord) {

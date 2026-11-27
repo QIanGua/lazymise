@@ -1,8 +1,9 @@
 use std::time::Instant;
 
-use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 use crate::action::{Action, ConfigSubView, EnvSubView, FocusArea, Panel, TaskSubView, ToolSubView};
+use crate::app::overlay::handle_overlay_key;
 use crate::app::reducer::apply_action;
 use crate::app::state::{AppState, DOUBLE_CLICK_WINDOW, Overlay};
 use crate::mise::loader::MiseLoader;
@@ -19,12 +20,34 @@ pub fn handle_mouse(
 ) {
     // When an overlay is open, clicking outside closes it; wheel scrolls selection where applicable
     if !matches!(state.overlay, Overlay::None) {
-        if let MouseEventKind::Down(MouseButton::Left) = ev.kind
-            && let Some(ov_rect) = layout.overlay_area
-            && !LayoutMap::contains(ov_rect, ev.column, ev.row)
-        {
-            state.overlay = Overlay::None;
-            state.dirty = true;
+        match ev.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(ov_rect) = layout.overlay_area
+                    && !LayoutMap::contains(ov_rect, ev.column, ev.row)
+                {
+                    state.overlay = Overlay::None;
+                    state.dirty = true;
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                handle_overlay_key(
+                    state,
+                    KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+                    layout,
+                    loader,
+                    runner,
+                );
+            }
+            MouseEventKind::ScrollUp => {
+                handle_overlay_key(
+                    state,
+                    KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+                    layout,
+                    loader,
+                    runner,
+                );
+            }
+            _ => {}
         }
         return;
     }

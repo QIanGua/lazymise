@@ -8,7 +8,7 @@ use crate::action::{
 };
 use crate::app::keymap::context_menu_items;
 use crate::app::state::{
-    AppState, ArgField, ConfirmAction, FORCE_QUIT_WINDOW, ForegroundRequest, Overlay,
+    AppState, ArgField, ArgFieldKind, ConfirmAction, FORCE_QUIT_WINDOW, ForegroundRequest, Overlay,
     RegistryStep, SECRET_REVEAL_TTL, TextInput,
 };
 use crate::events::{
@@ -19,7 +19,8 @@ use crate::mise::loader::MiseLoader;
 use crate::mise::schema::MiseTask;
 use crate::model::task_tree::{TaskRow, task_group_key};
 use crate::runner::{
-    BackgroundRunner, command_exists, copy_to_clipboard_detailed, split_shell_words,
+    BackgroundRunner, command_exists, copy_to_clipboard_detailed, find_task_line_in_file,
+    find_tool_line_in_file, split_shell_words,
 };
 
 /// Trigger Tier-1 hot-path parallel reload (and optional Tier-2 background warmup).
@@ -399,6 +400,9 @@ pub fn apply_action(
                 selected,
             };
         }
+        Action::OpenJumpHints => {
+            state.overlay = Overlay::JumpHints { prefix: None };
+        }
         Action::ReloadAll => {
             state.script_cache.clear();
             state.config_vm.file_cache.clear();
@@ -431,7 +435,9 @@ pub fn apply_action(
                         .get(&task.name)
                         .cloned()
                         .unwrap_or(*task);
-                    if info
+                    if should_open_template_scaffold(state, &info) {
+                        open_template_scaffold(state, None, false, false);
+                    } else if info
                         .usage_spec
                         .as_ref()
                         .is_some_and(|u| u.has_required_inputs())
@@ -456,7 +462,9 @@ pub fn apply_action(
                         .get(&task.name)
                         .cloned()
                         .unwrap_or(*task);
-                    if info
+                    if should_open_template_scaffold(state, &info) {
+                        open_template_scaffold(state, None, true, false);
+                    } else if info
                         .usage_spec
                         .as_ref()
                         .is_some_and(|u| u.has_required_inputs())
@@ -476,7 +484,11 @@ pub fn apply_action(
                     .get(&task.name)
                     .cloned()
                     .unwrap_or(task);
-                open_task_args_form(state, &info, true, false, loader);
+                if should_open_template_scaffold(state, &info) {
+                    open_template_scaffold(state, None, true, false);
+                } else {
+                    open_task_args_form(state, &info, true, false, loader);
+                }
             }
         }
         Action::TaskRunForce => {
@@ -550,8 +562,11 @@ pub fn apply_action(
         Action::TaskEditSource => {
             if let Some(task) = state.selected_task() {
                 if let Some(path) = task.editable_path() {
+                    let path_buf = PathBuf::from(path);
+                    let line = find_task_line_in_file(&path_buf, &task.name);
                     state.pending_fg = Some(ForegroundRequest::EditFile {
-                        path: PathBuf::from(path),
+                        path: path_buf,
+                        line,
                     });
                 } else {
                     state.push_toast(ToastLevel::Warning, "Task has no editable source file");
@@ -812,14 +827,23 @@ pub fn apply_action(
             }
         }
         Action::ToolEditSource => {
-            if let Some(path) = state
-                .selected_tool()
-                .and_then(|t| t.entry.source.as_ref())
-                .and_then(|s| s.path.as_deref())
-                .filter(|p| !p.is_empty())
+            if let Some(tool) = state.selected_tool()
+                && let Some(path) = tool
+                    .entry
+                    .source
+                    .as_ref()
+                    .and_then(|s| s.path.as_deref())
+                    .filter(|p| !p.is_empty())
             {
+                let path_buf = PathBuf::from(path);
+                let backend = state
+                    .tools_vm
+                    .detail_for(&tool.name)
+                    .and_then(|d| d.backend.as_deref());
+                let line = find_tool_line_in_file(&path_buf, &tool.name, backend);
                 state.pending_fg = Some(ForegroundRequest::EditFile {
-                    path: PathBuf::from(path),
+                    path: path_buf,
+                    line,
                 });
             } else {
                 state.push_toast(ToastLevel::Warning, "Tool has no editable config source");
@@ -828,19 +852,21 @@ pub fn apply_action(
 
         // ---- Env panel ----
         Action::EnvAddNew => {
-            let target_files = build_env_target_files(state);
+            let (target_files, target_idx) = build_env_target_files_for(state, None);
             state.overlay = Overlay::EnvSetForm {
                 key: TextInput::default(),
                 value: TextInput::default(),
                 target_files,
-                target_idx: 0,
+                target_idx,
+                target_overridden: false,
                 focused_field: 0,
                 is_edit: false,
             };
         }
         Action::EnvAddOrEdit => {
-            let target_files = build_env_target_files(state);
             if let Some(row) = state.selected_env().cloned() {
+                let (target_files, target_idx) =
+                    build_env_target_files_for(state, row.source.as_deref());
                 let masked_secret = row.sensitive && !state.is_env_revealed(&row.key);
                 let initial_val = if masked_secret {
                     state.push_toast(
@@ -858,16 +884,19 @@ pub fn apply_action(
                     key: TextInput::new(row.key),
                     value: initial_val,
                     target_files,
-                    target_idx: 0,
+                    target_idx,
+                    target_overridden: false,
                     focused_field: 1,
                     is_edit: true,
                 };
             } else {
+                let (target_files, target_idx) = build_env_target_files_for(state, None);
                 state.overlay = Overlay::EnvSetForm {
                     key: TextInput::default(),
                     value: TextInput::default(),
                     target_files,
-                    target_idx: 0,
+                    target_idx,
+                    target_overridden: false,
                     focused_field: 0,
                     is_edit: false,
                 };
@@ -933,8 +962,19 @@ pub fn apply_action(
         // ---- Config & Health panel ----
         Action::ConfigEditSelected => {
             if let Some(cfg) = state.selected_config() {
+                let first_diag_line = (cfg.explain_warnings > 0)
+                    .then(|| {
+                        state
+                            .config_vm
+                            .explain_items
+                            .iter()
+                            .find(|d| (d.deprecated || !d.known) && d.line > 0)
+                            .map(|d| d.line as usize)
+                    })
+                    .flatten();
                 state.pending_fg = Some(ForegroundRequest::EditFile {
                     path: PathBuf::from(&cfg.entry.path),
+                    line: first_diag_line,
                 });
             }
         }
@@ -1011,11 +1051,7 @@ pub fn apply_action(
         }
         Action::ConfigOpenGenerate => {
             let items = state.build_generate_items();
-            state.overlay = Overlay::GenerateMenu {
-                items,
-                selected: 0,
-                template_name_input: None,
-            };
+            state.overlay = Overlay::GenerateMenu { items, selected: 0 };
         }
         Action::DaemonToggleSelected => {
             if let Some(daemon) = state.config_vm.daemons.get(state.selected_daemon_idx) {
@@ -1347,6 +1383,16 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent) {
             state.task_deps_cache.insert(task_name, tree_lines);
         }
         MisePayload::TaskHistory { task_name, entries } => {
+            if let Overlay::TaskArgsForm {
+                task_name: ref open_task,
+                ref mut recent_args,
+                ..
+            } = state.overlay
+                && open_task == &task_name
+                && recent_args.is_empty()
+            {
+                *recent_args = collect_recent_args(&entries);
+            }
             state.task_history_cache.insert(task_name, entries);
         }
         MisePayload::Tools(map) => {
@@ -1728,6 +1774,72 @@ fn toggle_current_task_group(state: &mut AppState) {
     }
 }
 
+pub fn should_open_template_scaffold(state: &AppState, task: &MiseTask) -> bool {
+    task.name == "new"
+        && !state.templates.is_empty()
+        && task
+            .usage_spec
+            .as_ref()
+            .is_none_or(|spec| !spec.has_any_inputs())
+}
+
+pub fn open_template_scaffold(
+    state: &mut AppState,
+    initial_template: Option<&str>,
+    background: bool,
+    return_to_generate: bool,
+) {
+    let selected_template = initial_template
+        .and_then(|name| state.templates.iter().position(|t| t.name == name))
+        .unwrap_or(0);
+    state.overlay = Overlay::TemplateScaffold {
+        selected_template,
+        project_name: TextInput::default(),
+        background,
+        return_to_generate,
+    };
+}
+
+/// Validate a project directory name for `mise run new <template> <name>`.
+pub fn validate_scaffold_project_name(
+    workdir: &std::path::Path,
+    raw_name: &str,
+) -> Result<PathBuf, &'static str> {
+    let name = raw_name.trim();
+    if name.is_empty() {
+        return Err("Enter a project directory name");
+    }
+    if name.contains('/') || name.contains('\\') || name.starts_with('.') {
+        return Err("Project name must be a single directory name (no `/` or leading `.`)");
+    }
+    if name.chars().any(char::is_whitespace) {
+        return Err("Project name cannot contain spaces");
+    }
+    let target = workdir.join(name);
+    if target.exists() {
+        return Err("Target directory already exists");
+    }
+    Ok(target)
+}
+
+fn collect_recent_args(entries: &[crate::mise::schema::TaskHistoryEntry]) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in entries {
+        if entry.args.is_empty() {
+            continue;
+        }
+        let joined = entry.args.join(" ");
+        let trimmed = joined.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_string());
+            if out.len() >= 8 {
+                break;
+            }
+        }
+    }
+    out
+}
+
 fn open_task_args_form(
     state: &mut AppState,
     task: &MiseTask,
@@ -1751,12 +1863,30 @@ fn open_task_args_form(
         );
     }
 
+    let recent_args = state
+        .task_history_cache
+        .get(&task.name)
+        .map(|entries| collect_recent_args(entries))
+        .unwrap_or_default();
+
+    if recent_args.is_empty() && !state.task_history_cache.contains_key(&task.name) {
+        state.loading_domains.insert(Domain::TaskHistory);
+        loader.request_domain(
+            state.generation,
+            state.profile.clone(),
+            Domain::TaskHistory,
+            Some(task.name.clone()),
+        );
+    }
+
     state.overlay = Overlay::TaskArgsForm {
         task_name: task.name.clone(),
         background,
         force,
         fields,
         extra_args: TextInput::default(),
+        recent_args,
+        recent_idx: None,
         focused_field: 0,
     };
 }
@@ -1764,12 +1894,32 @@ fn open_task_args_form(
 fn build_arg_fields(spec: &crate::mise::schema::TaskUsageSpec) -> Vec<ArgField> {
     let mut fields = Vec::new();
     for arg in &spec.cmd.args {
+        let (kind, input) = if !arg.choices.is_empty() {
+            let selected = arg
+                .default
+                .as_deref()
+                .and_then(|d| arg.choices.iter().position(|c| c == d))
+                .unwrap_or(0);
+            (
+                ArgFieldKind::Choice {
+                    choices: arg.choices.clone(),
+                    selected,
+                },
+                TextInput::default(),
+            )
+        } else {
+            (
+                ArgFieldKind::Text,
+                TextInput::new(arg.default.clone().unwrap_or_default()),
+            )
+        };
         fields.push(ArgField {
             name: arg.name.clone(),
             flag: None,
             help: arg.help.clone().unwrap_or_else(|| arg.usage.clone()),
             required: arg.required,
-            input: TextInput::new(arg.default.clone().unwrap_or_default()),
+            kind,
+            input,
         });
     }
     for flag in &spec.cmd.flags {
@@ -1779,23 +1929,84 @@ fn build_arg_fields(spec: &crate::mise::schema::TaskUsageSpec) -> Vec<ArgField> 
             .map(|l| format!("--{l}"))
             .or_else(|| flag.short.first().map(|s| format!("-{s}")))
             .unwrap_or_else(|| format!("--{}", flag.name));
+        let (kind, input) = match &flag.arg {
+            None => {
+                let enabled = flag
+                    .default
+                    .as_deref()
+                    .is_some_and(|d| d.eq_ignore_ascii_case("true") || d == "1");
+                (ArgFieldKind::Bool { enabled }, TextInput::default())
+            }
+            Some(arg) if !arg.choices.is_empty() => {
+                let default_val = flag.default.as_deref().or(arg.default.as_deref());
+                let selected = default_val
+                    .and_then(|d| arg.choices.iter().position(|c| c == d))
+                    .unwrap_or(0);
+                (
+                    ArgFieldKind::Choice {
+                        choices: arg.choices.clone(),
+                        selected,
+                    },
+                    TextInput::default(),
+                )
+            }
+            Some(arg) => {
+                let default_val = flag
+                    .default
+                    .clone()
+                    .or_else(|| arg.default.clone())
+                    .unwrap_or_default();
+                (ArgFieldKind::Text, TextInput::new(default_val))
+            }
+        };
         fields.push(ArgField {
             name: flag.name.clone(),
             flag: Some(flag_tok),
             help: flag.help.clone().unwrap_or_else(|| flag.usage.clone()),
             required: flag.required,
-            input: TextInput::new(flag.default.clone().unwrap_or_default()),
+            kind,
+            input,
         });
     }
     fields
 }
 
-fn build_env_target_files(state: &AppState) -> Vec<String> {
+fn build_env_target_files_for(
+    state: &AppState,
+    source_path: Option<&str>,
+) -> (Vec<String>, usize) {
     let mut targets = vec!["mise.toml".to_string(), "mise.local.toml".to_string()];
     if let Some(env_name) = state.profile.as_deref().filter(|s| !s.contains(',')) {
-        targets.push(format!("mise.{env_name}.toml"));
+        let candidate = format!("mise.{env_name}.toml");
+        if !targets.contains(&candidate) {
+            targets.push(candidate);
+        }
     }
-    targets
+
+    let mut default_idx = 0;
+    if let Some(src) = source_path.filter(|s| !s.is_empty()) {
+        let src_path = std::path::Path::new(src);
+        let rel = src_path
+            .strip_prefix(&state.workdir)
+            .ok()
+            .map(|p| p.to_string_lossy().to_string())
+            .or_else(|| {
+                src_path
+                    .file_name()
+                    .map(|f| f.to_string_lossy().to_string())
+                    .filter(|f| f.starts_with("mise.") && f.ends_with(".toml"))
+            });
+        if let Some(rel_name) = rel {
+            if let Some(pos) = targets.iter().position(|t| t == &rel_name) {
+                default_idx = pos;
+            } else if rel_name.ends_with(".toml") {
+                default_idx = targets.len();
+                targets.push(rel_name);
+            }
+        }
+    }
+
+    (targets, default_idx)
 }
 
 fn spawn_user_mise_job(

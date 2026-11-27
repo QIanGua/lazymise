@@ -919,9 +919,12 @@ mod tests {
                     flag: Some("--env".to_string()),
                     help: "Target environment".to_string(),
                     required: true,
+                    kind: crate::app::state::ArgFieldKind::Text,
                     input: TextInput::new("staging"),
                 }],
                 extra_args: TextInput::new("--dry-run"),
+                recent_args: vec!["--verbose".to_string()],
+                recent_idx: None,
                 focused_field: 0,
             },
             Overlay::RegistryPicker {
@@ -944,6 +947,7 @@ mod tests {
                 step: RegistryStep::PickScope {
                     tool: "ripgrep".to_string(),
                     version: "latest".to_string(),
+                    versions: vec!["latest".to_string(), "14.1.1".to_string()],
                 },
             },
             Overlay::EnvSetForm {
@@ -951,6 +955,7 @@ mod tests {
                 value: TextInput::new("super-secret"),
                 target_files: vec!["mise.toml".to_string(), "mise.local.toml".to_string()],
                 target_idx: 1,
+                target_overridden: false,
                 focused_field: 1,
                 is_edit: false,
             },
@@ -964,13 +969,15 @@ mod tests {
                     },
                 }],
                 selected: 0,
-                template_name_input: None,
             },
-            Overlay::GenerateMenu {
-                items: vec![],
-                selected: 0,
-                template_name_input: Some(("rust-cli".to_string(), TextInput::new("my-app"))),
+            Overlay::TemplateScaffold {
+                selected_template: 0,
+                project_name: TextInput::new("my-app"),
+                background: true,
+                return_to_generate: false,
             },
+            Overlay::JumpHints { prefix: None },
+            Overlay::JumpHints { prefix: Some('m') },
         ];
 
         for ov in overlays {

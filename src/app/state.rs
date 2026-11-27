@@ -215,7 +215,16 @@ pub enum RegistryStep {
     PickScope {
         tool: String,
         version: String,
+        versions: Vec<String>,
     },
+}
+
+/// Interactive input control kind for a `TaskArgsForm` field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArgFieldKind {
+    Text,
+    Bool { enabled: bool },
+    Choice { choices: Vec<String>, selected: usize },
 }
 
 /// Structured input field for `mise tasks info` `usage_spec` arguments/flags.
@@ -225,7 +234,93 @@ pub struct ArgField {
     pub flag: Option<String>,
     pub help: String,
     pub required: bool,
+    pub kind: ArgFieldKind,
     pub input: TextInput,
+}
+
+impl ArgField {
+    /// Current effective string value (if any) for CLI building and live preview.
+    pub fn effective_value(&self) -> Option<&str> {
+        match &self.kind {
+            ArgFieldKind::Text => {
+                let v = self.input.value.trim();
+                (!v.is_empty()).then_some(v)
+            }
+            ArgFieldKind::Bool { enabled } => enabled.then_some("true"),
+            ArgFieldKind::Choice { choices, selected } => {
+                choices.get(*selected).map(String::as_str)
+            }
+        }
+    }
+
+    pub fn is_missing_required(&self) -> bool {
+        if !self.required {
+            return false;
+        }
+        match &self.kind {
+            ArgFieldKind::Text => self.input.value.trim().is_empty(),
+            ArgFieldKind::Bool { enabled } => !*enabled,
+            ArgFieldKind::Choice { choices, .. } => choices.is_empty(),
+        }
+    }
+
+    pub fn append_cli_args(&self, out: &mut Vec<String>) {
+        match &self.kind {
+            ArgFieldKind::Bool { enabled } => {
+                if *enabled
+                    && let Some(flag) = &self.flag
+                {
+                    out.push(flag.clone());
+                }
+            }
+            ArgFieldKind::Choice { choices, selected } => {
+                if let Some(val) = choices.get(*selected) {
+                    if let Some(flag) = &self.flag {
+                        out.push(flag.clone());
+                    }
+                    out.push(val.clone());
+                }
+            }
+            ArgFieldKind::Text => {
+                let val = self.input.value.trim();
+                if !val.is_empty() {
+                    if let Some(flag) = &self.flag {
+                        out.push(flag.clone());
+                    }
+                    out.push(val.to_string());
+                }
+            }
+        }
+    }
+}
+
+/// Target reachable via Avy/Ace-Window-style Jump Hints (`;`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JumpTarget {
+    Panel(Panel),
+    SubView(usize),
+    ProfileSwitcher,
+    SidebarRow { panel: Panel, row_index: usize },
+}
+
+/// On-screen jump hint label (1-char or prefix-free 2-char Avy code) and anchor coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JumpHint {
+    pub first: char,
+    pub second: Option<char>,
+    pub col: u16,
+    pub row: u16,
+    pub target: JumpTarget,
+    pub visible: bool,
+}
+
+impl JumpHint {
+    pub fn matches_prefix(self, prefix: Option<char>) -> bool {
+        match prefix {
+            None => true,
+            Some(p) => self.first == p && self.second.is_some(),
+        }
+    }
 }
 
 /// Active modal overlay state.
@@ -233,6 +328,9 @@ pub struct ArgField {
 pub enum Overlay {
     #[default]
     None,
+    JumpHints {
+        prefix: Option<char>,
+    },
     Help {
         query: TextInput,
         selected: usize,
@@ -267,6 +365,8 @@ pub enum Overlay {
         force: bool,
         fields: Vec<ArgField>,
         extra_args: TextInput,
+        recent_args: Vec<String>,
+        recent_idx: Option<usize>,
         focused_field: usize,
     },
     RegistryPicker {
@@ -279,13 +379,19 @@ pub enum Overlay {
         value: TextInput,
         target_files: Vec<String>,
         target_idx: usize,
+        target_overridden: bool,
         focused_field: usize, // 0=key, 1=value, 2=target_file
         is_edit: bool,
     },
     GenerateMenu {
         items: Vec<GenerateItem>,
         selected: usize,
-        template_name_input: Option<(String, TextInput)>,
+    },
+    TemplateScaffold {
+        selected_template: usize,
+        project_name: TextInput,
+        background: bool,
+        return_to_generate: bool,
     },
 }
 
@@ -316,6 +422,7 @@ pub enum ForegroundRequest {
     },
     EditFile {
         path: PathBuf,
+        line: Option<usize>,
     },
     RunMiseCommand {
         args: Vec<String>,
@@ -831,11 +938,13 @@ impl AppState {
                 Some(name.clone()),
                 self.format_mise_command(&["watch".to_string(), "-t".to_string(), name.clone()]),
             ),
-            ForegroundRequest::EditFile { path } => (
-                format!("edit:{}", path.display()),
-                None,
-                format!("$EDITOR {}", path.display()),
-            ),
+            ForegroundRequest::EditFile { path, line } => {
+                let cmd = match line {
+                    Some(n) => format!("$EDITOR +{n} {}", path.display()),
+                    None => format!("$EDITOR {}", path.display()),
+                };
+                (format!("edit:{}", path.display()), None, cmd)
+            }
             ForegroundRequest::RunMiseCommand { args, label, .. } => {
                 (label.clone(), None, self.format_mise_command_safe(args))
             }

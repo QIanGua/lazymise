@@ -350,6 +350,21 @@ pub fn subtab(active: bool, pane_focused: bool) -> Style {
     }
 }
 
+/// High-contrast Avy/Ace-Window-style jump hint badge (`;`).
+pub fn jump_hint() -> Style {
+    let p = active_palette();
+    if p.is_no_color() {
+        return Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED);
+    }
+    let mut s = Style::default()
+        .fg(Color::Black)
+        .add_modifier(Modifier::BOLD);
+    if let Some(bg) = p.amber {
+        s = s.bg(bg);
+    }
+    s
+}
+
 pub fn filter_pill(active: bool) -> Style {
     let p = active_palette();
     if active {

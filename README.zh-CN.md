@@ -67,9 +67,9 @@
 - **`MISE_ENV` 配置档切换（`E`）**：自动发现工作区中的 `mise.<env>.toml` 配置档（支持逗号组合如 `dev,local`），顶部实时展示 `ENV:[profile]` 徽章，并在所有查询与执行命令中一致注入 `-E <profile>`。
 - **内置工具注册表搜索与安装（`2` → `a`）**：在内存中模糊搜索 `mise` 1,079+ 官方工具，异步加载 `mise ls-remote` 版本列表，选择项目或全局作用域并在确认精确 `mise use` 命令后执行。
 - **供应链安全与锁文件治理**：集成 OSV.dev 漏洞审计（`mise audit --json`）、一键升级受影响工具（`mise upgrade --vulnerable`）、预览 `mise lock --dry-run` 差异并在确认后更新 `mise.lock`。
-- **任务工作流与 Monorepo 支持**：按 `Enter` 默认在后台非阻塞执行（保持在 TUI 界面内，右上角实时展示执行状态并流式渲染 ANSI 输出），亦支持按 `T` 移交前台交互式 TTY（带 RAII 终端恢复与 `$EDITOR` shell 词法解析）、`#USAGE`（`usage_spec`）参数表单（`A`）、`--force` 强制执行（`f`）、后台 `mise watch`（`w`，自动检测 `watchexec`）、`mise tasks validate`（`v`）、隐藏任务切换（`H`）及 Monorepo `--all` 发现（`M`）。
-- **环境变量治理**：合并 `mise env --redacted --json` 与启发式敏感词检测；默认脱敏隐藏敏感值，按 `S` 临时明文显示（30 秒后自动重新隐藏），复制敏感值前发出提示，并支持 `mise set` / `mise unset` 增删改。
-- **配置治理与脚手架生成**：内联展示 `mise config explain` 诊断、结构化 `mise doctor` 仪表盘、可搜索的 `mise settings`、实验性 `[daemons]` 与 `[deps]` 管理，以及统一的 `g` 脚手架生成弹窗（覆盖全部 7 个官方 `mise generate` 目标与 `$MISE_TEMPLATES_DIR` / `~/.config/mise/templates` 自定义模板）。
+- **任务工作流与 Monorepo 支持**：按 `Enter` 默认在后台非阻塞执行（保持在 TUI 界面内，右上角实时展示执行状态并流式渲染 ANSI 输出），亦支持按 `T` 移交前台交互式 TTY（带 RAII 终端恢复与 `$EDITOR` shell 词法解析）、交互式 `#USAGE`（`usage_spec`）参数表单（`A`，支持布尔开关、枚举选项切换与历史参数回溯）、`--force` 强制执行（`f`）、后台 `mise watch`（`w`，自动检测 `watchexec`）、`mise tasks validate`（`v`）、隐藏任务切换（`H`）及 Monorepo `--all` 发现（`M`）。
+- **环境变量治理**：合并 `mise env --redacted --json` 与启发式敏感词检测；默认脱敏隐藏敏感值，按 `S` 临时明文显示（30 秒后自动重新隐藏），复制敏感值前发出提示，并支持 `mise set` / `mise unset` 增删改（自动选中原配置文件，新增敏感键时自动指向 `mise.local.toml`）。
+- **配置治理与脚手架生成**：内联展示 `mise config explain` 诊断、结构化 `mise doctor` 仪表盘、可搜索的 `mise settings`、实验性 `[daemons]` 与 `[deps]` 管理，以及可视化的 **Template Scaffold** 模板脚手架弹窗（运行全局 `new` 任务或通过 `g` 菜单进入，支持边输入项目名边用 `↑/↓` 切换模板、实时预览模板文件与 `mise.toml`、即时校验目标目录，同时覆盖全部 7 个官方 `mise generate` 目标）。
 - **多作业进程组管理与 ANSI 渲染**：独立 `JobId` 隔离、Unix 进程组级终止（`SIGTERM` → `SIGKILL`，退出时自动清理并防误关运行中作业）、`\r` 进度条原地覆写，以及零依赖 16/256/TrueColor ANSI SGR 渲染。
 - **安全的版本级卸载与配置移除区分（`d`）**：在 `[2] TOOLS` 中，对非激活、未引用或待清理的旧版本按 `d` 仅执行 `mise uninstall <tool>@<version>`，不会误改 `mise.toml`；对活跃的已配置工具按 `d` 才执行 `mise unuse <tool>`，并在确认弹窗中明确显示受影响的配置文件路径。
 - **零记忆负担的交互发现与上下文 80/20 底部提示栏**：单一真相来源（Single Source of Truth）键位注册表驱动动态底部提示栏，随当前面板、子视图和光标选中项实时切换高频操作（用 `│` 分隔上下文操作与全局快捷键，窄屏自动保底 `x:menu ?:help q:quit`），同时提供可搜索执行的 `?` 帮助、上下文 `x` 操作菜单、`:` / `Ctrl-p` 命令面板与完整鼠标交互（点击面板/子标签/配置档徽章、双击主操作、悬停滚轮滚动）。
@@ -120,6 +120,7 @@ lazymise --tab jobs               # 启动后聚焦 Command Log & Jobs
 | `Ctrl-d` / `Ctrl-u`（或 `PgDn` / `PgUp`） | 向下 / 向上翻半页 |
 | `h` / `l`（或 `←` / `→`）、`Tab` / `Shift-Tab` | 在边栏、主详情区与底部日志抽屉间切换焦点（Tasks 中 `h`/`l` 亦可折叠/展开分组） |
 | `[` / `]` | 切换右侧详情区子视图 |
+| `;` | Avy 风格一键跳转提示（`a`–`f` 子视图、`1`–`5` 面板、`e` 环境配置档、`g`–`m` 当前可见列表行） |
 | `+` / `_`（亦支持 `=` / `-`） | 放大 / 缩小当前视图（`Normal` ↔ `Half` ↔ `Full`） |
 | `@` | 循环切换底部日志抽屉状态（`Hidden` → `Compact` → `Expanded`） |
 | `/` | 对当前面板进行模糊筛选（`Enter` 应用，`Esc` 清除） |

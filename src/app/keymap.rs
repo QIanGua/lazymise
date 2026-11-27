@@ -155,6 +155,14 @@ pub fn all_bindings() -> Vec<KeyBinding> {
             show_in_footer: false,
         },
         KeyBinding {
+            key_display: ";",
+            label: "jump",
+            description: "Avy-style jump hints for sub-views, panels, and visible rows",
+            scope: KeyScope::Global,
+            action: Action::OpenJumpHints,
+            show_in_footer: true,
+        },
+        KeyBinding {
             key_display: "x",
             label: "menu",
             description: "Open context action menu for current selection",
@@ -1600,6 +1608,7 @@ pub fn resolve_key(key: KeyEvent, ctx: KeyContext, chord: &mut PendingChord) -> 
         KeyCode::Char('?') => return Some(Action::OpenHelp),
         KeyCode::Char('x') => return Some(Action::OpenContextMenu),
         KeyCode::Char(':') => return Some(Action::OpenCommandPalette),
+        KeyCode::Char(';') => return Some(Action::OpenJumpHints),
         KeyCode::Char('E') => return Some(Action::OpenProfileSwitcher),
         KeyCode::Char('R') => return Some(Action::ReloadAll),
         KeyCode::Char('r') => {
