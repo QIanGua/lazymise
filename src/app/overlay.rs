@@ -628,7 +628,7 @@ pub fn handle_overlay_key(
                     state.task_deps_cache.clear();
                     state.task_history_cache.clear();
                     state.tools_vm.details_cache.clear();
-                    state.requested_domains.clear();
+                    state.domain_states.reset_all();
                     let label = state.profile.as_deref().unwrap_or("default").to_string();
                     state.push_toast(ToastLevel::Info, format!("Switched MISE_ENV -> {label}"));
                     trigger_hot_reload(state, loader, true);
@@ -941,7 +941,9 @@ pub fn handle_overlay_key(
                     KeyCode::Enter => {
                         if let Some(m) = matches.get(selected) {
                             let tool = m.entry.short.clone();
-                            state.loading_domains.insert(Domain::ToolVersions);
+                            state
+                                .domain_states
+                                .mark_loading(Domain::ToolVersions, state.generation);
                             loader.request_domain(
                                 state.generation,
                                 state.profile.clone(),

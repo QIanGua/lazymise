@@ -38,7 +38,7 @@ pub fn render_summary_card(
     layout.register_sidebar_panel(Panel::Env, area, Rect::default());
 
     let stats = state.env_vm.stats(&state.workdir);
-    let loading = state.loading_domains.contains(&Domain::Env);
+    let loading = state.is_domain_loading(Domain::Env);
 
     let mut badge_spans = vec![Span::styled(format!("({}", stats.total), theme::muted())];
     if stats.redacted > 0 {
@@ -122,7 +122,7 @@ pub fn render_sidebar(
 
     let focused = state.active_panel == Panel::Env && state.focus == FocusArea::Sidebar;
     let stats = state.env_vm.stats(&state.workdir);
-    let loading = state.loading_domains.contains(&Domain::Env);
+    let loading = state.is_domain_loading(Domain::Env);
 
     let mut title_spans = vec![
         Span::styled(" [3] ENV ", theme::panel_title(focused)),

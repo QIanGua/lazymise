@@ -32,8 +32,8 @@ pub fn render_summary_card(
     layout.register_sidebar_panel(Panel::Config, area, Rect::default());
 
     let stats = state.config_vm.stats();
-    let loading = state.loading_domains.contains(&Domain::Config)
-        || state.loading_domains.contains(&Domain::Doctor);
+    let loading = state.is_domain_loading(Domain::Config)
+        || state.is_domain_loading(Domain::Doctor);
 
     let mut badge_spans = vec![Span::styled(format!("({}", stats.total_files), theme::muted())];
     if stats.doctor_errors > 0 {
@@ -130,7 +130,7 @@ pub fn render_sidebar(
 
     let focused = state.active_panel == Panel::Config && state.focus == FocusArea::Sidebar;
     let stats = state.config_vm.stats();
-    let loading = state.loading_domains.contains(&Domain::Config);
+    let loading = state.is_domain_loading(Domain::Config);
 
     let mut title_spans = vec![
         Span::styled(" [4] CONFIG & HEALTH ", theme::panel_title(focused)),
@@ -413,11 +413,20 @@ fn build_file_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
 fn build_doctor_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
     let mut lines = vec![section_divider("MISE DOCTOR HEALTH DASHBOARD", width)];
 
-    if state.loading_domains.contains(&Domain::Doctor) {
+    if state.is_domain_loading(Domain::Doctor) {
         lines.push(Line::from(Span::styled(
             format!("  {} Running `mise doctor --json`…", state.spinner_char()),
             theme::accent(),
         )));
+    } else if let Some(err) = state.domain_error(Domain::Doctor)
+        && state.config_vm.doctor_summary().is_none()
+    {
+        lines.extend(empty_state_lines(
+            &format!("{} Doctor Check Failed", glyphs::FAIL),
+            err,
+            Some("Press `D` to retry `mise doctor --json`."),
+        ));
+        return lines;
     }
 
     let Some(summary) = state.config_vm.doctor_summary() else {
@@ -548,7 +557,7 @@ fn build_settings_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
         width,
     )];
 
-    if state.loading_domains.contains(&Domain::Settings) && state.config_vm.settings.is_empty() {
+    if state.is_domain_loading(Domain::Settings) && state.config_vm.settings.is_empty() {
         lines.push(Line::from(Span::styled(
             format!("  {} Loading `mise settings ls --json-extended`…", state.spinner_char()),
             theme::accent(),

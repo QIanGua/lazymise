@@ -253,6 +253,11 @@ fn build_job_detail_lines(state: &AppState, width: usize) -> Vec<Line<'static>> 
                 theme::accent().add_modifier(Modifier::BOLD),
                 format_duration_ms(job.started_at.elapsed().as_millis()),
             ),
+            JobStatus::Terminating => (
+                "⏹ KILLING".to_string(),
+                theme::warning().add_modifier(Modifier::BOLD),
+                format_duration_ms(job.started_at.elapsed().as_millis()),
+            ),
             JobStatus::Success { duration_ms } => (
                 format!("{} EXIT 0", glyphs::OK),
                 theme::success().add_modifier(Modifier::BOLD),
@@ -355,6 +360,14 @@ fn format_entry_status(
                 .map(|j| format_duration_ms(j.started_at.elapsed().as_millis()))
                 .unwrap_or_else(|| "…".to_string());
             (format!("{spinner} RUN"), theme::accent(), dur)
+        }
+        JobStatus::Terminating => {
+            let dur = entry
+                .job_id
+                .and_then(|id| state.jobs.get(&id))
+                .map(|j| format_duration_ms(j.started_at.elapsed().as_millis()))
+                .unwrap_or_else(|| "…".to_string());
+            ("⏹ KILL".to_string(), theme::warning(), dur)
         }
         JobStatus::Success { duration_ms } => (
             format!("{} 0", glyphs::OK),

@@ -528,6 +528,153 @@ impl PanelFilters {
     }
 }
 
+/// Explicit lifecycle state for an asynchronous `mise` domain fetch.
+///
+/// Replaces the uncoordinated `(loading_domains, requested_domains)` sets so that:
+/// - Failed domains never silently lock out future retries
+/// - Superseded in-flight requests revert to `Idle` on generation bump
+/// - UI panels can distinguish `Idle` vs `Loading` (SWR) vs `Ready` vs `Failed`
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum DomainLoadState {
+    #[default]
+    Idle,
+    Loading {
+        generation: u64,
+        has_stale_data: bool,
+    },
+    Ready {
+        generation: u64,
+    },
+    Failed {
+        generation: u64,
+        error: String,
+        has_stale_data: bool,
+    },
+}
+
+impl DomainLoadState {
+    pub fn is_loading(&self) -> bool {
+        matches!(self, DomainLoadState::Loading { .. })
+    }
+
+    pub fn has_data(&self) -> bool {
+        matches!(
+            self,
+            DomainLoadState::Ready { .. }
+                | DomainLoadState::Loading {
+                    has_stale_data: true,
+                    ..
+                }
+                | DomainLoadState::Failed {
+                    has_stale_data: true,
+                    ..
+                }
+        )
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        match self {
+            DomainLoadState::Failed { error, .. } => Some(error.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// Per-domain explicit async loading state machine table.
+#[derive(Debug, Default, Clone)]
+pub struct DomainStates {
+    inner: BTreeMap<Domain, DomainLoadState>,
+}
+
+impl DomainStates {
+    pub fn get(&self, domain: Domain) -> &DomainLoadState {
+        self.inner.get(&domain).unwrap_or(&DomainLoadState::Idle)
+    }
+
+    pub fn is_loading(&self, domain: Domain) -> bool {
+        self.get(domain).is_loading()
+    }
+
+    pub fn any_loading(&self) -> bool {
+        self.inner.values().any(DomainLoadState::is_loading)
+    }
+
+    pub fn loading_count(&self) -> usize {
+        self.inner.values().filter(|s| s.is_loading()).count()
+    }
+
+    pub fn loading_domains(&self) -> impl Iterator<Item = Domain> + '_ {
+        self.inner
+            .iter()
+            .filter(|(_, st)| st.is_loading())
+            .map(|(d, _)| *d)
+    }
+
+    pub fn error(&self, domain: Domain) -> Option<&str> {
+        self.get(domain).error()
+    }
+
+    pub fn needs_fetch(&self, domain: Domain, current_gen: u64) -> bool {
+        match self.get(domain) {
+            DomainLoadState::Idle | DomainLoadState::Failed { .. } => true,
+            DomainLoadState::Loading { generation, .. } => *generation < current_gen,
+            DomainLoadState::Ready { .. } => false,
+        }
+    }
+
+    pub fn mark_loading(&mut self, domain: Domain, generation: u64) {
+        let has_stale_data = self.get(domain).has_data();
+        self.inner.insert(
+            domain,
+            DomainLoadState::Loading {
+                generation,
+                has_stale_data,
+            },
+        );
+    }
+
+    pub fn mark_ready(&mut self, domain: Domain, generation: u64) {
+        self.inner
+            .insert(domain, DomainLoadState::Ready { generation });
+    }
+
+    pub fn mark_failed(&mut self, domain: Domain, generation: u64, error: String) {
+        let has_stale_data = self.get(domain).has_data();
+        self.inner.insert(
+            domain,
+            DomainLoadState::Failed {
+                generation,
+                error,
+                has_stale_data,
+            },
+        );
+    }
+
+    /// Revert in-flight `Loading` entries from older generations to `Idle` so
+    /// superseded Tier-2 requests are cleanly re-fetched instead of stuck.
+    pub fn invalidate_stale_inflight(&mut self, new_generation: u64) {
+        for st in self.inner.values_mut() {
+            if let DomainLoadState::Loading { generation, .. } = st
+                && *generation < new_generation
+            {
+                *st = DomainLoadState::Idle;
+            }
+        }
+    }
+
+    pub fn clear_loading(&mut self) {
+        for st in self.inner.values_mut() {
+            if st.is_loading() {
+                *st = DomainLoadState::Idle;
+            }
+        }
+    }
+
+    pub fn reset_all(&mut self) {
+        self.inner.clear();
+    }
+}
+
 /// Central read/write state of lazymise 2.0.
 /// `ui::render` reads fields and mutates ONLY `list_states` and `detail_scroll.viewport_height/content_len`.
 pub struct AppState {
@@ -554,12 +701,11 @@ pub struct AppState {
     pub auto_follow: bool,
 
     // Async loading status & feedback
-    pub loading_domains: BTreeSet<Domain>,
+    pub domain_states: DomainStates,
     pub toasts: Vec<Toast>,
     pub pending_fg: Option<ForegroundRequest>,
     pub ctrl_c_armed_at: Option<Instant>,
     pub last_click: Option<(Instant, u16, u16)>,
-    pub requested_domains: BTreeSet<Domain>,
 
     // Panel 1: Tasks
     pub tasks: Vec<MiseTask>,
@@ -628,12 +774,11 @@ impl AppState {
             list_states: PanelListStates::default(),
             detail_scroll: ScrollState::default(),
             auto_follow: true,
-            loading_domains: BTreeSet::new(),
+            domain_states: DomainStates::default(),
             toasts: Vec::new(),
             pending_fg: None,
             ctrl_c_armed_at: None,
             last_click: None,
-            requested_domains: BTreeSet::new(),
             tasks: Vec::new(),
             show_hidden_tasks: false,
             monorepo_all_tasks: false,
@@ -699,8 +844,16 @@ impl AppState {
         self.jobs.values().filter(|j| j.status.is_running()).count()
     }
 
+    pub fn is_domain_loading(&self, domain: Domain) -> bool {
+        self.domain_states.is_loading(domain)
+    }
+
+    pub fn domain_error(&self, domain: Domain) -> Option<&str> {
+        self.domain_states.error(domain)
+    }
+
     pub fn has_active_animations(&self) -> bool {
-        !self.loading_domains.is_empty()
+        self.domain_states.any_loading()
             || self.running_jobs_count() > 0
             || !self.toasts.is_empty()
             || !self.revealed_env_keys.is_empty()

@@ -43,7 +43,7 @@ fn make_offline_app(workdir: PathBuf, initial_panel: Panel) -> (App, mpsc::Recei
     // while keeping `app.state.generation` synchronized with `app.loader`.
     let next = app.loader.next_generation();
     app.state.generation = next;
-    app.state.loading_domains.clear();
+    app.state.domain_states.clear_loading();
     app.state.toasts.clear();
     (app, rx)
 }

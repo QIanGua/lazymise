@@ -783,11 +783,57 @@ mod tests {
 
         // Pressing `K` directly from Tasks panel kills the running task without switching to panel 5
         app.handle_event(key(KeyCode::Char('K')));
-        assert!(
-            app.state
-                .active_toast()
-                .is_some_and(|t| t.message.contains("Sent SIGTERM"))
+        assert!(app.state.active_toast().is_some_and(|t| {
+            t.message.contains("Sent SIGTERM") || t.message.contains("Cancelled pending")
+        }));
+        assert_eq!(
+            app.state.selected_task_job().map(|j| &j.status),
+            Some(&JobStatus::Terminating)
         );
         app.runner.kill_all();
+    }
+
+    #[test]
+    fn domain_load_state_allows_retry_after_failure_and_recovers_stale_inflight() {
+        let (mut app, _rx) = test_app();
+
+        // 1. Outdated starts Idle -> needs_fetch == true
+        assert!(app.state.domain_states.needs_fetch(Domain::Outdated, 1));
+        app.state.domain_states.mark_loading(Domain::Outdated, 1);
+        assert!(app.state.is_domain_loading(Domain::Outdated));
+        assert!(!app.state.domain_states.needs_fetch(Domain::Outdated, 1));
+
+        // 2. Failure transitions to Failed { error } and keeps needs_fetch == true (no retry lockout!)
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation: 1,
+            domain: Domain::Outdated,
+            payload: MisePayload::Error {
+                domain: Domain::Outdated,
+                message: "network offline".into(),
+            },
+            log_entry: None,
+        }));
+        assert!(!app.state.is_domain_loading(Domain::Outdated));
+        assert_eq!(app.state.domain_error(Domain::Outdated), Some("network offline"));
+        assert!(app.state.domain_states.needs_fetch(Domain::Outdated, 1));
+
+        // 3. Stale in-flight Tier-2 loading reverts to Idle when generation advances
+        app.state.domain_states.mark_loading(Domain::Doctor, 1);
+        assert!(app.state.is_domain_loading(Domain::Doctor));
+        app.state.domain_states.invalidate_stale_inflight(2);
+        assert!(!app.state.is_domain_loading(Domain::Doctor));
+        assert!(app.state.domain_states.needs_fetch(Domain::Doctor, 2));
+
+        // 4. Ready clears error and satisfies needs_fetch
+        app.state.domain_states.mark_loading(Domain::Outdated, 2);
+        app.state.generation = 2;
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation: 2,
+            domain: Domain::Outdated,
+            payload: MisePayload::Outdated(Default::default()),
+            log_entry: None,
+        }));
+        assert_eq!(app.state.domain_error(Domain::Outdated), None);
+        assert!(!app.state.domain_states.needs_fetch(Domain::Outdated, 2));
     }
 }

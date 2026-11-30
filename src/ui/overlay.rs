@@ -1314,7 +1314,7 @@ fn render_registry_picker(
                 state.registry.len()
             };
             let matches = state.filtered_registry(&query.value);
-            let loading = state.loading_domains.contains(&Domain::Registry);
+            let loading = state.is_domain_loading(Domain::Registry);
 
             let title = if loading && total_reg == 0 {
                 format!("{} Add Tool — Loading Mise Registry…", state.spinner_char())

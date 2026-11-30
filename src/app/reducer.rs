@@ -19,15 +19,17 @@ use crate::mise::loader::MiseLoader;
 use crate::mise::schema::MiseTask;
 use crate::model::task_tree::{TaskRow, task_group_key};
 use crate::runner::{
-    BackgroundRunner, command_exists, copy_to_clipboard_detailed, find_task_line_in_file,
-    find_tool_line_in_file, split_shell_words,
+    BackgroundRunner, KillOutcome, command_exists, copy_to_clipboard_detailed,
+    find_task_line_in_file, find_tool_line_in_file, split_shell_words,
 };
 
 /// Trigger Tier-1 hot-path parallel reload (and optional Tier-2 background warmup).
 pub fn trigger_hot_reload(state: &mut AppState, loader: &MiseLoader, warmup_tier2: bool) {
     let generation = loader.next_generation();
     state.generation = generation;
-    state.loading_domains.clear();
+    // Any in-flight Loading from an older generation will be dropped by the generation guard;
+    // revert them to Idle so lazy panels cleanly re-fetch instead of getting stuck.
+    state.domain_states.invalidate_stale_inflight(generation);
     for d in [
         Domain::Tasks,
         Domain::Tools,
@@ -35,7 +37,7 @@ pub fn trigger_hot_reload(state: &mut AppState, loader: &MiseLoader, warmup_tier
         Domain::Config,
         Domain::Templates,
     ] {
-        state.loading_domains.insert(d);
+        state.domain_states.mark_loading(d, generation);
     }
 
     loader.request_hot_reload(
@@ -48,8 +50,7 @@ pub fn trigger_hot_reload(state: &mut AppState, loader: &MiseLoader, warmup_tier
     if warmup_tier2 {
         // Warm up fast 20ms registry + slow background diagnostics without blocking startup
         for d in [Domain::Registry, Domain::Outdated, Domain::Doctor] {
-            state.loading_domains.insert(d);
-            state.requested_domains.insert(d);
+            state.domain_states.mark_loading(d, generation);
             loader.request_domain(generation, state.profile.clone(), d, None);
         }
     }
@@ -71,7 +72,7 @@ pub fn ensure_active_data_loaded(state: &mut AppState, loader: &MiseLoader) {
                         if !state.task_info_cache.contains_key(&task.name)
                             && !task.usage.trim().is_empty()
                         {
-                            state.loading_domains.insert(Domain::TaskInfo);
+                            state.domain_states.mark_loading(Domain::TaskInfo, gen_id);
                             loader.request_domain(
                                 gen_id,
                                 profile.clone(),
@@ -82,7 +83,7 @@ pub fn ensure_active_data_loaded(state: &mut AppState, loader: &MiseLoader) {
                     }
                     TaskSubView::Deps => {
                         if !state.task_deps_cache.contains_key(&task.name) {
-                            state.loading_domains.insert(Domain::TaskDeps);
+                            state.domain_states.mark_loading(Domain::TaskDeps, gen_id);
                             loader.request_domain(
                                 gen_id,
                                 profile.clone(),
@@ -93,7 +94,7 @@ pub fn ensure_active_data_loaded(state: &mut AppState, loader: &MiseLoader) {
                     }
                     TaskSubView::History => {
                         if !state.task_history_cache.contains_key(&task.name) {
-                            state.loading_domains.insert(Domain::TaskHistory);
+                            state.domain_states.mark_loading(Domain::TaskHistory, gen_id);
                             loader.request_domain(
                                 gen_id,
                                 profile.clone(),
@@ -110,7 +111,7 @@ pub fn ensure_active_data_loaded(state: &mut AppState, loader: &MiseLoader) {
             if let Some(tool) = state.selected_tool().cloned()
                 && !state.tools_vm.details_cache.contains_key(&tool.name)
             {
-                state.loading_domains.insert(Domain::ToolDetail);
+                state.domain_states.mark_loading(Domain::ToolDetail, gen_id);
                 loader.request_domain(
                     gen_id,
                     profile.clone(),
@@ -118,17 +119,15 @@ pub fn ensure_active_data_loaded(state: &mut AppState, loader: &MiseLoader) {
                     Some(tool.name),
                 );
             }
-            if !state.requested_domains.contains(&Domain::Outdated) {
-                state.requested_domains.insert(Domain::Outdated);
-                state.loading_domains.insert(Domain::Outdated);
+            if state.domain_states.needs_fetch(Domain::Outdated, gen_id) {
+                state.domain_states.mark_loading(Domain::Outdated, gen_id);
                 loader.request_domain(gen_id, profile.clone(), Domain::Outdated, None);
             }
             if state.tool_subview == ToolSubView::Lock
                 && state.tools_vm.lock_preview.is_none()
-                && !state.requested_domains.contains(&Domain::LockDryRun)
+                && state.domain_states.needs_fetch(Domain::LockDryRun, gen_id)
             {
-                state.requested_domains.insert(Domain::LockDryRun);
-                state.loading_domains.insert(Domain::LockDryRun);
+                state.domain_states.mark_loading(Domain::LockDryRun, gen_id);
                 loader.request_domain(gen_id, profile, Domain::LockDryRun, None);
             }
         }
@@ -136,35 +135,32 @@ pub fn ensure_active_data_loaded(state: &mut AppState, loader: &MiseLoader) {
             state.preload_selected_content();
             match state.config_subview {
                 ConfigSubView::File => {
-                    if !state.requested_domains.contains(&Domain::ConfigExplain) {
-                        state.requested_domains.insert(Domain::ConfigExplain);
-                        state.loading_domains.insert(Domain::ConfigExplain);
+                    if state.domain_states.needs_fetch(Domain::ConfigExplain, gen_id) {
+                        state
+                            .domain_states
+                            .mark_loading(Domain::ConfigExplain, gen_id);
                         loader.request_domain(gen_id, profile, Domain::ConfigExplain, None);
                     }
                 }
                 ConfigSubView::Doctor => {
-                    if !state.requested_domains.contains(&Domain::Doctor) {
-                        state.requested_domains.insert(Domain::Doctor);
-                        state.loading_domains.insert(Domain::Doctor);
+                    if state.domain_states.needs_fetch(Domain::Doctor, gen_id) {
+                        state.domain_states.mark_loading(Domain::Doctor, gen_id);
                         loader.request_domain(gen_id, profile, Domain::Doctor, None);
                     }
                 }
                 ConfigSubView::Settings => {
-                    if !state.requested_domains.contains(&Domain::Settings) {
-                        state.requested_domains.insert(Domain::Settings);
-                        state.loading_domains.insert(Domain::Settings);
+                    if state.domain_states.needs_fetch(Domain::Settings, gen_id) {
+                        state.domain_states.mark_loading(Domain::Settings, gen_id);
                         loader.request_domain(gen_id, profile, Domain::Settings, None);
                     }
                 }
                 ConfigSubView::Services => {
-                    if !state.requested_domains.contains(&Domain::Daemons) {
-                        state.requested_domains.insert(Domain::Daemons);
-                        state.loading_domains.insert(Domain::Daemons);
+                    if state.domain_states.needs_fetch(Domain::Daemons, gen_id) {
+                        state.domain_states.mark_loading(Domain::Daemons, gen_id);
                         loader.request_domain(gen_id, profile.clone(), Domain::Daemons, None);
                     }
-                    if !state.requested_domains.contains(&Domain::Deps) {
-                        state.requested_domains.insert(Domain::Deps);
-                        state.loading_domains.insert(Domain::Deps);
+                    if state.domain_states.needs_fetch(Domain::Deps, gen_id) {
+                        state.domain_states.mark_loading(Domain::Deps, gen_id);
                         loader.request_domain(gen_id, profile, Domain::Deps, None);
                     }
                 }
@@ -417,7 +413,7 @@ pub fn apply_action(
             state.task_deps_cache.clear();
             state.task_history_cache.clear();
             state.tools_vm.details_cache.clear();
-            state.requested_domains.clear();
+            state.domain_states.reset_all();
             state.push_toast(ToastLevel::Info, "Reloading mise state...");
             trigger_hot_reload(state, loader, true);
         }
@@ -604,7 +600,9 @@ pub fn apply_action(
         // ---- Tools panel ----
         Action::ToolOpenRegistry => {
             if state.registry.is_empty() && state.tools_vm.registry.is_empty() {
-                state.loading_domains.insert(Domain::Registry);
+                state
+                    .domain_states
+                    .mark_loading(Domain::Registry, state.generation);
                 loader.request_domain(state.generation, state.profile.clone(), Domain::Registry, None);
             }
             state.overlay = Overlay::RegistryPicker {
@@ -760,8 +758,9 @@ pub fn apply_action(
         Action::ToolLockPreview => {
             state.active_panel = Panel::Tools;
             state.tool_subview = ToolSubView::Lock;
-            state.loading_domains.insert(Domain::LockDryRun);
-            state.requested_domains.insert(Domain::LockDryRun);
+            state
+                .domain_states
+                .mark_loading(Domain::LockDryRun, state.generation);
             loader.request_domain(
                 state.generation,
                 state.profile.clone(),
@@ -788,14 +787,16 @@ pub fn apply_action(
         Action::ToolRunAudit => {
             state.active_panel = Panel::Tools;
             state.tool_subview = ToolSubView::Audit;
-            state.loading_domains.insert(Domain::Audit);
-            state.requested_domains.insert(Domain::Audit);
+            state
+                .domain_states
+                .mark_loading(Domain::Audit, state.generation);
             loader.request_domain(state.generation, state.profile.clone(), Domain::Audit, None);
             state.push_toast(ToastLevel::Info, "Running OSV.dev security audit...");
         }
         Action::ToolRefreshOutdated => {
-            state.loading_domains.insert(Domain::Outdated);
-            state.requested_domains.insert(Domain::Outdated);
+            state
+                .domain_states
+                .mark_loading(Domain::Outdated, state.generation);
             loader.request_domain(
                 state.generation,
                 state.profile.clone(),
@@ -1026,8 +1027,9 @@ pub fn apply_action(
         Action::ConfigRefreshDoctor => {
             state.active_panel = Panel::Config;
             state.config_subview = ConfigSubView::Doctor;
-            state.loading_domains.insert(Domain::Doctor);
-            state.requested_domains.insert(Domain::Doctor);
+            state
+                .domain_states
+                .mark_loading(Domain::Doctor, state.generation);
             loader.request_domain(state.generation, state.profile.clone(), Domain::Doctor, None);
             state.push_toast(ToastLevel::Info, "Running `mise doctor --json`...");
         }
@@ -1148,13 +1150,36 @@ pub fn apply_action(
                         .map(|j| j.id)
                 });
             if let Some(id) = target_id {
-                if runner.kill_job(id) {
-                    state.push_toast(
-                        ToastLevel::Warning,
-                        format!("Sent SIGTERM to job #{}...", id.0),
-                    );
-                } else {
-                    state.push_toast(ToastLevel::Info, format!("Job #{} is not running", id.0));
+                match runner.kill_job_checked(id) {
+                    KillOutcome::SentSigterm => {
+                        if let Some(rec) = state.jobs.get_mut(&id) {
+                            rec.status = JobStatus::Terminating;
+                        }
+                        state.command_log.update_job_status(id, JobStatus::Terminating);
+                        state.push_toast(
+                            ToastLevel::Warning,
+                            format!("Sent SIGTERM to job #{}...", id.0),
+                        );
+                    }
+                    KillOutcome::CancelledBeforeSpawn => {
+                        if let Some(rec) = state.jobs.get_mut(&id) {
+                            rec.status = JobStatus::Terminating;
+                        }
+                        state.command_log.update_job_status(id, JobStatus::Terminating);
+                        state.push_toast(
+                            ToastLevel::Warning,
+                            format!("Cancelled pending job #{}...", id.0),
+                        );
+                    }
+                    KillOutcome::AlreadyTerminating => {
+                        state.push_toast(
+                            ToastLevel::Info,
+                            format!("Job #{} is already terminating...", id.0),
+                        );
+                    }
+                    KillOutcome::NotRunning => {
+                        state.push_toast(ToastLevel::Info, format!("Job #{} is not running", id.0));
+                    }
                 }
             } else {
                 state.push_toast(ToastLevel::Info, "No running background job to kill");
@@ -1350,10 +1375,13 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent) {
     if ev.generation != state.generation {
         return;
     }
-    state.loading_domains.remove(&ev.domain);
     if let Some(log) = ev.log_entry {
         state.command_log.push(log);
         state.clamp_panel_selection(Panel::Jobs);
+    }
+
+    if !matches!(ev.payload, MisePayload::Error { .. }) {
+        state.domain_states.mark_ready(ev.domain, ev.generation);
     }
 
     match ev.payload {
@@ -1505,6 +1533,9 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent) {
             state.templates = templates;
         }
         MisePayload::Error { domain, message } => {
+            state
+                .domain_states
+                .mark_failed(domain, ev.generation, message.clone());
             // Silently ignore optional experimental probes if unsupported
             if !matches!(domain, Domain::Daemons | Domain::Deps) {
                 state.push_toast(ToastLevel::Error, format!("{domain}: {message}"));
@@ -1522,6 +1553,16 @@ pub fn apply_runner_event(state: &mut AppState, ev: RunnerEvent, loader: &MiseLo
             if let Some(rec) = state.jobs.get_mut(&job_id) {
                 rec.pid = pid;
             }
+        }
+        RunnerEvent::Terminating { job_id } => {
+            if let Some(rec) = state.jobs.get_mut(&job_id)
+                && rec.status.is_running()
+            {
+                rec.status = JobStatus::Terminating;
+            }
+            state
+                .command_log
+                .update_job_status(job_id, JobStatus::Terminating);
         }
         RunnerEvent::Output {
             job_id,
@@ -1587,7 +1628,7 @@ pub fn apply_runner_event(state: &mut AppState, ev: RunnerEvent, loader: &MiseLo
                         format!("{label} failed exit {code} ({secs:.2}s)"),
                     );
                 }
-                JobStatus::Running => {}
+                JobStatus::Running | JobStatus::Terminating => {}
             }
         }
     }
@@ -1970,7 +2011,9 @@ fn open_task_args_form(
         .unwrap_or_default();
 
     if fields.is_empty() && !state.task_info_cache.contains_key(&task.name) {
-        state.loading_domains.insert(Domain::TaskInfo);
+        state
+            .domain_states
+            .mark_loading(Domain::TaskInfo, state.generation);
         loader.request_domain(
             state.generation,
             state.profile.clone(),
@@ -1986,7 +2029,9 @@ fn open_task_args_form(
         .unwrap_or_default();
 
     if recent_args.is_empty() && !state.task_history_cache.contains_key(&task.name) {
-        state.loading_domains.insert(Domain::TaskHistory);
+        state
+            .domain_states
+            .mark_loading(Domain::TaskHistory, state.generation);
         loader.request_domain(
             state.generation,
             state.profile.clone(),

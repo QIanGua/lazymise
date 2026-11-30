@@ -12,4 +12,4 @@ pub use foreground::{
     find_task_line_in_toml, find_tool_line_in_file, find_tool_line_in_toml, run_foreground,
     split_shell_words,
 };
-pub use jobs::BackgroundRunner;
+pub use jobs::{BackgroundRunner, KillOutcome};

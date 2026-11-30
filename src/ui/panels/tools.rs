@@ -37,7 +37,7 @@ pub fn render_summary_card(
     layout.register_sidebar_panel(Panel::Tools, area, Rect::default());
 
     let stats = state.tools_vm.stats(&state.workdir);
-    let loading = state.loading_domains.contains(&Domain::Tools);
+    let loading = state.is_domain_loading(Domain::Tools);
 
     let mut badge_spans = vec![Span::styled(format!("({}", stats.total), theme::muted())];
     if stats.outdated > 0 {
@@ -133,7 +133,7 @@ pub fn render_sidebar(
 
     let focused = state.active_panel == Panel::Tools && state.focus == FocusArea::Sidebar;
     let stats = state.tools_vm.stats(&state.workdir);
-    let loading = state.loading_domains.contains(&Domain::Tools);
+    let loading = state.is_domain_loading(Domain::Tools);
 
     let mut title_spans = vec![
         Span::styled(" [2] TOOLS ", theme::panel_title(focused)),
@@ -488,7 +488,7 @@ fn build_details_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
         {
             lines.extend(format_tool_options_lines(opts, width));
         }
-    } else if state.loading_domains.contains(&Domain::ToolDetail) {
+    } else if state.is_domain_loading(Domain::ToolDetail) {
         lines.push(Line::from(Span::styled(
             format!("  {} Fetching `mise tool {} --json`…", state.spinner_char(), row.name),
             theme::accent(),
@@ -509,11 +509,18 @@ fn build_outdated_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
         width,
     )];
 
-    if state.loading_domains.contains(&Domain::Outdated) {
+    if state.is_domain_loading(Domain::Outdated) {
         lines.push(Line::from(Span::styled(
             format!("  {} Checking `mise outdated --json`…", state.spinner_char()),
             theme::accent(),
         )));
+    } else if let Some(err) = state.domain_error(Domain::Outdated) {
+        lines.extend(empty_state_lines(
+            &format!("{} Outdated Check Failed", glyphs::FAIL),
+            err,
+            Some("Press `O` to retry `mise outdated --json`."),
+        ));
+        return lines;
     }
 
     if state.tools_vm.outdated.is_empty() {
@@ -573,11 +580,18 @@ fn build_outdated_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
 fn build_audit_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
     let mut lines = vec![section_divider("SECURITY AUDIT (OSV.dev)", width)];
 
-    if state.loading_domains.contains(&Domain::Audit) {
+    if state.is_domain_loading(Domain::Audit) {
         lines.push(Line::from(Span::styled(
             format!("  {} Running `mise audit --json`…", state.spinner_char()),
             theme::accent(),
         )));
+    } else if let Some(err) = state.domain_error(Domain::Audit) {
+        lines.extend(empty_state_lines(
+            &format!("{} Security Audit Failed", glyphs::FAIL),
+            err,
+            Some("Press `A` to retry `mise audit --json`."),
+        ));
+        return lines;
     }
 
     let Some(report) = &state.tools_vm.audit else {
@@ -662,7 +676,7 @@ fn build_audit_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
 fn build_lock_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
     let mut lines = vec![section_divider("MISE.LOCK DRY-RUN PREVIEW", width)];
 
-    if state.loading_domains.contains(&Domain::LockDryRun) {
+    if state.is_domain_loading(Domain::LockDryRun) {
         lines.push(Line::from(Span::styled(
             format!("  {} Computing `mise lock --dry-run`…", state.spinner_char()),
             theme::accent(),

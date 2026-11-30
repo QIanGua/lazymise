@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -18,10 +18,50 @@ const SIGKILL_GRACE: Duration = Duration::from_millis(400);
 const KILL_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_LINE_BYTES: usize = 65_536;
 
-#[derive(Debug)]
-struct ActiveJob {
-    pid: Option<u32>,
-    killed: Arc<AtomicBool>,
+/// Explicit lifecycle phase for an active background process inside `BackgroundRunner`.
+///
+/// Replaces the implicit `(pid: Option<u32>, killed: AtomicBool)` pair so every transition
+/// (`Spawning -> Running -> Terminating` or `Spawning -> CancelledBeforeSpawn`) happens
+/// atomically under the mutex and `kill_job` is strictly idempotent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JobPhase {
+    /// Registered in `active_jobs`, waiting for `Command::spawn()` to return a PID.
+    Spawning,
+    /// `kill_job` / `kill_all` arrived before `Command::spawn()` completed.
+    CancelledBeforeSpawn,
+    /// Process group `pid` is live.
+    Running { pid: u32 },
+    /// `SIGTERM` has been sent and a single `SIGKILL` escalation timer is active.
+    Terminating { pid: u32 },
+}
+
+impl JobPhase {
+    fn pid(self) -> Option<u32> {
+        match self {
+            JobPhase::Running { pid } | JobPhase::Terminating { pid } => Some(pid),
+            JobPhase::Spawning | JobPhase::CancelledBeforeSpawn => None,
+        }
+    }
+
+    fn was_killed(self) -> bool {
+        matches!(
+            self,
+            JobPhase::Terminating { .. } | JobPhase::CancelledBeforeSpawn
+        )
+    }
+}
+
+/// Outcome of requesting termination of a background job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KillOutcome {
+    /// Transitioned `Running -> Terminating`, sent `SIGTERM`, and scheduled `SIGKILL` escalation.
+    SentSigterm,
+    /// Transitioned `Spawning -> CancelledBeforeSpawn` before the process started.
+    CancelledBeforeSpawn,
+    /// Job was already in `Terminating` or `CancelledBeforeSpawn` (idempotent no-op).
+    AlreadyTerminating,
+    /// Job is no longer active.
+    NotRunning,
 }
 
 /// Manages concurrent background processes with unique `JobId`s, Unix process-group isolation,
@@ -30,7 +70,7 @@ struct ActiveJob {
 pub struct BackgroundRunner {
     tx: Sender<AppEvent>,
     next_id: AtomicU64,
-    active_jobs: Arc<Mutex<HashMap<JobId, ActiveJob>>>,
+    active_jobs: Arc<Mutex<HashMap<JobId, JobPhase>>>,
 }
 
 impl BackgroundRunner {
@@ -117,15 +157,8 @@ impl BackgroundRunner {
         args: Vec<String>,
         envs: Vec<(String, String)>,
     ) {
-        let killed = Arc::new(AtomicBool::new(false));
         if let Ok(mut map) = self.active_jobs.lock() {
-            map.insert(
-                job_id,
-                ActiveJob {
-                    pid: None,
-                    killed: Arc::clone(&killed),
-                },
-            );
+            map.insert(job_id, JobPhase::Spawning);
         }
 
         let tx = self.tx.clone();
@@ -134,8 +167,21 @@ impl BackgroundRunner {
         thread::spawn(move || {
             let start = Instant::now();
 
-            if killed.load(Ordering::SeqCst) {
-                remove_active_job(&active_jobs, job_id);
+            // Check if killed before `Command::spawn()` ran.
+            let cancelled_before_spawn = active_jobs
+                .lock()
+                .ok()
+                .map(|mut map| {
+                    if matches!(map.get(&job_id), Some(JobPhase::CancelledBeforeSpawn) | None) {
+                        map.remove(&job_id);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+
+            if cancelled_before_spawn {
                 let _ = tx.send(AppEvent::Runner(RunnerEvent::Started {
                     job_id,
                     pid: None,
@@ -206,19 +252,31 @@ impl BackgroundRunner {
             };
 
             let pid = child.id();
-            if let Ok(mut map) = active_jobs.lock()
-                && let Some(entry) = map.get_mut(&job_id)
-            {
-                entry.pid = Some(pid);
-            }
+            // Atomic transition under mutex: either Spawning -> Running{pid}, or
+            // CancelledBeforeSpawn -> Terminating{pid} if kill raced with Command::spawn().
+            let raced_kill = if let Ok(mut map) = active_jobs.lock() {
+                match map.get_mut(&job_id) {
+                    Some(phase @ JobPhase::Spawning) => {
+                        *phase = JobPhase::Running { pid };
+                        false
+                    }
+                    Some(phase @ JobPhase::CancelledBeforeSpawn) => {
+                        *phase = JobPhase::Terminating { pid };
+                        true
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
 
             let _ = tx.send(AppEvent::Runner(RunnerEvent::Started {
                 job_id,
                 pid: Some(pid),
             }));
 
-            // Handle kill requests that raced with `Command::spawn()`.
-            if killed.load(Ordering::SeqCst) {
+            if raced_kill {
+                let _ = tx.send(AppEvent::Runner(RunnerEvent::Terminating { job_id }));
                 send_process_group_signal(pid, SignalKind::Term);
                 schedule_sigkill_escalation(Arc::clone(&active_jobs), job_id, pid);
             }
@@ -248,9 +306,9 @@ impl BackgroundRunner {
             let _ = h_out.join();
             let _ = h_err.join();
 
-            remove_active_job(&active_jobs, job_id);
+            let final_phase = remove_active_job(&active_jobs, job_id);
+            let was_killed = final_phase.is_some_and(JobPhase::was_killed);
 
-            let was_killed = killed.load(Ordering::SeqCst);
             let _ = tx.send(AppEvent::Runner(RunnerEvent::Finished {
                 job_id,
                 exit_code,
@@ -261,48 +319,81 @@ impl BackgroundRunner {
     }
 
     /// Terminate a running job's process group cleanly (`SIGTERM`, escalating to `SIGKILL` after grace period).
-    pub fn kill_job(&self, job_id: JobId) -> bool {
-        let pid = {
-            let Ok(map) = self.active_jobs.lock() else {
-                return false;
+    /// Strictly idempotent: calling again while already terminating does not re-send signals or spawn extra threads.
+    pub fn kill_job_checked(&self, job_id: JobId) -> KillOutcome {
+        let transition = {
+            let Ok(mut map) = self.active_jobs.lock() else {
+                return KillOutcome::NotRunning;
             };
-            let Some(entry) = map.get(&job_id) else {
-                return false;
-            };
-            entry.killed.store(true, Ordering::SeqCst);
-            entry.pid
+            match map.get_mut(&job_id) {
+                Some(phase @ JobPhase::Running { .. }) => {
+                    let JobPhase::Running { pid } = *phase else {
+                        unreachable!()
+                    };
+                    *phase = JobPhase::Terminating { pid };
+                    (KillOutcome::SentSigterm, Some(pid))
+                }
+                Some(phase @ JobPhase::Spawning) => {
+                    *phase = JobPhase::CancelledBeforeSpawn;
+                    (KillOutcome::CancelledBeforeSpawn, None)
+                }
+                Some(JobPhase::Terminating { .. } | JobPhase::CancelledBeforeSpawn) => {
+                    (KillOutcome::AlreadyTerminating, None)
+                }
+                None => (KillOutcome::NotRunning, None),
+            }
         };
 
-        if let Some(pid) = pid {
+        if let (KillOutcome::SentSigterm, Some(pid)) = transition {
+            let _ = self
+                .tx
+                .send(AppEvent::Runner(RunnerEvent::Terminating { job_id }));
             send_process_group_signal(pid, SignalKind::Term);
             schedule_sigkill_escalation(Arc::clone(&self.active_jobs), job_id, pid);
         }
-        true
+
+        transition.0
+    }
+
+    /// Convenience wrapper returning `true` when this call initiated termination/cancellation.
+    pub fn kill_job(&self, job_id: JobId) -> bool {
+        matches!(
+            self.kill_job_checked(job_id),
+            KillOutcome::SentSigterm | KillOutcome::CancelledBeforeSpawn
+        )
     }
 
     /// Terminate all active background jobs synchronously (called on clean shutdown or `Drop`)
     /// so no child process trees survive as orphans.
     pub fn kill_all(&self) {
-        let snapshot: Vec<(JobId, Option<u32>)> = {
-            let Ok(map) = self.active_jobs.lock() else {
+        let pids_to_term: Vec<u32> = {
+            let Ok(mut map) = self.active_jobs.lock() else {
                 return;
             };
-            map.iter()
-                .map(|(&id, entry)| {
-                    entry.killed.store(true, Ordering::SeqCst);
-                    (id, entry.pid)
-                })
-                .collect()
+            if map.is_empty() {
+                return;
+            }
+            let mut pids = Vec::new();
+            for phase in map.values_mut() {
+                match *phase {
+                    JobPhase::Running { pid } => {
+                        *phase = JobPhase::Terminating { pid };
+                        pids.push(pid);
+                    }
+                    JobPhase::Spawning => {
+                        *phase = JobPhase::CancelledBeforeSpawn;
+                    }
+                    JobPhase::Terminating { pid } => {
+                        pids.push(pid);
+                    }
+                    JobPhase::CancelledBeforeSpawn => {}
+                }
+            }
+            pids
         };
 
-        if snapshot.is_empty() {
-            return;
-        }
-
-        for (_, pid) in &snapshot {
-            if let Some(pid) = pid {
-                send_process_group_signal(*pid, SignalKind::Term);
-            }
+        for pid in pids_to_term {
+            send_process_group_signal(pid, SignalKind::Term);
         }
 
         let deadline = Instant::now() + SIGKILL_GRACE;
@@ -317,7 +408,7 @@ impl BackgroundRunner {
             let Ok(map) = self.active_jobs.lock() else {
                 return;
             };
-            map.values().filter_map(|e| e.pid).collect()
+            map.values().filter_map(|p| p.pid()).collect()
         };
 
         for pid in remaining {
@@ -351,10 +442,11 @@ impl Drop for BackgroundRunner {
     }
 }
 
-fn remove_active_job(active_jobs: &Arc<Mutex<HashMap<JobId, ActiveJob>>>, job_id: JobId) {
-    if let Ok(mut map) = active_jobs.lock() {
-        map.remove(&job_id);
-    }
+fn remove_active_job(
+    active_jobs: &Arc<Mutex<HashMap<JobId, JobPhase>>>,
+    job_id: JobId,
+) -> Option<JobPhase> {
+    active_jobs.lock().ok().and_then(|mut map| map.remove(&job_id))
 }
 
 #[derive(Clone, Copy)]
@@ -375,7 +467,7 @@ fn send_process_group_signal(pid: u32, kind: SignalKind) {
         SignalKind::Term => libc::SIGTERM,
         SignalKind::Kill => libc::SIGKILL,
     };
-    // SAFETY: sending a signal to the dedicated process group `-raw_pid` created via `process_group(0)`.
+    // SAFETY: sending a signal to the dedicated process group `-raw_pid` created via `setsid()`.
     unsafe {
         let rc = libc::kill(-raw_pid, sig);
         if rc != 0 {
@@ -389,29 +481,29 @@ fn send_process_group_signal(pid: u32, kind: SignalKind) {
 fn send_process_group_signal(_pid: u32, _kind: SignalKind) {}
 
 fn schedule_sigkill_escalation(
-    active_jobs: Arc<Mutex<HashMap<JobId, ActiveJob>>>,
+    active_jobs: Arc<Mutex<HashMap<JobId, JobPhase>>>,
     job_id: JobId,
     pid: u32,
 ) {
     thread::spawn(move || {
         let deadline = Instant::now() + SIGKILL_GRACE;
         while Instant::now() < deadline {
-            let still_same = active_jobs
+            let still_terminating = active_jobs
                 .lock()
                 .ok()
-                .and_then(|m| m.get(&job_id).and_then(|e| e.pid))
-                == Some(pid);
-            if !still_same {
+                .and_then(|m| m.get(&job_id).copied())
+                == Some(JobPhase::Terminating { pid });
+            if !still_terminating {
                 return;
             }
             thread::sleep(KILL_POLL_INTERVAL);
         }
-        let still_same = active_jobs
+        let still_terminating = active_jobs
             .lock()
             .ok()
-            .and_then(|m| m.get(&job_id).and_then(|e| e.pid))
-            == Some(pid);
-        if still_same {
+            .and_then(|m| m.get(&job_id).copied())
+            == Some(JobPhase::Terminating { pid });
+        if still_terminating {
             send_process_group_signal(pid, SignalKind::Kill);
         }
     });
@@ -528,6 +620,11 @@ mod tests {
                         });
                         if let Some(rec) = records.get_mut(&job_id) {
                             rec.pid = pid;
+                        }
+                    }
+                    RunnerEvent::Terminating { job_id } => {
+                        if let Some(rec) = records.get_mut(&job_id) {
+                            rec.status = JobStatus::Terminating;
                         }
                     }
                     RunnerEvent::Output {
@@ -844,7 +941,10 @@ mod tests {
         }
         assert!(ready, "child should become ready with SIGTERM trapped");
 
-        assert!(runner.kill_job(id));
+        assert_eq!(runner.kill_job_checked(id), KillOutcome::SentSigterm);
+        // Second kill while SIGTERM-trapped process is still alive must be strictly idempotent.
+        assert_eq!(runner.kill_job_checked(id), KillOutcome::AlreadyTerminating);
+        assert!(!runner.kill_job(id));
 
         let mut finished = None;
         let finish_deadline = Instant::now() + Duration::from_secs(5);

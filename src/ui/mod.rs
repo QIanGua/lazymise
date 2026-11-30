@@ -282,14 +282,14 @@ fn render_header(
 fn build_header_right_spans(state: &AppState) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
 
-    if !state.loading_domains.is_empty() {
+    if state.domain_states.any_loading() {
         let names: Vec<String> = state
-            .loading_domains
-            .iter()
+            .domain_states
+            .loading_domains()
             .take(2)
-            .map(ToString::to_string)
+            .map(|d| d.to_string())
             .collect();
-        let extra = state.loading_domains.len().saturating_sub(2);
+        let extra = state.domain_states.loading_count().saturating_sub(2);
         let label = if extra > 0 {
             format!("[{} {}, +{}]", state.spinner_char(), names.join(","), extra)
         } else {
@@ -369,7 +369,7 @@ fn build_header_job_status_span(state: &AppState, compact: bool) -> Option<Span<
             format!("[⊘ {name} killed]"),
             theme::warning(),
         )),
-        JobStatus::Running => None,
+        JobStatus::Running | JobStatus::Terminating => None,
     }
 }
 
