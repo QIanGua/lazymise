@@ -8,8 +8,9 @@ use crate::action::{
 };
 use crate::app::keymap::context_menu_items;
 use crate::app::state::{
-    AppState, ArgField, ArgFieldKind, ConfirmAction, FORCE_QUIT_WINDOW, ForegroundRequest, Overlay,
-    RegistryStep, SECRET_REVEAL_TTL, TextInput,
+    AppState, ArgField, ArgFieldKind, ArgsFocus, ConfirmAction, EnvFormFocus, EnvFormMode,
+    FORCE_QUIT_WINDOW, ForegroundRequest, Overlay, QuitGuard, RegistryStep, SECRET_REVEAL_TTL,
+    TargetFilePolicy, TextInput,
 };
 use crate::events::{
     CommandSource, JobId, JobOutputLine, JobRecord, JobStatus, MiseDataEvent, MisePayload,
@@ -190,22 +191,25 @@ pub fn apply_action(
                     action: ConfirmAction::QuitWithRunningJobs,
                 };
             } else {
-                state.should_quit = true;
+                state.request_exit();
             }
         }
         Action::ForceQuit => {
             let running = state.running_jobs_count();
             let now = Instant::now();
             if running == 0 {
-                state.should_quit = true;
-            } else if state
-                .ctrl_c_armed_at
-                .is_some_and(|at| now.saturating_duration_since(at) <= FORCE_QUIT_WINDOW)
-            {
+                state.request_exit();
+            } else if matches!(
+                state.quit_guard,
+                QuitGuard::Armed { expires_at } if expires_at > now
+            ) {
                 runner.kill_all();
-                state.should_quit = true;
+                state.quit_guard = QuitGuard::Idle;
+                state.request_exit();
             } else {
-                state.ctrl_c_armed_at = Some(now);
+                state.quit_guard = QuitGuard::Armed {
+                    expires_at: now + FORCE_QUIT_WINDOW,
+                };
                 state.push_toast(
                     ToastLevel::Warning,
                     format!(
@@ -567,7 +571,7 @@ pub fn apply_action(
                 if let Some(path) = task.editable_path() {
                     let path_buf = PathBuf::from(path);
                     let line = find_task_line_in_file(&path_buf, &task.name);
-                    state.pending_fg = Some(ForegroundRequest::EditFile {
+                    state.request_foreground(ForegroundRequest::EditFile {
                         path: path_buf,
                         line,
                     });
@@ -606,9 +610,10 @@ pub fn apply_action(
                 loader.request_domain(state.generation, state.profile.clone(), Domain::Registry, None);
             }
             state.overlay = Overlay::RegistryPicker {
-                query: TextInput::default(),
-                selected: 0,
-                step: RegistryStep::SearchTool,
+                step: RegistryStep::SearchTool {
+                    query: TextInput::default(),
+                    selected: 0,
+                },
             };
         }
         Action::ToolInstallAll => {
@@ -849,7 +854,7 @@ pub fn apply_action(
                     .detail_for(&tool.name)
                     .and_then(|d| d.backend.as_deref());
                 let line = find_tool_line_in_file(&path_buf, &tool.name, backend);
-                state.pending_fg = Some(ForegroundRequest::EditFile {
+                state.request_foreground(ForegroundRequest::EditFile {
                     path: path_buf,
                     line,
                 });
@@ -862,13 +867,14 @@ pub fn apply_action(
         Action::EnvAddNew => {
             let (target_files, target_idx) = build_env_target_files_for(state, None);
             state.overlay = Overlay::EnvSetForm {
-                key: TextInput::default(),
+                mode: EnvFormMode::Create {
+                    key: TextInput::default(),
+                },
                 value: TextInput::default(),
                 target_files,
                 target_idx,
-                target_overridden: false,
-                focused_field: 0,
-                is_edit: false,
+                target_policy: TargetFilePolicy::AutoRouted,
+                focus: EnvFormFocus::Key,
             };
         }
         Action::EnvAddOrEdit => {
@@ -889,24 +895,24 @@ pub fn apply_action(
                     TextInput::new(row.value)
                 };
                 state.overlay = Overlay::EnvSetForm {
-                    key: TextInput::new(row.key),
+                    mode: EnvFormMode::Edit { fixed_key: row.key },
                     value: initial_val,
                     target_files,
                     target_idx,
-                    target_overridden: false,
-                    focused_field: 1,
-                    is_edit: true,
+                    target_policy: TargetFilePolicy::AutoRouted,
+                    focus: EnvFormFocus::Value,
                 };
             } else {
                 let (target_files, target_idx) = build_env_target_files_for(state, None);
                 state.overlay = Overlay::EnvSetForm {
-                    key: TextInput::default(),
+                    mode: EnvFormMode::Create {
+                        key: TextInput::default(),
+                    },
                     value: TextInput::default(),
                     target_files,
                     target_idx,
-                    target_overridden: false,
-                    focused_field: 0,
-                    is_edit: false,
+                    target_policy: TargetFilePolicy::AutoRouted,
+                    focus: EnvFormFocus::Key,
                 };
             }
         }
@@ -980,7 +986,7 @@ pub fn apply_action(
                             .map(|d| d.line as usize)
                     })
                     .flatten();
-                state.pending_fg = Some(ForegroundRequest::EditFile {
+                state.request_foreground(ForegroundRequest::EditFile {
                     path: PathBuf::from(&cfg.entry.path),
                     line: first_diag_line,
                 });
@@ -1251,7 +1257,7 @@ pub fn execute_confirmed(
     match action {
         ConfirmAction::QuitWithRunningJobs => {
             runner.kill_all();
-            state.should_quit = true;
+            state.request_exit();
         }
         ConfirmAction::MiseCommand {
             args,
@@ -1261,7 +1267,7 @@ pub fn execute_confirmed(
         } => {
             if foreground {
                 state.stats.record_mise_args(&args);
-                state.pending_fg = Some(ForegroundRequest::RunMiseCommand {
+                state.request_foreground(ForegroundRequest::RunMiseCommand {
                     args,
                     wait_for_enter: true,
                     reload_after,
@@ -1309,7 +1315,7 @@ pub fn launch_task_execution(
         .is_some_and(|t| t.interactive || t.raw);
 
     if !background || requires_tty {
-        state.pending_fg = Some(ForegroundRequest::RunTask {
+        state.request_foreground(ForegroundRequest::RunTask {
             name: task_name,
             args: extra_args,
             force,
@@ -1401,16 +1407,23 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent) {
         }
         MisePayload::TaskInfo { task_name, task } => {
             // If TaskArgsForm is currently open for this task with empty fields, hydrate usage_spec fields
+            // without hijacking focus if the user has already started typing in `extra_args`.
             if let Overlay::TaskArgsForm {
                 task_name: ref open_task,
                 ref mut fields,
+                ref extra_args,
+                ref mut focus,
                 ..
             } = state.overlay
                 && open_task == &task_name
                 && fields.is_empty()
                 && let Some(spec) = &task.usage_spec
             {
-                *fields = build_arg_fields(spec);
+                let hydrated = build_arg_fields(spec);
+                if !hydrated.is_empty() && extra_args.value.is_empty() {
+                    *focus = ArgsFocus::Field(0);
+                }
+                *fields = hydrated;
             }
             state.task_info_cache.insert(task_name, *task);
         }
@@ -1455,8 +1468,8 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent) {
                         ref tool,
                         versions: ref mut existing,
                         ref mut loading,
+                        ..
                     },
-                ..
             } = state.overlay
                 && tool == &tool_name
             {
@@ -2040,6 +2053,11 @@ fn open_task_args_form(
         );
     }
 
+    let focus = if fields.is_empty() {
+        ArgsFocus::ExtraArgs { history_idx: None }
+    } else {
+        ArgsFocus::Field(0)
+    };
     state.overlay = Overlay::TaskArgsForm {
         task_name: task.name.clone(),
         background,
@@ -2047,8 +2065,7 @@ fn open_task_args_form(
         fields,
         extra_args: TextInput::default(),
         recent_args,
-        recent_idx: None,
-        focused_field: 0,
+        focus,
     };
 }
 

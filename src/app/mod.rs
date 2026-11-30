@@ -322,7 +322,7 @@ mod tests {
 
         // `q` opens Confirm instead of quitting immediately
         app.handle_event(key(KeyCode::Char('q')));
-        assert!(!app.state.should_quit);
+        assert!(!app.state.is_exiting());
         assert!(matches!(app.state.overlay, Overlay::Confirm { .. }));
 
         // Cancel confirm
@@ -331,8 +331,8 @@ mod tests {
 
         // First Ctrl-C arms force quit with warning toast
         app.handle_event(ctrl('c'));
-        assert!(!app.state.should_quit);
-        assert!(app.state.ctrl_c_armed_at.is_some());
+        assert!(!app.state.is_exiting());
+        assert!(app.state.is_force_quit_armed());
         assert_eq!(
             app.state.active_toast().map(|t| t.level),
             Some(ToastLevel::Warning)
@@ -340,7 +340,7 @@ mod tests {
 
         // Second Ctrl-C exits
         app.handle_event(ctrl('c'));
-        assert!(app.state.should_quit);
+        assert!(app.state.is_exiting());
     }
 
     #[test]
@@ -688,7 +688,7 @@ mod tests {
         // Select "build" (row 1 after group header) and press Enter -> background job, no pending_fg
         app.state.list_states.tasks.select(Some(1));
         app.handle_event(key(KeyCode::Enter));
-        assert!(app.state.pending_fg.is_none());
+        assert!(app.state.pending_foreground().is_none());
         assert_eq!(app.state.running_jobs_count(), 1);
         assert_eq!(app.state.task_subview, TaskSubView::Output);
         app.runner.kill_all();
@@ -696,17 +696,17 @@ mod tests {
         // Explicit `T` still allows interactive foreground TTY handoff
         app.handle_event(key(KeyCode::Char('T')));
         assert!(matches!(
-            app.state.pending_fg,
-            Some(ForegroundRequest::RunTask { ref name, .. }) if name == "build"
+            app.state.pending_foreground(),
+            Some(ForegroundRequest::RunTask { name, .. }) if name == "build"
         ));
-        app.state.pending_fg = None;
+        app.state.take_foreground_request();
 
         // Confirming `mise install` on Tools panel runs in background (no pending_fg)
         app.handle_event(key(KeyCode::Char('2')));
         app.handle_event(key(KeyCode::Char('i')));
         assert!(matches!(app.state.overlay, Overlay::Confirm { .. }));
         app.handle_event(key(KeyCode::Enter));
-        assert!(app.state.pending_fg.is_none());
+        assert!(app.state.pending_foreground().is_none());
         assert!(app.state.jobs.values().any(|j| j.label == "mise install"));
         app.runner.kill_all();
     }
@@ -736,26 +736,26 @@ mod tests {
         app.state.list_states.tasks.select(Some(1));
         app.handle_event(key(KeyCode::Enter));
         assert!(matches!(
-            app.state.pending_fg,
-            Some(ForegroundRequest::RunTask { ref name, force: false, .. }) if name == "dev"
+            app.state.pending_foreground(),
+            Some(ForegroundRequest::RunTask { name, force: false, .. }) if name == "dev"
         ));
         assert_eq!(app.state.running_jobs_count(), 0);
-        app.state.pending_fg = None;
+        app.state.take_foreground_request();
 
         app.handle_event(key(KeyCode::Char('f')));
         assert!(matches!(
-            app.state.pending_fg,
-            Some(ForegroundRequest::RunTask { ref name, force: true, .. }) if name == "dev"
+            app.state.pending_foreground(),
+            Some(ForegroundRequest::RunTask { name, force: true, .. }) if name == "dev"
         ));
         assert_eq!(app.state.running_jobs_count(), 0);
-        app.state.pending_fg = None;
+        app.state.take_foreground_request();
 
         // `raw = true` tasks also hand off to foreground TTY instead of hanging in background
         app.state.list_states.tasks.select(Some(2));
         app.handle_event(key(KeyCode::Enter));
         assert!(matches!(
-            app.state.pending_fg,
-            Some(ForegroundRequest::RunTask { ref name, .. }) if name == "repl"
+            app.state.pending_foreground(),
+            Some(ForegroundRequest::RunTask { name, .. }) if name == "repl"
         ));
         assert_eq!(app.state.running_jobs_count(), 0);
     }
@@ -835,5 +835,79 @@ mod tests {
         }));
         assert_eq!(app.state.domain_error(Domain::Outdated), None);
         assert!(!app.state.domain_states.needs_fetch(Domain::Outdated, 2));
+    }
+
+    #[test]
+    fn wakeup_schedule_distinguishes_idle_deadline_and_animate() {
+        use crate::app::state::WakeupSchedule;
+
+        let (mut app, _rx) = test_app();
+        // Clean idle state -> 0% CPU Idle
+        assert_eq!(app.state.wakeup_schedule(), WakeupSchedule::Idle);
+
+        // Toast or secret reveal -> exact Deadline (NOT 10Hz Animate!)
+        app.state.push_toast(ToastLevel::Info, "Saved");
+        assert!(matches!(
+            app.state.wakeup_schedule(),
+            WakeupSchedule::Deadline(_)
+        ));
+        assert!(!app.state.has_active_animations());
+
+        // Active loading domain -> Animate (10Hz spinner)
+        app.state.domain_states.mark_loading(Domain::Outdated, 1);
+        assert_eq!(app.state.wakeup_schedule(), WakeupSchedule::Animate);
+        assert!(app.state.has_active_animations());
+    }
+
+    #[test]
+    fn async_task_info_hydration_preserves_extra_args_focus_when_user_typed() {
+        use crate::app::state::{ArgsFocus, TextInput};
+        use crate::mise::schema::{TaskUsageSpec, UsageArg, UsageCmd};
+
+        let (mut app, _rx) = test_app();
+        app.state.overlay = Overlay::TaskArgsForm {
+            task_name: "deploy".into(),
+            background: true,
+            force: false,
+            fields: Vec::new(),
+            extra_args: TextInput::new("--dry-run"),
+            recent_args: Vec::new(),
+            focus: ArgsFocus::ExtraArgs { history_idx: None },
+        };
+
+        // Late TaskInfo arrives after user already typed in extra_args -> focus must stay on ExtraArgs
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation: 1,
+            domain: Domain::TaskInfo,
+            payload: MisePayload::TaskInfo {
+                task_name: "deploy".into(),
+                task: Box::new(MiseTask {
+                    name: "deploy".into(),
+                    usage_spec: Some(TaskUsageSpec {
+                        cmd: UsageCmd {
+                            args: vec![UsageArg {
+                                name: "env".into(),
+                                required: true,
+                                ..Default::default()
+                            }],
+                            flags: vec![],
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            },
+            log_entry: None,
+        }));
+
+        assert!(matches!(
+            app.state.overlay,
+            Overlay::TaskArgsForm {
+                ref fields,
+                focus: ArgsFocus::ExtraArgs { .. },
+                ..
+            } if fields.len() == 1
+        ));
     }
 }

@@ -10,8 +10,9 @@ use crate::app::keymap::{KeyScope, help_entries, palette_items};
 use crate::app::overlay::{compute_jump_hints, filtered_profile_candidates};
 use crate::app::reducer::validate_scaffold_project_name;
 use crate::app::state::{
-    AppState, ArgField, ArgFieldKind, ConfirmAction, GenerateItem, GenerateKind, MenuItem, Overlay,
-    RegistryStep, StatsScope, TextInput,
+    AppState, ArgField, ArgFieldKind, ArgsFocus, ConfirmAction, EnvFormFocus, EnvFormMode,
+    GenerateItem, GenerateKind, InstallScope, MenuItem, Overlay, RegistryStep, StatsScope,
+    TextInput,
 };
 use crate::model::env::EnvRow;
 use crate::model::fuzzy::fuzzy_match;
@@ -71,8 +72,7 @@ pub fn render(frame: &mut Frame, state: &AppState, layout_map: &mut LayoutMap) {
             fields,
             extra_args,
             recent_args,
-            focused_field,
-            ..
+            focus,
         } => {
             render_task_args_form(
                 frame,
@@ -83,34 +83,28 @@ pub fn render(frame: &mut Frame, state: &AppState, layout_map: &mut LayoutMap) {
                 fields,
                 extra_args,
                 recent_args,
-                *focused_field,
+                *focus,
                 layout_map,
             );
         }
-        Overlay::RegistryPicker {
-            query,
-            selected,
-            step,
-        } => {
-            render_registry_picker(frame, state, query, *selected, step, layout_map);
+        Overlay::RegistryPicker { step } => {
+            render_registry_picker(frame, state, step, layout_map);
         }
         Overlay::EnvSetForm {
-            key,
+            mode,
             value,
             target_files,
             target_idx,
-            focused_field,
-            is_edit,
+            focus,
             ..
         } => {
             render_env_set_form(
                 frame,
-                key,
+                mode,
                 value,
                 target_files,
                 *target_idx,
-                *focused_field,
-                *is_edit,
+                *focus,
                 layout_map,
             );
         }
@@ -1096,7 +1090,7 @@ fn render_task_args_form(
     fields: &[ArgField],
     extra_args: &TextInput,
     recent_args: &[String],
-    focused_field: usize,
+    focus: ArgsFocus,
     layout_map: &mut LayoutMap,
 ) {
     let area = frame.area();
@@ -1140,7 +1134,7 @@ fn render_task_args_form(
     let val_budget = (inner.width as usize).saturating_sub(24).max(8);
 
     for (idx, field) in fields.iter().enumerate() {
-        let is_focused = idx == focused_field;
+        let is_focused = focus == ArgsFocus::Field(idx);
         let req = if field.required { "*" } else { " " };
         let label = field.flag.as_deref().unwrap_or(&field.name);
         let mut row_spans = vec![
@@ -1214,7 +1208,7 @@ fn render_task_args_form(
         lines.push(Line::from(row_spans));
     }
 
-    let extra_focused = focused_field >= fields.len();
+    let extra_focused = matches!(focus, ArgsFocus::ExtraArgs { .. });
     let mut extra_spans = vec![
         Span::styled(
             if extra_focused { "▸ " } else { "  " },
@@ -1237,7 +1231,8 @@ fn render_task_args_form(
     lines.push(Line::from(extra_spans));
 
     // Contextual help for the focused field
-    if let Some(field) = fields.get(focused_field)
+    if let ArgsFocus::Field(idx) = focus
+        && let Some(field) = fields.get(idx)
         && !field.help.is_empty()
     {
         lines.push(Line::from(""));
@@ -1291,8 +1286,6 @@ fn render_task_args_form(
 fn render_registry_picker(
     frame: &mut Frame,
     state: &AppState,
-    query: &TextInput,
-    selected: usize,
     step: &RegistryStep,
     layout_map: &mut LayoutMap,
 ) {
@@ -1307,7 +1300,8 @@ fn render_registry_picker(
     frame.render_widget(Clear, modal);
 
     match step {
-        RegistryStep::SearchTool => {
+        RegistryStep::SearchTool { query, selected } => {
+            let selected = *selected;
             let total_reg = if !state.tools_vm.registry.is_empty() {
                 state.tools_vm.registry.len()
             } else {
@@ -1494,9 +1488,12 @@ fn render_registry_picker(
         }
         RegistryStep::PickVersion {
             tool,
+            query,
+            selected,
             versions,
             loading,
         } => {
+            let selected = *selected;
             let block = modal_block(
                 &format!(
                     "Add `{tool}` — Step 2/3: Pick Version{}",
@@ -1605,7 +1602,12 @@ fn render_registry_picker(
                 true,
             );
         }
-        RegistryStep::PickScope { tool, version, .. } => {
+        RegistryStep::PickScope {
+            tool,
+            version,
+            scope,
+            ..
+        } => {
             let block = modal_block(
                 &format!("Add `{tool}@{version}` — Step 3/3: Target Scope"),
                 "Enter / 1 / 2: confirm  ↑/↓: move  Esc: back to version",
@@ -1647,7 +1649,10 @@ fn render_registry_picker(
                 })
                 .collect();
 
-            let clamped = selected.min(1);
+            let clamped = match scope {
+                InstallScope::Project => 0,
+                InstallScope::Global => 1,
+            };
             let mut ls = ListState::default();
             ls.select(Some(clamped));
             frame.render_stateful_widget(
@@ -1662,12 +1667,11 @@ fn render_registry_picker(
 #[allow(clippy::too_many_arguments)]
 fn render_env_set_form(
     frame: &mut Frame,
-    key: &TextInput,
+    mode: &EnvFormMode,
     value: &TextInput,
     target_files: &[String],
     target_idx: usize,
-    focused_field: usize,
-    is_edit: bool,
+    focus: EnvFormFocus,
     layout_map: &mut LayoutMap,
 ) {
     let area = frame.area();
@@ -1675,7 +1679,7 @@ fn render_env_set_form(
     layout_map.overlay_area = Some(modal);
     frame.render_widget(Clear, modal);
 
-    let title = if is_edit {
+    let title = if mode.is_edit() {
         "Edit Environment Variable (`mise set`)"
     } else {
         "Add Environment Variable (`mise set`)"
@@ -1698,45 +1702,61 @@ fn render_env_set_form(
         .unwrap_or("mise.toml");
 
     let mut key_row = vec![
-        Span::styled(if focused_field == 0 { "▸ " } else { "  " }, theme::label()),
+        Span::styled(
+            if focus == EnvFormFocus::Key { "▸ " } else { "  " },
+            theme::label(),
+        ),
         Span::styled(format!("{:<10} ", "KEY"), theme::accent()),
     ];
-    if is_edit {
-        key_row.push(Span::styled(
-            key.value.clone(),
-            theme::primary().add_modifier(Modifier::BOLD),
-        ));
-        key_row.push(Span::styled("  (locked)", theme::muted()));
-    } else {
-        key_row.push(Span::styled("[", theme::subtle()));
-        key_row.extend(text_input_spans(
-            key,
-            "ENV_VAR_NAME",
-            focused_field == 0,
-            val_budget,
-        ));
-        key_row.push(Span::styled("]", theme::subtle()));
+    match mode {
+        EnvFormMode::Edit { fixed_key } => {
+            key_row.push(Span::styled(
+                fixed_key.clone(),
+                theme::primary().add_modifier(Modifier::BOLD),
+            ));
+            key_row.push(Span::styled("  (locked)", theme::muted()));
+        }
+        EnvFormMode::Create { key } => {
+            key_row.push(Span::styled("[", theme::subtle()));
+            key_row.extend(text_input_spans(
+                key,
+                "ENV_VAR_NAME",
+                focus == EnvFormFocus::Key,
+                val_budget,
+            ));
+            key_row.push(Span::styled("]", theme::subtle()));
+        }
     }
 
     let mut val_row = vec![
-        Span::styled(if focused_field == 1 { "▸ " } else { "  " }, theme::label()),
+        Span::styled(
+            if focus == EnvFormFocus::Value { "▸ " } else { "  " },
+            theme::label(),
+        ),
         Span::styled(format!("{:<10} ", "VALUE"), theme::accent()),
         Span::styled("[", theme::subtle()),
     ];
     val_row.extend(text_input_spans(
         value,
         "value",
-        focused_field == 1,
+        focus == EnvFormFocus::Value,
         val_budget,
     ));
     val_row.push(Span::styled("]", theme::subtle()));
 
     let target_row = Line::from(vec![
-        Span::styled(if focused_field == 2 { "▸ " } else { "  " }, theme::label()),
+        Span::styled(
+            if focus == EnvFormFocus::TargetFile {
+                "▸ "
+            } else {
+                "  "
+            },
+            theme::label(),
+        ),
         Span::styled(format!("{:<10} ", "TARGET"), theme::accent()),
         Span::styled(
             format!("◀ {target_file} ▶"),
-            if focused_field == 2 {
+            if focus == EnvFormFocus::TargetFile {
                 theme::warning().add_modifier(Modifier::BOLD)
             } else {
                 theme::primary()
@@ -1746,8 +1766,9 @@ fn render_env_set_form(
     ]);
 
     let mut lines = vec![Line::from(key_row), Line::from(val_row), target_row];
+    let key_str = mode.key_str();
 
-    if EnvRow::is_sensitive_key(&key.value) {
+    if EnvRow::is_sensitive_key(key_str) {
         if target_file == "mise.local.toml" {
             lines.push(Line::from(vec![
                 Span::styled(format!("  {} ", glyphs::OK), theme::success()),
@@ -1767,15 +1788,15 @@ fn render_env_set_form(
         }
     }
 
-    let preview_val = if EnvRow::is_sensitive_key(&key.value) && !value.value.is_empty() {
+    let preview_val = if EnvRow::is_sensitive_key(key_str) && !value.value.is_empty() {
         "••••••••"
     } else {
         &value.value
     };
     let cmd_preview = if target_file == "mise.toml" {
-        format!("mise set {}={preview_val}", key.value)
+        format!("mise set {key_str}={preview_val}")
     } else {
-        format!("mise set --file {target_file} {}={preview_val}", key.value)
+        format!("mise set --file {target_file} {key_str}={preview_val}")
     };
     lines.push(Line::from(""));
     lines.push(Line::from(vec![

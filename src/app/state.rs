@@ -204,12 +204,35 @@ pub enum ConfirmAction {
     },
 }
 
-/// Interactive step inside the Registry fuzzy search & install modal.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Target installation scope in the Registry Picker wizard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InstallScope {
+    #[default]
+    Project,
+    Global,
+}
+
+impl InstallScope {
+    pub fn toggle(self) -> Self {
+        match self {
+            InstallScope::Project => InstallScope::Global,
+            InstallScope::Global => InstallScope::Project,
+        }
+    }
+}
+
+/// Step-scoped state machine inside the Registry fuzzy search & install modal.
+/// Each variant owns only the fields meaningful in that step.
+#[derive(Debug, Clone)]
 pub enum RegistryStep {
-    SearchTool,
+    SearchTool {
+        query: TextInput,
+        selected: usize,
+    },
     PickVersion {
         tool: String,
+        query: TextInput,
+        selected: usize,
         versions: Vec<String>,
         loading: bool,
     },
@@ -217,7 +240,76 @@ pub enum RegistryStep {
         tool: String,
         version: String,
         versions: Vec<String>,
+        scope: InstallScope,
     },
+}
+
+/// Explicit focus target inside `Overlay::TaskArgsForm`.
+/// Replaces `focused_field: usize` sentinel arithmetic and protects against async focus drift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArgsFocus {
+    Field(usize),
+    ExtraArgs { history_idx: Option<usize> },
+}
+
+/// Explicit focus target inside `Overlay::EnvSetForm` (replaces raw `0 | 1 | 2` indices).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvFormFocus {
+    Key,
+    Value,
+    TargetFile,
+}
+
+/// Explicit create vs edit mode inside `Overlay::EnvSetForm`.
+#[derive(Debug, Clone)]
+pub enum EnvFormMode {
+    Create { key: TextInput },
+    Edit { fixed_key: String },
+}
+
+impl EnvFormMode {
+    pub fn key_str(&self) -> &str {
+        match self {
+            EnvFormMode::Create { key } => &key.value,
+            EnvFormMode::Edit { fixed_key } => fixed_key,
+        }
+    }
+
+    pub fn is_edit(&self) -> bool {
+        matches!(self, EnvFormMode::Edit { .. })
+    }
+
+    pub fn next_focus(&self, current: EnvFormFocus) -> EnvFormFocus {
+        match (self, current) {
+            (EnvFormMode::Create { .. }, EnvFormFocus::Key) => EnvFormFocus::Value,
+            (EnvFormMode::Create { .. }, EnvFormFocus::Value) => EnvFormFocus::TargetFile,
+            (EnvFormMode::Create { .. }, EnvFormFocus::TargetFile) => EnvFormFocus::Key,
+            (EnvFormMode::Edit { .. }, EnvFormFocus::Value) => EnvFormFocus::TargetFile,
+            (EnvFormMode::Edit { .. }, EnvFormFocus::TargetFile | EnvFormFocus::Key) => {
+                EnvFormFocus::Value
+            }
+        }
+    }
+
+    pub fn prev_focus(&self, current: EnvFormFocus) -> EnvFormFocus {
+        match (self, current) {
+            (EnvFormMode::Create { .. }, EnvFormFocus::Key) => EnvFormFocus::TargetFile,
+            (EnvFormMode::Create { .. }, EnvFormFocus::Value) => EnvFormFocus::Key,
+            (EnvFormMode::Create { .. }, EnvFormFocus::TargetFile) => EnvFormFocus::Value,
+            (EnvFormMode::Edit { .. }, EnvFormFocus::Value) => EnvFormFocus::TargetFile,
+            (EnvFormMode::Edit { .. }, EnvFormFocus::TargetFile | EnvFormFocus::Key) => {
+                EnvFormFocus::Value
+            }
+        }
+    }
+}
+
+/// Whether the `EnvSetForm` target file is still auto-routed or explicitly pinned by the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TargetFilePolicy {
+    #[default]
+    AutoRouted,
+    UserPinned,
 }
 
 /// Interactive input control kind for a `TaskArgsForm` field.
@@ -398,22 +490,18 @@ pub enum Overlay {
         fields: Vec<ArgField>,
         extra_args: TextInput,
         recent_args: Vec<String>,
-        recent_idx: Option<usize>,
-        focused_field: usize,
+        focus: ArgsFocus,
     },
     RegistryPicker {
-        query: TextInput,
-        selected: usize,
         step: RegistryStep,
     },
     EnvSetForm {
-        key: TextInput,
+        mode: EnvFormMode,
         value: TextInput,
         target_files: Vec<String>,
         target_idx: usize,
-        target_overridden: bool,
-        focused_field: usize, // 0=key, 1=value, 2=target_file
-        is_edit: bool,
+        target_policy: TargetFilePolicy,
+        focus: EnvFormFocus,
     },
     GenerateMenu {
         items: Vec<GenerateItem>,
@@ -675,13 +763,46 @@ impl DomainStates {
     }
 }
 
+/// Explicit double-Ctrl-C force-quit arming state when background jobs are running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QuitGuard {
+    #[default]
+    Idle,
+    Armed {
+        expires_at: Instant,
+    },
+}
+
+/// Top-level session lifecycle phase.
+/// Makes `Active`, `ForegroundHandoff`, and `Exiting` strictly mutually exclusive.
+#[derive(Debug, Clone, Default)]
+pub enum SessionPhase {
+    #[default]
+    Active,
+    ForegroundHandoff(ForegroundRequest),
+    Exiting,
+}
+
+/// Event-loop wakeup strategy separating 10Hz spinner animation from exact timer deadlines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeupSchedule {
+    /// Active spinners or running background jobs require 10Hz ticks.
+    Animate,
+    /// Only timed expirations (toasts, secret reveal TTL, Ctrl-C guard) are pending:
+    /// sleep until the exact earliest deadline instead of polling at 10Hz.
+    Deadline(Instant),
+    /// Truly idle: block with 0% CPU until an input, resize, or async event arrives.
+    Idle,
+}
+
 /// Central read/write state of lazymise 2.0.
 /// `ui::render` reads fields and mutates ONLY `list_states` and `detail_scroll.viewport_height/content_len`.
 pub struct AppState {
     pub workdir: PathBuf,
     pub profile: ProfileSpec,
     pub generation: u64,
-    pub should_quit: bool,
+    pub session: SessionPhase,
+    pub quit_guard: QuitGuard,
     pub dirty: bool,
     pub tick_count: u64,
 
@@ -703,8 +824,6 @@ pub struct AppState {
     // Async loading status & feedback
     pub domain_states: DomainStates,
     pub toasts: Vec<Toast>,
-    pub pending_fg: Option<ForegroundRequest>,
-    pub ctrl_c_armed_at: Option<Instant>,
     pub last_click: Option<(Instant, u16, u16)>,
 
     // Panel 1: Tasks
@@ -754,7 +873,8 @@ impl AppState {
             workdir,
             profile: profile.filter(|s| !s.trim().is_empty()),
             generation: 0,
-            should_quit: false,
+            session: SessionPhase::Active,
+            quit_guard: QuitGuard::Idle,
             dirty: true,
             tick_count: 0,
             active_panel: initial_panel,
@@ -776,8 +896,6 @@ impl AppState {
             auto_follow: true,
             domain_states: DomainStates::default(),
             toasts: Vec::new(),
-            pending_fg: None,
-            ctrl_c_armed_at: None,
             last_click: None,
             tasks: Vec::new(),
             show_hidden_tasks: false,
@@ -825,15 +943,52 @@ impl AppState {
         self.toasts.retain(|t| t.expires_at > now);
         let expired_secrets_before = self.revealed_env_keys.len();
         self.revealed_env_keys.retain(|_, exp| *exp > now);
-        let expired_ctrl_c = self
-            .ctrl_c_armed_at
-            .is_some_and(|at| now.saturating_duration_since(at) > FORCE_QUIT_WINDOW);
+        let expired_ctrl_c = matches!(
+            self.quit_guard,
+            QuitGuard::Armed { expires_at } if expires_at <= now
+        );
         if expired_ctrl_c {
-            self.ctrl_c_armed_at = None;
+            self.quit_guard = QuitGuard::Idle;
         }
         self.toasts.len() != before
             || self.revealed_env_keys.len() != expired_secrets_before
             || expired_ctrl_c
+    }
+
+    pub fn is_exiting(&self) -> bool {
+        matches!(self.session, SessionPhase::Exiting)
+    }
+
+    pub fn request_exit(&mut self) {
+        self.session = SessionPhase::Exiting;
+    }
+
+    pub fn request_foreground(&mut self, req: ForegroundRequest) {
+        self.session = SessionPhase::ForegroundHandoff(req);
+    }
+
+    pub fn pending_foreground(&self) -> Option<&ForegroundRequest> {
+        match &self.session {
+            SessionPhase::ForegroundHandoff(req) => Some(req),
+            _ => None,
+        }
+    }
+
+    pub fn take_foreground_request(&mut self) -> Option<ForegroundRequest> {
+        match std::mem::replace(&mut self.session, SessionPhase::Active) {
+            SessionPhase::ForegroundHandoff(req) => Some(req),
+            other => {
+                self.session = other;
+                None
+            }
+        }
+    }
+
+    pub fn is_force_quit_armed(&self) -> bool {
+        matches!(
+            self.quit_guard,
+            QuitGuard::Armed { expires_at } if expires_at > Instant::now()
+        )
     }
 
     pub fn active_toast(&self) -> Option<&Toast> {
@@ -852,12 +1007,34 @@ impl AppState {
         self.domain_states.error(domain)
     }
 
+    pub fn wakeup_schedule(&self) -> WakeupSchedule {
+        if self.domain_states.any_loading() || self.running_jobs_count() > 0 {
+            return WakeupSchedule::Animate;
+        }
+        let mut earliest: Option<Instant> = None;
+        let mut consider = |t: Instant| {
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(t),
+                None => t,
+            });
+        };
+        for toast in &self.toasts {
+            consider(toast.expires_at);
+        }
+        for &exp in self.revealed_env_keys.values() {
+            consider(exp);
+        }
+        if let QuitGuard::Armed { expires_at } = self.quit_guard {
+            consider(expires_at);
+        }
+        match earliest {
+            Some(at) => WakeupSchedule::Deadline(at),
+            None => WakeupSchedule::Idle,
+        }
+    }
+
     pub fn has_active_animations(&self) -> bool {
-        self.domain_states.any_loading()
-            || self.running_jobs_count() > 0
-            || !self.toasts.is_empty()
-            || !self.revealed_env_keys.is_empty()
-            || self.ctrl_c_armed_at.is_some()
+        matches!(self.wakeup_schedule(), WakeupSchedule::Animate)
     }
 
     pub fn format_mise_command(&self, args: &[String]) -> String {

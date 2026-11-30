@@ -478,7 +478,8 @@ mod tests {
         ToolSubView,
     };
     use crate::app::state::{
-        ArgField, ConfirmAction, GenerateItem, GenerateKind, MenuItem, Overlay, RegistryStep,
+        ArgField, ArgsFocus, ConfirmAction, EnvFormFocus, EnvFormMode, GenerateItem, GenerateKind,
+        InstallScope, MenuItem, Overlay, RegistryStep, TargetFilePolicy,
         TextInput,
     };
     use crate::events::{CommandSource, JobId, JobOutputLine, JobRecord, JobStatus};
@@ -924,40 +925,40 @@ mod tests {
                 }],
                 extra_args: TextInput::new("--dry-run"),
                 recent_args: vec!["--verbose".to_string()],
-                recent_idx: None,
-                focused_field: 0,
+                focus: ArgsFocus::Field(0),
             },
             Overlay::RegistryPicker {
-                query: TextInput::new("rg"),
-                selected: 0,
-                step: RegistryStep::SearchTool,
+                step: RegistryStep::SearchTool {
+                    query: TextInput::new("rg"),
+                    selected: 0,
+                },
             },
             Overlay::RegistryPicker {
-                query: TextInput::default(),
-                selected: 0,
                 step: RegistryStep::PickVersion {
                     tool: "ripgrep".to_string(),
+                    query: TextInput::default(),
+                    selected: 0,
                     versions: vec!["14.1.1".to_string()],
                     loading: false,
                 },
             },
             Overlay::RegistryPicker {
-                query: TextInput::default(),
-                selected: 0,
                 step: RegistryStep::PickScope {
                     tool: "ripgrep".to_string(),
                     version: "latest".to_string(),
                     versions: vec!["latest".to_string(), "14.1.1".to_string()],
+                    scope: InstallScope::Project,
                 },
             },
             Overlay::EnvSetForm {
-                key: TextInput::new("API_SECRET"),
+                mode: EnvFormMode::Create {
+                    key: TextInput::new("API_SECRET"),
+                },
                 value: TextInput::new("super-secret"),
                 target_files: vec!["mise.toml".to_string(), "mise.local.toml".to_string()],
                 target_idx: 1,
-                target_overridden: false,
-                focused_field: 1,
-                is_edit: false,
+                target_policy: TargetFilePolicy::AutoRouted,
+                focus: EnvFormFocus::Value,
             },
             Overlay::GenerateMenu {
                 items: vec![GenerateItem {

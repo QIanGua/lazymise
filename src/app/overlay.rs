@@ -11,8 +11,9 @@ use crate::app::reducer::{
     validate_scaffold_project_name,
 };
 use crate::app::state::{
-    AppState, ArgFieldKind, ConfirmAction, GenerateKind, JumpHint, JumpTarget, Overlay,
-    RegistryStep, StatsScope, TextInput,
+    AppState, ArgFieldKind, ArgsFocus, ConfirmAction, EnvFormFocus, EnvFormMode, GenerateKind,
+    InstallScope, JumpHint, JumpTarget, Overlay, RegistryStep, StatsScope, TargetFilePolicy,
+    TextInput,
 };
 use crate::mise::loader::MiseLoader;
 use crate::model::env::EnvRow;
@@ -673,105 +674,69 @@ pub fn handle_overlay_key(
             mut fields,
             mut extra_args,
             recent_args,
-            mut recent_idx,
-            mut focused_field,
+            mut focus,
         } => {
-            let total_fields = fields.len() + 1; // last field is extra_args
             let on_extra_only = fields.is_empty() && !recent_args.is_empty();
+            let mut keep_open = true;
             match key.code {
-                KeyCode::Esc => {}
+                KeyCode::Esc => {
+                    keep_open = false;
+                }
                 KeyCode::Down if on_extra_only => {
-                    let next = match recent_idx {
+                    let cur = match focus {
+                        ArgsFocus::ExtraArgs { history_idx } => history_idx,
+                        ArgsFocus::Field(_) => None,
+                    };
+                    let next = match cur {
                         None => 0,
                         Some(i) => (i + 1) % recent_args.len(),
                     };
-                    recent_idx = Some(next);
-                    extra_args = TextInput::new(recent_args[next].clone());
-                    state.overlay = Overlay::TaskArgsForm {
-                        task_name,
-                        background,
-                        force,
-                        fields,
-                        extra_args,
-                        recent_args,
-                        recent_idx,
-                        focused_field,
+                    focus = ArgsFocus::ExtraArgs {
+                        history_idx: Some(next),
                     };
+                    extra_args = TextInput::new(recent_args[next].clone());
                 }
                 KeyCode::Up if on_extra_only => {
-                    let next = match recent_idx {
-                        None => recent_args.len() - 1,
-                        Some(0) => recent_args.len() - 1,
+                    let cur = match focus {
+                        ArgsFocus::ExtraArgs { history_idx } => history_idx,
+                        ArgsFocus::Field(_) => None,
+                    };
+                    let next = match cur {
+                        None | Some(0) => recent_args.len() - 1,
                         Some(i) => i - 1,
                     };
-                    recent_idx = Some(next);
-                    extra_args = TextInput::new(recent_args[next].clone());
-                    state.overlay = Overlay::TaskArgsForm {
-                        task_name,
-                        background,
-                        force,
-                        fields,
-                        extra_args,
-                        recent_args,
-                        recent_idx,
-                        focused_field,
+                    focus = ArgsFocus::ExtraArgs {
+                        history_idx: Some(next),
                     };
+                    extra_args = TextInput::new(recent_args[next].clone());
                 }
                 KeyCode::Tab | KeyCode::Down => {
-                    focused_field = (focused_field + 1) % total_fields;
-                    state.overlay = Overlay::TaskArgsForm {
-                        task_name,
-                        background,
-                        force,
-                        fields,
-                        extra_args,
-                        recent_args,
-                        recent_idx,
-                        focused_field,
+                    focus = match focus {
+                        ArgsFocus::Field(i) if i + 1 < fields.len() => ArgsFocus::Field(i + 1),
+                        ArgsFocus::Field(_) => ArgsFocus::ExtraArgs { history_idx: None },
+                        ArgsFocus::ExtraArgs { .. } if !fields.is_empty() => ArgsFocus::Field(0),
+                        ArgsFocus::ExtraArgs { history_idx } => {
+                            ArgsFocus::ExtraArgs { history_idx }
+                        }
                     };
                 }
                 KeyCode::BackTab | KeyCode::Up => {
-                    focused_field = if focused_field == 0 {
-                        total_fields - 1
-                    } else {
-                        focused_field - 1
-                    };
-                    state.overlay = Overlay::TaskArgsForm {
-                        task_name,
-                        background,
-                        force,
-                        fields,
-                        extra_args,
-                        recent_args,
-                        recent_idx,
-                        focused_field,
+                    focus = match focus {
+                        ArgsFocus::Field(0) => ArgsFocus::ExtraArgs { history_idx: None },
+                        ArgsFocus::Field(i) => ArgsFocus::Field(i - 1),
+                        ArgsFocus::ExtraArgs { .. } if !fields.is_empty() => {
+                            ArgsFocus::Field(fields.len() - 1)
+                        }
+                        ArgsFocus::ExtraArgs { history_idx } => {
+                            ArgsFocus::ExtraArgs { history_idx }
+                        }
                     };
                 }
                 KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     background = !background;
-                    state.overlay = Overlay::TaskArgsForm {
-                        task_name,
-                        background,
-                        force,
-                        fields,
-                        extra_args,
-                        recent_args,
-                        recent_idx,
-                        focused_field,
-                    };
                 }
                 KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     force = !force;
-                    state.overlay = Overlay::TaskArgsForm {
-                        task_name,
-                        background,
-                        force,
-                        fields,
-                        extra_args,
-                        recent_args,
-                        recent_idx,
-                        focused_field,
-                    };
                 }
                 KeyCode::Enter => {
                     // Validate required usage_spec inputs and jump focus directly to first missing field
@@ -784,17 +749,7 @@ pub fn handle_overlay_key(
                             ToastLevel::Warning,
                             format!("Required argument `{}` cannot be empty", missing.name),
                         );
-                        focused_field = missing_idx;
-                        state.overlay = Overlay::TaskArgsForm {
-                            task_name,
-                            background,
-                            force,
-                            fields,
-                            extra_args,
-                            recent_args,
-                            recent_idx,
-                            focused_field,
-                        };
+                        focus = ArgsFocus::Field(missing_idx);
                     } else {
                         let mut built_args = Vec::new();
                         for field in &fields {
@@ -812,99 +767,96 @@ pub fn handle_overlay_key(
                                         fields,
                                         extra_args,
                                         recent_args,
-                                        recent_idx,
-                                        focused_field,
+                                        focus,
                                     };
                                     state.dirty = true;
                                     return true;
                                 }
                             }
                         }
-                        launch_task_execution(state, runner, task_name, built_args, background, force);
+                        launch_task_execution(
+                            state,
+                            runner,
+                            task_name.clone(),
+                            built_args,
+                            background,
+                            force,
+                        );
+                        keep_open = false;
                     }
                 }
-                _ => {
-                    if focused_field < fields.len() {
-                        match &mut fields[focused_field].kind {
-                            ArgFieldKind::Bool { enabled } => match key.code {
-                                KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right => {
-                                    *enabled = !*enabled;
-                                }
-                                _ => {}
-                            },
-                            ArgFieldKind::Choice { choices, selected } => {
-                                if !choices.is_empty() {
-                                    match key.code {
-                                        KeyCode::Left => {
-                                            *selected = if *selected == 0 {
-                                                choices.len() - 1
-                                            } else {
-                                                *selected - 1
-                                            };
-                                        }
-                                        KeyCode::Right | KeyCode::Char(' ') => {
-                                            *selected = (*selected + 1) % choices.len();
-                                        }
-                                        _ => {}
-                                    }
-                                }
+                _ => match focus {
+                    ArgsFocus::Field(idx) if idx < fields.len() => match &mut fields[idx].kind {
+                        ArgFieldKind::Bool { enabled } => match key.code {
+                            KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right => {
+                                *enabled = !*enabled;
                             }
-                            ArgFieldKind::Text => {
-                                handle_text_input(&mut fields[focused_field].input, key);
+                            _ => {}
+                        },
+                        ArgFieldKind::Choice { choices, selected } => {
+                            if !choices.is_empty() {
+                                match key.code {
+                                    KeyCode::Left => {
+                                        *selected = if *selected == 0 {
+                                            choices.len() - 1
+                                        } else {
+                                            *selected - 1
+                                        };
+                                    }
+                                    KeyCode::Right | KeyCode::Char(' ') => {
+                                        *selected = (*selected + 1) % choices.len();
+                                    }
+                                    _ => {}
+                                }
                             }
                         }
-                    } else if handle_text_input(&mut extra_args, key) {
-                        recent_idx = None;
+                        ArgFieldKind::Text => {
+                            handle_text_input(&mut fields[idx].input, key);
+                        }
+                    },
+                    _ => {
+                        if handle_text_input(&mut extra_args, key) {
+                            focus = ArgsFocus::ExtraArgs { history_idx: None };
+                        }
                     }
-                    state.overlay = Overlay::TaskArgsForm {
-                        task_name,
-                        background,
-                        force,
-                        fields,
-                        extra_args,
-                        recent_args,
-                        recent_idx,
-                        focused_field,
-                    };
-                }
+                },
+            }
+            if keep_open {
+                state.overlay = Overlay::TaskArgsForm {
+                    task_name,
+                    background,
+                    force,
+                    fields,
+                    extra_args,
+                    recent_args,
+                    focus,
+                };
             }
         }
-        Overlay::RegistryPicker {
-            mut query,
-            mut selected,
-            step,
-        } => match step {
-            RegistryStep::SearchTool => {
+        Overlay::RegistryPicker { step } => match step {
+            RegistryStep::SearchTool {
+                mut query,
+                mut selected,
+            } => {
                 let matches = state.filtered_registry(&query.value);
+                let mut next_step: Option<RegistryStep> = None;
                 match key.code {
                     KeyCode::Esc => {}
                     KeyCode::Down => {
                         if !matches.is_empty() {
                             selected = (selected + 1).min(matches.len() - 1);
                         }
-                        state.overlay = Overlay::RegistryPicker {
-                            query,
-                            selected,
-                            step: RegistryStep::SearchTool,
-                        };
+                        next_step = Some(RegistryStep::SearchTool { query, selected });
                     }
                     KeyCode::Up => {
                         selected = selected.saturating_sub(1);
-                        state.overlay = Overlay::RegistryPicker {
-                            query,
-                            selected,
-                            step: RegistryStep::SearchTool,
-                        };
+                        next_step = Some(RegistryStep::SearchTool { query, selected });
                     }
                     KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                         if !matches.is_empty() {
                             selected = (selected + 1) % matches.len();
                         }
-                        state.overlay = Overlay::RegistryPicker {
-                            query,
-                            selected,
-                            step: RegistryStep::SearchTool,
-                        };
+                        next_step = Some(RegistryStep::SearchTool { query, selected });
                     }
                     KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                         if !matches.is_empty() {
@@ -914,29 +866,17 @@ pub fn handle_overlay_key(
                                 selected - 1
                             };
                         }
-                        state.overlay = Overlay::RegistryPicker {
-                            query,
-                            selected,
-                            step: RegistryStep::SearchTool,
-                        };
+                        next_step = Some(RegistryStep::SearchTool { query, selected });
                     }
                     KeyCode::PageDown => {
                         if !matches.is_empty() {
                             selected = (selected + 10).min(matches.len() - 1);
                         }
-                        state.overlay = Overlay::RegistryPicker {
-                            query,
-                            selected,
-                            step: RegistryStep::SearchTool,
-                        };
+                        next_step = Some(RegistryStep::SearchTool { query, selected });
                     }
                     KeyCode::PageUp => {
                         selected = selected.saturating_sub(10);
-                        state.overlay = Overlay::RegistryPicker {
-                            query,
-                            selected,
-                            step: RegistryStep::SearchTool,
-                        };
+                        next_step = Some(RegistryStep::SearchTool { query, selected });
                     }
                     KeyCode::Enter => {
                         if let Some(m) = matches.get(selected) {
@@ -950,37 +890,32 @@ pub fn handle_overlay_key(
                                 Domain::ToolVersions,
                                 Some(tool.clone()),
                             );
-                            state.overlay = Overlay::RegistryPicker {
+                            next_step = Some(RegistryStep::PickVersion {
+                                tool,
                                 query: TextInput::default(),
                                 selected: 0,
-                                step: RegistryStep::PickVersion {
-                                    tool,
-                                    versions: vec!["latest".to_string()],
-                                    loading: true,
-                                },
-                            };
+                                versions: vec!["latest".to_string()],
+                                loading: true,
+                            });
                         } else {
-                            state.overlay = Overlay::RegistryPicker {
-                                query,
-                                selected,
-                                step: RegistryStep::SearchTool,
-                            };
+                            next_step = Some(RegistryStep::SearchTool { query, selected });
                         }
                     }
                     _ => {
                         if handle_text_input(&mut query, key) {
                             selected = 0;
                         }
-                        state.overlay = Overlay::RegistryPicker {
-                            query,
-                            selected,
-                            step: RegistryStep::SearchTool,
-                        };
+                        next_step = Some(RegistryStep::SearchTool { query, selected });
                     }
+                }
+                if let Some(step) = next_step {
+                    state.overlay = Overlay::RegistryPicker { step };
                 }
             }
             RegistryStep::PickVersion {
                 tool,
+                mut query,
+                mut selected,
                 versions,
                 loading,
             } => {
@@ -992,79 +927,66 @@ pub fn handle_overlay_key(
                         .filter(|v| v.contains(query.value.trim()))
                         .collect()
                 };
-                match key.code {
-                    KeyCode::Esc => {
-                        state.overlay = Overlay::RegistryPicker {
-                            query: TextInput::default(),
-                            selected: 0,
-                            step: RegistryStep::SearchTool,
-                        };
-                    }
+                let next_step = match key.code {
+                    KeyCode::Esc => RegistryStep::SearchTool {
+                        query: TextInput::default(),
+                        selected: 0,
+                    },
                     KeyCode::Down => {
                         if !filtered.is_empty() {
                             selected = (selected + 1).min(filtered.len() - 1);
                         }
-                        state.overlay = Overlay::RegistryPicker {
+                        RegistryStep::PickVersion {
+                            tool,
                             query,
                             selected,
-                            step: RegistryStep::PickVersion {
-                                tool,
-                                versions,
-                                loading,
-                            },
-                        };
+                            versions,
+                            loading,
+                        }
                     }
                     KeyCode::Up => {
                         selected = selected.saturating_sub(1);
-                        state.overlay = Overlay::RegistryPicker {
+                        RegistryStep::PickVersion {
+                            tool,
                             query,
                             selected,
-                            step: RegistryStep::PickVersion {
-                                tool,
-                                versions,
-                                loading,
-                            },
-                        };
+                            versions,
+                            loading,
+                        }
                     }
                     KeyCode::PageDown => {
                         if !filtered.is_empty() {
                             selected = (selected + 10).min(filtered.len() - 1);
                         }
-                        state.overlay = Overlay::RegistryPicker {
+                        RegistryStep::PickVersion {
+                            tool,
                             query,
                             selected,
-                            step: RegistryStep::PickVersion {
-                                tool,
-                                versions,
-                                loading,
-                            },
-                        };
+                            versions,
+                            loading,
+                        }
                     }
                     KeyCode::PageUp => {
                         selected = selected.saturating_sub(10);
-                        state.overlay = Overlay::RegistryPicker {
+                        RegistryStep::PickVersion {
+                            tool,
                             query,
                             selected,
-                            step: RegistryStep::PickVersion {
-                                tool,
-                                versions,
-                                loading,
-                            },
-                        };
+                            versions,
+                            loading,
+                        }
                     }
                     KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                         if !filtered.is_empty() {
                             selected = (selected + 1) % filtered.len();
                         }
-                        state.overlay = Overlay::RegistryPicker {
+                        RegistryStep::PickVersion {
+                            tool,
                             query,
                             selected,
-                            step: RegistryStep::PickVersion {
-                                tool,
-                                versions,
-                                loading,
-                            },
-                        };
+                            versions,
+                            loading,
+                        }
                     }
                     KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                         if !filtered.is_empty() {
@@ -1074,15 +996,13 @@ pub fn handle_overlay_key(
                                 selected - 1
                             };
                         }
-                        state.overlay = Overlay::RegistryPicker {
+                        RegistryStep::PickVersion {
+                            tool,
                             query,
                             selected,
-                            step: RegistryStep::PickVersion {
-                                tool,
-                                versions,
-                                loading,
-                            },
-                        };
+                            versions,
+                            loading,
+                        }
                     }
                     KeyCode::Enter => {
                         let chosen = filtered
@@ -1093,99 +1013,43 @@ pub fn handle_overlay_key(
                                 (!custom.is_empty()).then(|| custom.to_string())
                             })
                             .unwrap_or_else(|| "latest".to_string());
-                        state.overlay = Overlay::RegistryPicker {
-                            query: TextInput::default(),
-                            selected: 0,
-                            step: RegistryStep::PickScope {
-                                tool,
-                                version: chosen,
-                                versions,
-                            },
-                        };
+                        RegistryStep::PickScope {
+                            tool,
+                            version: chosen,
+                            versions,
+                            scope: InstallScope::Project,
+                        }
                     }
                     _ => {
                         if handle_text_input(&mut query, key) {
                             selected = 0;
                         }
-                        state.overlay = Overlay::RegistryPicker {
+                        RegistryStep::PickVersion {
+                            tool,
                             query,
                             selected,
-                            step: RegistryStep::PickVersion {
-                                tool,
-                                versions,
-                                loading,
-                            },
-                        };
+                            versions,
+                            loading,
+                        }
                     }
-                }
+                };
+                state.overlay = Overlay::RegistryPicker { step: next_step };
             }
             RegistryStep::PickScope {
                 tool,
                 version,
                 versions,
-            } => match key.code {
-                KeyCode::Esc => {
-                    let prev_sel = versions.iter().position(|v| v == &version).unwrap_or(0);
-                    state.overlay = Overlay::RegistryPicker {
-                        query: TextInput::default(),
-                        selected: prev_sel,
-                        step: RegistryStep::PickVersion {
-                            tool,
-                            versions,
-                            loading: false,
-                        },
-                    };
-                }
-                KeyCode::Up | KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('k') => {
-                    selected = if selected == 0 { 1 } else { 0 };
-                    state.overlay = Overlay::RegistryPicker {
-                        query,
-                        selected,
-                        step: RegistryStep::PickScope {
-                            tool,
-                            version,
-                            versions,
-                        },
-                    };
-                }
-                KeyCode::Char('1') | KeyCode::Char('p') => {
+                mut scope,
+            } => {
+                let confirm_install = |state: &mut AppState, chosen: InstallScope| {
                     let spec = format!("{tool}@{version}");
-                    let args = vec!["use".into(), spec.clone()];
-                    let cmd_preview = state.format_mise_command(&args);
-                    state.overlay = Overlay::Confirm {
-                        title: format!("Add tool `{spec}` to project mise.toml"),
-                        detail: format!("Installs and pins `{spec}` in project mise.toml."),
-                        command_preview: cmd_preview,
-                        action: ConfirmAction::MiseCommand {
-                            args,
-                            foreground: false,
-                            reload_after: true,
-                            label: format!("use:{spec}"),
-                        },
-                    };
-                }
-                KeyCode::Char('2') | KeyCode::Char('g') => {
-                    let spec = format!("{tool}@{version}");
-                    let args = vec!["use".into(), "-g".into(), spec.clone()];
-                    let cmd_preview = state.format_mise_command(&args);
-                    state.overlay = Overlay::Confirm {
-                        title: format!("Add tool `{spec}` to global config"),
-                        detail: format!("Installs and pins `{spec}` in global config."),
-                        command_preview: cmd_preview,
-                        action: ConfirmAction::MiseCommand {
-                            args,
-                            foreground: false,
-                            reload_after: true,
-                            label: format!("use:{spec}"),
-                        },
-                    };
-                }
-                KeyCode::Enter => {
-                    let spec = format!("{tool}@{version}");
-                    let (args, scope_desc) = if selected == 1 {
-                        (vec!["use".into(), "-g".into(), spec.clone()], "global config")
-                    } else {
-                        (vec!["use".into(), spec.clone()], "project mise.toml")
+                    let (args, scope_desc) = match chosen {
+                        InstallScope::Global => {
+                            (vec!["use".into(), "-g".into(), spec.clone()], "global config")
+                        }
+                        InstallScope::Project => {
+                            (vec!["use".into(), spec.clone()], "project mise.toml")
+                        }
                     };
                     let cmd_preview = state.format_mise_command(&args);
                     state.overlay = Overlay::Confirm {
@@ -1199,196 +1063,161 @@ pub fn handle_overlay_key(
                             label: format!("use:{spec}"),
                         },
                     };
+                };
+                match key.code {
+                    KeyCode::Esc => {
+                        let prev_sel = versions.iter().position(|v| v == &version).unwrap_or(0);
+                        state.overlay = Overlay::RegistryPicker {
+                            step: RegistryStep::PickVersion {
+                                tool,
+                                query: TextInput::default(),
+                                selected: prev_sel,
+                                versions,
+                                loading: false,
+                            },
+                        };
+                    }
+                    KeyCode::Up | KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('k') => {
+                        scope = scope.toggle();
+                        state.overlay = Overlay::RegistryPicker {
+                            step: RegistryStep::PickScope {
+                                tool,
+                                version,
+                                versions,
+                                scope,
+                            },
+                        };
+                    }
+                    KeyCode::Char('1') | KeyCode::Char('p') => {
+                        confirm_install(state, InstallScope::Project);
+                    }
+                    KeyCode::Char('2') | KeyCode::Char('g') => {
+                        confirm_install(state, InstallScope::Global);
+                    }
+                    KeyCode::Enter => {
+                        confirm_install(state, scope);
+                    }
+                    _ => {
+                        state.overlay = Overlay::RegistryPicker {
+                            step: RegistryStep::PickScope {
+                                tool,
+                                version,
+                                versions,
+                                scope,
+                            },
+                        };
+                    }
                 }
-                _ => {
-                    state.overlay = Overlay::RegistryPicker {
-                        query,
-                        selected,
-                        step: RegistryStep::PickScope {
-                            tool,
-                            version,
-                            versions,
-                        },
-                    };
-                }
-            },
+            }
         },
         Overlay::EnvSetForm {
-            key: mut env_key,
+            mut mode,
             mut value,
             target_files,
             mut target_idx,
-            mut target_overridden,
-            mut focused_field,
-            is_edit,
-        } => match key.code {
-            KeyCode::Esc => {}
-            KeyCode::Char('t')
-                if key.modifiers.contains(KeyModifiers::CONTROL) && !target_files.is_empty() =>
-            {
-                target_idx = (target_idx + 1) % target_files.len();
-                target_overridden = true;
-                state.overlay = Overlay::EnvSetForm {
-                    key: env_key,
-                    value,
-                    target_files,
-                    target_idx,
-                    target_overridden,
-                    focused_field,
-                    is_edit,
-                };
-            }
-            KeyCode::Tab | KeyCode::Down => {
-                focused_field = if is_edit {
-                    if focused_field == 1 { 2 } else { 1 }
-                } else {
-                    (focused_field + 1) % 3
-                };
-                state.overlay = Overlay::EnvSetForm {
-                    key: env_key,
-                    value,
-                    target_files,
-                    target_idx,
-                    target_overridden,
-                    focused_field,
-                    is_edit,
-                };
-            }
-            KeyCode::BackTab | KeyCode::Up => {
-                focused_field = if is_edit {
-                    if focused_field == 1 { 2 } else { 1 }
-                } else if focused_field == 0 {
-                    2
-                } else {
-                    focused_field - 1
-                };
-                state.overlay = Overlay::EnvSetForm {
-                    key: env_key,
-                    value,
-                    target_files,
-                    target_idx,
-                    target_overridden,
-                    focused_field,
-                    is_edit,
-                };
-            }
-            KeyCode::Left if focused_field == 2 && !target_files.is_empty() => {
-                target_idx = if target_idx == 0 {
-                    target_files.len() - 1
-                } else {
-                    target_idx - 1
-                };
-                target_overridden = true;
-                state.overlay = Overlay::EnvSetForm {
-                    key: env_key,
-                    value,
-                    target_files,
-                    target_idx,
-                    target_overridden,
-                    focused_field,
-                    is_edit,
-                };
-            }
-            KeyCode::Right | KeyCode::Char(' ')
-                if focused_field == 2 && !target_files.is_empty() =>
-            {
-                target_idx = (target_idx + 1) % target_files.len();
-                target_overridden = true;
-                state.overlay = Overlay::EnvSetForm {
-                    key: env_key,
-                    value,
-                    target_files,
-                    target_idx,
-                    target_overridden,
-                    focused_field,
-                    is_edit,
-                };
-            }
-            KeyCode::Enter => {
-                let k = env_key.value.trim().to_string();
-                let v = value.value.clone();
-                if k.is_empty() || k.contains('=') || k.chars().any(char::is_whitespace) {
-                    state.push_toast(
-                        ToastLevel::Warning,
-                        "Env key must be non-empty without spaces or `=`",
-                    );
-                    if !is_edit {
-                        focused_field = 0;
-                    }
-                    state.overlay = Overlay::EnvSetForm {
-                        key: env_key,
-                        value,
-                        target_files,
-                        target_idx,
-                        target_overridden,
-                        focused_field,
-                        is_edit,
-                    };
-                } else if !is_edit && focused_field == 0 && v.is_empty() {
-                    // Advance smoothly from KEY to VALUE when value hasn't been entered yet
-                    state.overlay = Overlay::EnvSetForm {
-                        key: env_key,
-                        value,
-                        target_files,
-                        target_idx,
-                        target_overridden,
-                        focused_field: 1,
-                        is_edit,
-                    };
-                } else {
-                    let target = target_files
-                        .get(target_idx)
-                        .cloned()
-                        .unwrap_or_else(|| "mise.toml".to_string());
-                    let mut args = vec!["set".to_string()];
-                    if target != "mise.toml" {
-                        args.push("--file".to_string());
-                        args.push(target.clone());
-                    }
-                    args.push(format!("{k}={v}"));
-                    let preview = state.format_mise_command_safe(&args);
-                    state.overlay = Overlay::Confirm {
-                        title: format!("Set `{k}` in `{target}`"),
-                        detail: format!("Writes `{k}` to `{target}` via `mise set`."),
-                        command_preview: preview,
-                        action: ConfirmAction::MiseCommand {
-                            args,
-                            foreground: false,
-                            reload_after: true,
-                            label: format!("set:{k}"),
-                        },
-                    };
+            mut target_policy,
+            mut focus,
+        } => {
+            let mut keep_open = true;
+            match key.code {
+                KeyCode::Esc => {
+                    keep_open = false;
                 }
-            }
-            _ => {
-                match focused_field {
-                    0 if !is_edit => {
-                        if handle_text_input(&mut env_key, key) && !target_overridden {
-                            // Auto-route sensitive keys to gitignored mise.local.toml
-                            if EnvRow::is_sensitive_key(&env_key.value)
-                                && let Some(local_idx) =
-                                    target_files.iter().position(|f| f == "mise.local.toml")
-                            {
-                                target_idx = local_idx;
-                            }
+                KeyCode::Char('t')
+                    if key.modifiers.contains(KeyModifiers::CONTROL) && !target_files.is_empty() =>
+                {
+                    target_idx = (target_idx + 1) % target_files.len();
+                    target_policy = TargetFilePolicy::UserPinned;
+                }
+                KeyCode::Tab | KeyCode::Down => {
+                    focus = mode.next_focus(focus);
+                }
+                KeyCode::BackTab | KeyCode::Up => {
+                    focus = mode.prev_focus(focus);
+                }
+                KeyCode::Left if focus == EnvFormFocus::TargetFile && !target_files.is_empty() => {
+                    target_idx = if target_idx == 0 {
+                        target_files.len() - 1
+                    } else {
+                        target_idx - 1
+                    };
+                    target_policy = TargetFilePolicy::UserPinned;
+                }
+                KeyCode::Right | KeyCode::Char(' ')
+                    if focus == EnvFormFocus::TargetFile && !target_files.is_empty() =>
+                {
+                    target_idx = (target_idx + 1) % target_files.len();
+                    target_policy = TargetFilePolicy::UserPinned;
+                }
+                KeyCode::Enter => {
+                    let k = mode.key_str().trim().to_string();
+                    let v = value.value.clone();
+                    if k.is_empty() || k.contains('=') || k.chars().any(char::is_whitespace) {
+                        state.push_toast(
+                            ToastLevel::Warning,
+                            "Env key must be non-empty without spaces or `=`",
+                        );
+                        if !mode.is_edit() {
+                            focus = EnvFormFocus::Key;
+                        }
+                    } else if !mode.is_edit() && focus == EnvFormFocus::Key && v.is_empty() {
+                        // Advance smoothly from KEY to VALUE when value hasn't been entered yet
+                        focus = EnvFormFocus::Value;
+                    } else {
+                        let target = target_files
+                            .get(target_idx)
+                            .cloned()
+                            .unwrap_or_else(|| "mise.toml".to_string());
+                        let mut args = vec!["set".to_string()];
+                        if target != "mise.toml" {
+                            args.push("--file".to_string());
+                            args.push(target.clone());
+                        }
+                        args.push(format!("{k}={v}"));
+                        let preview = state.format_mise_command_safe(&args);
+                        state.overlay = Overlay::Confirm {
+                            title: format!("Set `{k}` in `{target}`"),
+                            detail: format!("Writes `{k}` to `{target}` via `mise set`."),
+                            command_preview: preview,
+                            action: ConfirmAction::MiseCommand {
+                                args,
+                                foreground: false,
+                                reload_after: true,
+                                label: format!("set:{k}"),
+                            },
+                        };
+                        keep_open = false;
+                    }
+                }
+                _ => match focus {
+                    EnvFormFocus::Key => {
+                        if let EnvFormMode::Create { key: ref mut env_key } = mode
+                            && handle_text_input(env_key, key)
+                            && target_policy == TargetFilePolicy::AutoRouted
+                            && EnvRow::is_sensitive_key(&env_key.value)
+                            && let Some(local_idx) =
+                                target_files.iter().position(|f| f == "mise.local.toml")
+                        {
+                            target_idx = local_idx;
                         }
                     }
-                    1 => {
+                    EnvFormFocus::Value => {
                         handle_text_input(&mut value, key);
                     }
-                    _ => {}
-                }
+                    EnvFormFocus::TargetFile => {}
+                },
+            }
+            if keep_open {
                 state.overlay = Overlay::EnvSetForm {
-                    key: env_key,
+                    mode,
                     value,
                     target_files,
                     target_idx,
-                    target_overridden,
-                    focused_field,
-                    is_edit,
+                    target_policy,
+                    focus,
                 };
             }
-        },
+        }
         Overlay::GenerateMenu {
             items,
             mut selected,

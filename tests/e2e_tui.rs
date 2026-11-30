@@ -18,7 +18,7 @@ use lazymise::action::{
     TaskSubView, ToastLevel, ToolScope, ToolSubView,
 };
 use lazymise::app::keymap::PendingChord;
-use lazymise::app::state::{Overlay, RegistryStep};
+use lazymise::app::state::{EnvFormFocus, EnvFormMode, InstallScope, Overlay, RegistryStep};
 use lazymise::app::App;
 use lazymise::cli::Cli;
 use lazymise::events::{
@@ -695,7 +695,7 @@ fn e2e_overlays_help_context_palette_registry_args_env_and_generate() {
     app.handle_event(ctrl('f'));
     app.handle_event(key(KeyCode::Enter));
     assert!(matches!(app.state.overlay, Overlay::None));
-    assert!(app.state.pending_fg.is_none());
+    assert!(app.state.pending_foreground().is_none());
     assert!(app.state.jobs.values().any(|j| {
         j.task_name.as_deref() == Some("deploy")
             && j.command_display.contains("run --force deploy -- prod")
@@ -860,13 +860,21 @@ fn e2e_streamlined_modals_template_scaffold_args_env_profile_registry_and_filter
     app.handle_event(key(KeyCode::Char('e'))); // edit API_TOKEN (source: mise.local.toml)
     assert!(matches!(
         app.state.overlay,
-        Overlay::EnvSetForm { target_idx: 1, focused_field: 1, is_edit: true, .. }
+        Overlay::EnvSetForm {
+            target_idx: 1,
+            focus: EnvFormFocus::Value,
+            mode: EnvFormMode::Edit { .. },
+            ..
+        }
     ));
-    app.handle_event(key(KeyCode::Tab)); // 1 -> 2
-    app.handle_event(key(KeyCode::Tab)); // 2 -> 1 (skips locked KEY=0)
+    app.handle_event(key(KeyCode::Tab)); // Value -> TargetFile
+    app.handle_event(key(KeyCode::Tab)); // TargetFile -> Value (skips locked KEY)
     assert!(matches!(
         app.state.overlay,
-        Overlay::EnvSetForm { focused_field: 1, .. }
+        Overlay::EnvSetForm {
+            focus: EnvFormFocus::Value,
+            ..
+        }
     ));
     app.handle_event(key(KeyCode::Esc));
 
@@ -881,7 +889,10 @@ fn e2e_streamlined_modals_template_scaffold_args_env_profile_registry_and_filter
     app.handle_event(key(KeyCode::Enter));
     assert!(matches!(
         app.state.overlay,
-        Overlay::EnvSetForm { focused_field: 1, .. }
+        Overlay::EnvSetForm {
+            focus: EnvFormFocus::Value,
+            ..
+        }
     ));
     app.handle_event(key(KeyCode::Esc));
 
@@ -899,21 +910,22 @@ fn e2e_streamlined_modals_template_scaffold_args_env_profile_registry_and_filter
 
     // 5. RegistryPicker: Esc from PickScope goes back to PickVersion (not SearchTool)
     app.state.overlay = Overlay::RegistryPicker {
-        query: lazymise::app::state::TextInput::default(),
-        selected: 0,
         step: RegistryStep::PickScope {
             tool: "ripgrep".into(),
             version: "14.1.1".into(),
             versions: vec!["latest".into(), "14.1.1".into()],
+            scope: InstallScope::Project,
         },
     };
     app.handle_event(key(KeyCode::Esc));
     assert!(matches!(
         app.state.overlay,
         Overlay::RegistryPicker {
-            step: RegistryStep::PickVersion { ref tool, .. },
-            selected: 1,
-            ..
+            step: RegistryStep::PickVersion {
+                ref tool,
+                selected: 1,
+                ..
+            },
         } if tool == "ripgrep"
     ));
     app.handle_event(key(KeyCode::Esc));
@@ -1197,15 +1209,15 @@ fn e2e_runner_ansi_streaming_job_isolation_internal_toggle_and_quit_guard() {
     }));
     assert_eq!(app.state.running_jobs_count(), 1);
     app.handle_event(key(KeyCode::Char('q')));
-    assert!(!app.state.should_quit);
+    assert!(!app.state.is_exiting());
     assert!(matches!(app.state.overlay, Overlay::Confirm { .. }));
     app.handle_event(key(KeyCode::Esc));
 
     // Double Ctrl-C forces quit cleanly
     app.handle_event(ctrl('c'));
-    assert!(!app.state.should_quit);
+    assert!(!app.state.is_exiting());
     app.handle_event(ctrl('c'));
-    assert!(app.state.should_quit);
+    assert!(app.state.is_exiting());
 
     // Confirm PendingChord & LayoutMap exports remain accessible
     let _ = PendingChord::None;

@@ -56,83 +56,89 @@ impl Drop for TerminalGuard<'_> {
     }
 }
 
+/// Explicit 5-state shell quoting automaton (replaces 4 parallel booleans = 16 combinations).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuoteState {
+    Plain,
+    SingleQuoted,
+    DoubleQuoted,
+    EscapedPlain,
+    EscapedDouble,
+}
+
 /// Parse a POSIX-like command string (such as `$EDITOR="code --wait"` or task arguments)
 /// into program + argument tokens, handling single quotes, double quotes, and backslash escapes.
 pub fn split_shell_words(input: &str) -> Result<Vec<String>> {
     let mut words = Vec::new();
-    let mut current = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let mut has_token = false;
+    let mut current: Option<String> = None;
+    let mut state = QuoteState::Plain;
 
     for ch in input.chars() {
-        if escaped {
-            if in_double {
+        match (state, ch) {
+            (QuoteState::EscapedPlain, ch) => {
+                current.get_or_insert_default().push(ch);
+                state = QuoteState::Plain;
+            }
+            (QuoteState::EscapedDouble, ch) => {
+                let buf = current.get_or_insert_default();
                 match ch {
-                    '"' | '\\' | '$' | '`' => current.push(ch),
+                    '"' | '\\' | '$' | '`' => buf.push(ch),
                     other => {
-                        current.push('\\');
-                        current.push(other);
+                        buf.push('\\');
+                        buf.push(other);
                     }
                 }
-            } else {
-                current.push(ch);
+                state = QuoteState::DoubleQuoted;
             }
-            escaped = false;
-            has_token = true;
-            continue;
-        }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            } else {
-                current.push(ch);
+            (QuoteState::SingleQuoted, '\'') => {
+                state = QuoteState::Plain;
             }
-            continue;
-        }
-        if in_double {
-            match ch {
-                '"' => in_double = false,
-                '\\' => escaped = true,
-                _ => current.push(ch),
+            (QuoteState::SingleQuoted, ch) => {
+                current.get_or_insert_default().push(ch);
             }
-            continue;
-        }
-        match ch {
-            '\\' => {
-                escaped = true;
-                has_token = true;
+            (QuoteState::DoubleQuoted, '"') => {
+                state = QuoteState::Plain;
             }
-            '\'' => {
-                in_single = true;
-                has_token = true;
+            (QuoteState::DoubleQuoted, '\\') => {
+                state = QuoteState::EscapedDouble;
             }
-            '"' => {
-                in_double = true;
-                has_token = true;
+            (QuoteState::DoubleQuoted, ch) => {
+                current.get_or_insert_default().push(ch);
             }
-            c if c.is_whitespace() => {
-                if has_token {
-                    words.push(std::mem::take(&mut current));
-                    has_token = false;
+            (QuoteState::Plain, '\\') => {
+                current.get_or_insert_default();
+                state = QuoteState::EscapedPlain;
+            }
+            (QuoteState::Plain, '\'') => {
+                current.get_or_insert_default();
+                state = QuoteState::SingleQuoted;
+            }
+            (QuoteState::Plain, '"') => {
+                current.get_or_insert_default();
+                state = QuoteState::DoubleQuoted;
+            }
+            (QuoteState::Plain, c) if c.is_whitespace() => {
+                if let Some(tok) = current.take() {
+                    words.push(tok);
                 }
             }
-            c => {
-                current.push(c);
-                has_token = true;
+            (QuoteState::Plain, ch) => {
+                current.get_or_insert_default().push(ch);
             }
         }
     }
 
-    if in_single || in_double {
-        anyhow::bail!("unterminated quote in command: `{input}`");
+    match state {
+        QuoteState::SingleQuoted | QuoteState::DoubleQuoted | QuoteState::EscapedDouble => {
+            anyhow::bail!("unterminated quote in command: `{input}`");
+        }
+        QuoteState::EscapedPlain => {
+            current.get_or_insert_default().push('\\');
+        }
+        QuoteState::Plain => {}
     }
-    if escaped {
-        current.push('\\');
-    }
-    if has_token {
-        words.push(current);
+    if let Some(tok) = current {
+        words.push(tok);
     }
     Ok(words)
 }
