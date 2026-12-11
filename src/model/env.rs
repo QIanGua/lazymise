@@ -262,7 +262,10 @@ impl EnvViewModel {
 
 /// Split `mise env --paths` or fallback `PATH` env string using `std::env::split_paths`
 /// and annotate existence, directory status, and duplicate entries.
+#[allow(clippy::disallowed_methods)] // explicit I/O boundary
 pub fn build_path_entries(raw_paths: &[String], fallback_path_env: Option<&str>) -> Vec<PathEntry> {
+    #[cfg(test)]
+    crate::render_contract::record_io();
     let mut candidate_paths: Vec<PathBuf> = Vec::new();
 
     if !raw_paths.is_empty() {
@@ -313,10 +316,7 @@ pub fn classify_source(workdir: &Path, source: Option<&str>, tool: Option<&str>)
     };
 
     let src_path = Path::new(src);
-    let file_name = src_path
-        .file_name()
-        .and_then(|f| f.to_str())
-        .unwrap_or(src);
+    let file_name = src_path.file_name().and_then(|f| f.to_str()).unwrap_or(src);
 
     if is_local_source_name(file_name) {
         return EnvSourceKind::Local;
@@ -349,6 +349,7 @@ fn normalize_macos_private(path: &Path) -> std::borrow::Cow<'_, Path> {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)] // isolated filesystem fixtures
 mod tests {
     use std::collections::BTreeMap;
     use std::fs;
@@ -422,7 +423,10 @@ mod tests {
         redacted_keys.insert("CUSTOM_OFFICIAL_SECRET".to_string());
 
         let mut vars = BTreeMap::new();
-        vars.insert("app_name".to_string(), Value::String("lazymise".to_string()));
+        vars.insert(
+            "app_name".to_string(),
+            Value::String("lazymise".to_string()),
+        );
 
         EnvViewModel {
             raw_extended,
@@ -485,7 +489,10 @@ mod tests {
         }
         // Standard non-secret keys must not be falsely redacted
         for safe in ["PWD", "OLDPWD", "RUST_LOG", "OUT_DIR", "PATH", "EDITOR"] {
-            assert!(!EnvRow::is_sensitive_key(safe), "unexpected sensitive: {safe}");
+            assert!(
+                !EnvRow::is_sensitive_key(safe),
+                "unexpected sensitive: {safe}"
+            );
         }
 
         let mut vm = sample_env_vm();
@@ -513,10 +520,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let existing_dir = std::env::temp_dir().join(format!(
-            "lazymise-env-path-{}-{nanos}",
-            std::process::id()
-        ));
+        let existing_dir =
+            std::env::temp_dir().join(format!("lazymise-env-path-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&existing_dir).unwrap();
         let missing_dir = existing_dir.join("does-not-exist");
 

@@ -48,7 +48,12 @@ pub fn render_summary_card(
     }
     if stats.vulnerable > 0 {
         badge_spans.push(Span::styled(
-            format!(" {} {} {} CVE", glyphs::BULLET, glyphs::WARN, stats.vulnerable),
+            format!(
+                " {} {} {} CVE",
+                glyphs::BULLET,
+                glyphs::WARN,
+                stats.vulnerable
+            ),
             theme::danger(),
         ));
     }
@@ -121,12 +126,7 @@ pub fn render_summary_card(
 }
 
 /// Render the expanded `[2] TOOLS` sidebar with scope pills, upgrade arrows, and CVE badges.
-pub fn render_sidebar(
-    frame: &mut Frame,
-    state: &mut AppState,
-    area: Rect,
-    layout: &mut LayoutMap,
-) {
+pub fn render_sidebar(frame: &mut Frame, state: &mut AppState, area: Rect, layout: &mut LayoutMap) {
     if area.height == 0 || area.width == 0 {
         return;
     }
@@ -160,12 +160,10 @@ pub fn render_sidebar(
     title_spans.push(Span::styled(") ", theme::muted()));
 
     let right_title = if !state.filters.tools.is_empty() {
-        Some(Line::from(vec![
-            Span::styled(
-                format!(" /{} ", truncate_display(&state.filters.tools, 12)),
-                theme::highlight_match(),
-            ),
-        ]))
+        Some(Line::from(vec![Span::styled(
+            format!(" /{} ", truncate_display(&state.filters.tools, 12)),
+            theme::highlight_match(),
+        )]))
     } else {
         None
     };
@@ -216,13 +214,19 @@ pub fn render_sidebar(
         let msg = if loading {
             format!("{} Loading installed tools…", state.spinner_char())
         } else if !state.filters.tools.is_empty() {
-            format!("No tools match '/{}' in scope [{}].", state.filters.tools, state.tool_scope.label())
+            format!(
+                "No tools match '/{}' in scope [{}].",
+                state.filters.tools,
+                state.tool_scope.label()
+            )
         } else {
-            format!("No tools in scope [{}] (f: cycle scope, a: add from registry).", state.tool_scope.label())
+            format!(
+                "No tools in scope [{}] (f: cycle scope, a: add from registry).",
+                state.tool_scope.label()
+            )
         };
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(msg, theme::muted())))
-                .wrap(Wrap { trim: true }),
+            Paragraph::new(Line::from(Span::styled(msg, theme::muted()))).wrap(Wrap { trim: true }),
             list_area,
         );
         return;
@@ -241,9 +245,15 @@ pub fn render_sidebar(
             if let Some(out) = &row.outdated {
                 let ver_text = format!(" {} → {}", row.entry.version, out.latest);
                 right_w += UnicodeWidthStr::width(ver_text.as_str());
-                right_spans.push(Span::styled(format!(" {}", row.entry.version), theme::muted()));
+                right_spans.push(Span::styled(
+                    format!(" {}", row.entry.version),
+                    theme::muted(),
+                ));
                 right_spans.push(Span::styled(" → ", theme::warning()));
-                right_spans.push(Span::styled(out.latest.clone(), theme::warning().add_modifier(Modifier::BOLD)));
+                right_spans.push(Span::styled(
+                    out.latest.clone(),
+                    theme::warning().add_modifier(Modifier::BOLD),
+                ));
             } else if !row.entry.version.is_empty() {
                 let ver_text = format!(" {}", row.entry.version);
                 right_w += UnicodeWidthStr::width(ver_text.as_str());
@@ -260,7 +270,10 @@ pub fn render_sidebar(
             if !row.vulnerabilities.is_empty() {
                 let badge = format!(" {}{}", glyphs::WARN, row.vulnerabilities.len());
                 right_w += UnicodeWidthStr::width(badge.as_str());
-                right_spans.push(Span::styled(badge, theme::danger().add_modifier(Modifier::BOLD)));
+                right_spans.push(Span::styled(
+                    badge,
+                    theme::danger().add_modifier(Modifier::BOLD),
+                ));
             }
             if row.is_project_local && inner_w > 30 {
                 let badge = " proj";
@@ -302,12 +315,7 @@ pub fn render_sidebar(
 }
 
 /// Render the right multi-subview main pane for `[2] TOOLS` (`Details | Outdated | Audit | Lock`).
-pub fn render_main(
-    frame: &mut Frame,
-    state: &mut AppState,
-    area: Rect,
-    layout: &mut LayoutMap,
-) {
+pub fn render_main(frame: &mut Frame, state: &mut AppState, area: Rect, layout: &mut LayoutMap) {
     if area.height == 0 || area.width == 0 {
         return;
     }
@@ -370,7 +378,12 @@ fn build_details_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
     lines.push(kv_line("TOOL", row.name.clone(), theme::label()));
 
     let version_display = if let Some(out) = &row.outdated {
-        format!("{}  ({} latest: {})", row.entry.version, glyphs::UPGRADE, out.latest)
+        format!(
+            "{}  ({} latest: {})",
+            row.entry.version,
+            glyphs::UPGRADE,
+            out.latest
+        )
     } else {
         row.entry.version.clone()
     };
@@ -449,10 +462,17 @@ fn build_details_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
         lines.push(Line::from(""));
         lines.push(Line::from(vec![
             Span::styled(
-                format!("{} {} KNOWN VULNERABILITY(IES) ", glyphs::WARN, row.vulnerabilities.len()),
+                format!(
+                    "{} {} KNOWN VULNERABILITY(IES) ",
+                    glyphs::WARN,
+                    row.vulnerabilities.len()
+                ),
                 theme::danger().add_modifier(Modifier::BOLD),
             ),
-            Span::styled("(switch to Audit tab or run `mise upgrade --vulnerable`)", theme::muted()),
+            Span::styled(
+                "(switch to Audit tab or run `mise upgrade --vulnerable`)",
+                theme::muted(),
+            ),
         ]));
     }
 
@@ -490,7 +510,11 @@ fn build_details_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
         }
     } else if state.loading_domains.contains(&Domain::ToolDetail) {
         lines.push(Line::from(Span::styled(
-            format!("  {} Fetching `mise tool {} --json`…", state.spinner_char(), row.name),
+            format!(
+                "  {} Fetching `mise tool {} --json`…",
+                state.spinner_char(),
+                row.name
+            ),
             theme::accent(),
         )));
     } else {
@@ -511,7 +535,10 @@ fn build_outdated_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
 
     if state.loading_domains.contains(&Domain::Outdated) {
         lines.push(Line::from(Span::styled(
-            format!("  {} Checking `mise outdated --json`…", state.spinner_char()),
+            format!(
+                "  {} Checking `mise outdated --json`…",
+                state.spinner_char()
+            ),
             theme::accent(),
         )));
     }
@@ -526,10 +553,22 @@ fn build_outdated_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
     }
 
     lines.push(Line::from(vec![
-        Span::styled(format!("  {} ", pad_display_width("TOOL", 16)), theme::muted().add_modifier(Modifier::BOLD)),
-        Span::styled(format!("{} ", pad_display_width("CURRENT", 12)), theme::muted().add_modifier(Modifier::BOLD)),
-        Span::styled(format!("{} ", pad_display_width("REQUESTED", 12)), theme::muted().add_modifier(Modifier::BOLD)),
-        Span::styled(format!("{} ", pad_display_width("LATEST", 12)), theme::muted().add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format!("  {} ", pad_display_width("TOOL", 16)),
+            theme::muted().add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("{} ", pad_display_width("CURRENT", 12)),
+            theme::muted().add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("{} ", pad_display_width("REQUESTED", 12)),
+            theme::muted().add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("{} ", pad_display_width("LATEST", 12)),
+            theme::muted().add_modifier(Modifier::BOLD),
+        ),
         Span::styled("RELEASE", theme::muted().add_modifier(Modifier::BOLD)),
     ]));
 
@@ -546,11 +585,19 @@ fn build_outdated_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
         lines.push(Line::from(vec![
             Span::styled(
                 if is_sel { "▸ " } else { "  " },
-                if is_sel { theme::label() } else { theme::muted() },
+                if is_sel {
+                    theme::label()
+                } else {
+                    theme::muted()
+                },
             ),
             Span::styled(
                 format!("{} ", pad_display_width(name, 16)),
-                if is_sel { theme::label() } else { theme::primary() },
+                if is_sel {
+                    theme::label()
+                } else {
+                    theme::primary()
+                },
             ),
             Span::styled(format!("{} ", pad_display_width(cur, 12)), theme::muted()),
             Span::styled(format!("{} ", pad_display_width(req, 12)), theme::muted()),
@@ -558,14 +605,20 @@ fn build_outdated_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
                 format!("{} ", pad_display_width(&entry.latest, 12)),
                 theme::warning().add_modifier(Modifier::BOLD),
             ),
-            Span::styled(truncate_display(rel, width.saturating_sub(58)), theme::accent()),
+            Span::styled(
+                truncate_display(rel, width.saturating_sub(58)),
+                theme::accent(),
+            ),
         ]));
     }
 
     lines.push(Line::from(""));
     lines.push(Line::from(vec![
         Span::styled("  Actions: ", theme::label()),
-        Span::styled("u: upgrade selected   U: upgrade all   O: refresh   o: open release URL", theme::muted()),
+        Span::styled(
+            "u: upgrade selected   U: upgrade all   O: refresh   o: open release URL",
+            theme::muted(),
+        ),
     ]));
     lines
 }
@@ -591,13 +644,20 @@ fn build_audit_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
 
     if report.vulnerabilities.is_empty() {
         lines.push(Line::from(vec![
-            Span::styled(format!("  {} ", glyphs::OK), theme::success().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!("  {} ", glyphs::OK),
+                theme::success().add_modifier(Modifier::BOLD),
+            ),
             Span::styled("No known vulnerabilities detected.", theme::success()),
         ]));
     } else {
         lines.push(Line::from(vec![
             Span::styled(
-                format!("  {} {} vulnerabilities found", glyphs::WARN, report.vulnerabilities.len()),
+                format!(
+                    "  {} {} vulnerabilities found",
+                    glyphs::WARN,
+                    report.vulnerabilities.len()
+                ),
                 theme::danger().add_modifier(Modifier::BOLD),
             ),
             Span::styled("  (use x menu → upgrade vulnerable)", theme::muted()),
@@ -605,7 +665,11 @@ fn build_audit_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
         lines.push(Line::from(""));
 
         for vuln in &report.vulnerabilities {
-            let sev = vuln.severity.as_deref().unwrap_or("UNKNOWN").to_ascii_uppercase();
+            let sev = vuln
+                .severity
+                .as_deref()
+                .unwrap_or("UNKNOWN")
+                .to_ascii_uppercase();
             let sev_style = match sev.as_str() {
                 "CRITICAL" | "HIGH" => theme::danger().add_modifier(Modifier::BOLD),
                 "MEDIUM" | "MODERATE" => theme::warning().add_modifier(Modifier::BOLD),
@@ -618,7 +682,10 @@ fn build_audit_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
             };
             lines.push(Line::from(vec![
                 Span::styled(format!("  [{sev}] "), sev_style),
-                Span::styled(format!("{}@{}", vuln.tool, vuln.version), theme::section_header()),
+                Span::styled(
+                    format!("{}@{}", vuln.tool, vuln.version),
+                    theme::section_header(),
+                ),
                 Span::styled("  ", theme::muted()),
                 Span::styled(vuln.id.clone(), theme::accent()),
                 Span::styled(alias_str, theme::muted()),
@@ -636,7 +703,10 @@ fn build_audit_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
                 ]));
             }
             if let Some(url) = &vuln.url {
-                lines.push(Line::from(Span::styled(format!("    {url}"), theme::muted())));
+                lines.push(Line::from(Span::styled(
+                    format!("    {url}"),
+                    theme::muted(),
+                )));
             }
             lines.push(Line::from(""));
         }
@@ -653,7 +723,10 @@ fn build_audit_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
             .map(|u| format!("{}@{}", u.tool, u.version))
             .collect::<Vec<_>>()
             .join(", ");
-        lines.push(Line::from(Span::styled(format!("  {names}"), theme::muted())));
+        lines.push(Line::from(Span::styled(
+            format!("  {names}"),
+            theme::muted(),
+        )));
     }
 
     lines
@@ -664,7 +737,10 @@ fn build_lock_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
 
     if state.loading_domains.contains(&Domain::LockDryRun) {
         lines.push(Line::from(Span::styled(
-            format!("  {} Computing `mise lock --dry-run`…", state.spinner_char()),
+            format!(
+                "  {} Computing `mise lock --dry-run`…",
+                state.spinner_char()
+            ),
             theme::accent(),
         )));
         return lines;
@@ -681,7 +757,10 @@ fn build_lock_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
 
     if preview.trim().is_empty() {
         lines.push(Line::from(Span::styled(
-            format!("  {} Lockfile is already up to date (no changes).", glyphs::OK),
+            format!(
+                "  {} Lockfile is already up to date (no changes).",
+                glyphs::OK
+            ),
             theme::success(),
         )));
     } else {

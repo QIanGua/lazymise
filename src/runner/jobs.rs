@@ -47,11 +47,7 @@ impl BackgroundRunner {
     }
 
     /// Build `mise` CLI arguments with `-C <workdir>` and optional `-E <profile>` prepended.
-    pub fn build_mise_args(
-        workdir: &Path,
-        profile: &ProfileSpec,
-        args: &[String],
-    ) -> Vec<String> {
+    pub fn build_mise_args(workdir: &Path, profile: &ProfileSpec, args: &[String]) -> Vec<String> {
         let mut full = Vec::with_capacity(args.len() + 4);
         full.push("-C".to_string());
         full.push(workdir.display().to_string());
@@ -109,6 +105,7 @@ impl BackgroundRunner {
     }
 
     /// Spawn a command bound to a pre-allocated `JobId`.
+    #[allow(clippy::disallowed_methods)] // explicit I/O boundary
     pub fn spawn_command_with_id(
         &self,
         job_id: JobId,
@@ -117,6 +114,8 @@ impl BackgroundRunner {
         args: Vec<String>,
         envs: Vec<(String, String)>,
     ) {
+        #[cfg(test)]
+        crate::render_contract::record_io();
         let killed = Arc::new(AtomicBool::new(false));
         if let Ok(mut map) = self.active_jobs.lock() {
             map.insert(
@@ -136,10 +135,7 @@ impl BackgroundRunner {
 
             if killed.load(Ordering::SeqCst) {
                 remove_active_job(&active_jobs, job_id);
-                let _ = tx.send(AppEvent::Runner(RunnerEvent::Started {
-                    job_id,
-                    pid: None,
-                }));
+                let _ = tx.send(AppEvent::Runner(RunnerEvent::Started { job_id, pid: None }));
                 let _ = tx.send(AppEvent::Runner(RunnerEvent::Finished {
                     job_id,
                     exit_code: 143,
@@ -152,7 +148,6 @@ impl BackgroundRunner {
             let mut cmd = Command::new(&program);
             cmd.args(&args)
                 .current_dir(&workdir)
-                .env("LAZYMISE_NESTED", "1")
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -160,6 +155,9 @@ impl BackgroundRunner {
             for (k, v) in envs {
                 cmd.env(k, v);
             }
+
+            // Keep the marker authoritative even if a caller supplies an env override.
+            cmd.env("LAZYMISE_NESTED", "1");
 
             #[cfg(unix)]
             // Create a new session via `setsid()` so the child both becomes its own process-group
@@ -179,10 +177,7 @@ impl BackgroundRunner {
                 Ok(c) => c,
                 Err(err) => {
                     remove_active_job(&active_jobs, job_id);
-                    let _ = tx.send(AppEvent::Runner(RunnerEvent::Started {
-                        job_id,
-                        pid: None,
-                    }));
+                    let _ = tx.send(AppEvent::Runner(RunnerEvent::Started { job_id, pid: None }));
                     let _ = tx.send(AppEvent::Runner(RunnerEvent::Output {
                         job_id,
                         line: JobOutputLine {
@@ -375,7 +370,7 @@ fn send_process_group_signal(pid: u32, kind: SignalKind) {
         SignalKind::Term => libc::SIGTERM,
         SignalKind::Kill => libc::SIGKILL,
     };
-    // SAFETY: sending a signal to the dedicated process group `-raw_pid` created via `process_group(0)`.
+    // SAFETY: sending a signal to the dedicated process group `-raw_pid` created by the child's `setsid()`.
     unsafe {
         let rc = libc::kill(-raw_pid, sig);
         if rc != 0 {
@@ -606,8 +601,7 @@ mod tests {
         );
         assert_eq!(args, vec!["-C", "/tmp/demo", "-E", "prod", "run", "check"]);
 
-        let args_no_profile =
-            BackgroundRunner::build_mise_args(&dir, &None, &["ls".to_string()]);
+        let args_no_profile = BackgroundRunner::build_mise_args(&dir, &None, &["ls".to_string()]);
         assert_eq!(args_no_profile, vec!["-C", "/tmp/demo", "ls"]);
     }
 
@@ -708,6 +702,40 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn child_marker_cannot_be_overridden_by_extra_env() {
+        let (tx, rx) = mpsc::channel();
+        let runner = BackgroundRunner::new(tx);
+        let id = runner.spawn_command(
+            std::env::temp_dir(),
+            "sh".into(),
+            vec![
+                "-c".into(),
+                "test \"$LAZYMISE_NESTED\" = 1 && printf nested-ok".into(),
+            ],
+            vec![("LAZYMISE_NESTED".into(), "0".into())],
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut marker_seen = false;
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(AppEvent::Runner(RunnerEvent::Output { job_id, line, .. })) if job_id == id => {
+                    marker_seen |= line.text == "nested-ok";
+                }
+                Ok(AppEvent::Runner(RunnerEvent::Finished {
+                    job_id, exit_code, ..
+                })) if job_id == id => {
+                    assert_eq!(exit_code, 0);
+                    assert!(marker_seen);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        panic!("child did not finish");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn kill_job_reaps_entire_process_group_without_orphans() {
         let (tx, rx) = mpsc::channel();
         let runner = BackgroundRunner::new(tx);
@@ -724,11 +752,8 @@ mod tests {
         let mut child_pid: Option<libc::pid_t> = None;
         let deadline = Instant::now() + Duration::from_secs(5);
         while child_pid.is_none() && Instant::now() < deadline {
-            if let Ok(AppEvent::Runner(RunnerEvent::Output {
-                job_id,
-                line,
-                ..
-            })) = rx.recv_timeout(Duration::from_millis(50))
+            if let Ok(AppEvent::Runner(RunnerEvent::Output { job_id, line, .. })) =
+                rx.recv_timeout(Duration::from_millis(50))
                 && job_id == id
                 && let Ok(parsed) = line.text.trim().parse::<libc::pid_t>()
             {
@@ -762,7 +787,10 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(25));
         }
-        assert!(dead, "grandchild process {child_pid} must not survive as orphan");
+        assert!(
+            dead,
+            "grandchild process {child_pid} must not survive as orphan"
+        );
     }
 
     #[cfg(unix)]
@@ -784,11 +812,8 @@ mod tests {
             let mut pid = None;
             let deadline = Instant::now() + Duration::from_secs(5);
             while pid.is_none() && Instant::now() < deadline {
-                if let Ok(AppEvent::Runner(RunnerEvent::Output {
-                    job_id,
-                    line,
-                    ..
-                })) = rx.recv_timeout(Duration::from_millis(50))
+                if let Ok(AppEvent::Runner(RunnerEvent::Output { job_id, line, .. })) =
+                    rx.recv_timeout(Duration::from_millis(50))
                     && job_id == id
                     && let Ok(parsed) = line.text.trim().parse::<libc::pid_t>()
                 {
@@ -831,11 +856,8 @@ mod tests {
         let mut ready = false;
         let deadline = Instant::now() + Duration::from_secs(5);
         while !ready && Instant::now() < deadline {
-            if let Ok(AppEvent::Runner(RunnerEvent::Output {
-                job_id,
-                line,
-                ..
-            })) = rx.recv_timeout(Duration::from_millis(50))
+            if let Ok(AppEvent::Runner(RunnerEvent::Output { job_id, line, .. })) =
+                rx.recv_timeout(Duration::from_millis(50))
                 && job_id == id
                 && line.text.trim() == "ready"
             {

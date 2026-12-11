@@ -38,7 +38,11 @@ pub fn copy_to_clipboard_detailed(text: &str) -> Result<ClipboardMethod> {
     } else {
         &[
             ("wl-copy", &[], ClipboardMethod::WlCopy),
-            ("xclip", &["-selection", "clipboard"], ClipboardMethod::Xclip),
+            (
+                "xclip",
+                &["-selection", "clipboard"],
+                ClipboardMethod::Xclip,
+            ),
             ("xsel", &["--clipboard", "--input"], ClipboardMethod::Xsel),
         ]
     };
@@ -53,7 +57,10 @@ pub fn copy_to_clipboard_detailed(text: &str) -> Result<ClipboardMethod> {
     Ok(ClipboardMethod::Osc52)
 }
 
+#[allow(clippy::disallowed_methods)] // explicit I/O boundary
 fn try_pipe_clipboard(prog: &str, args: &[&str], text: &str) -> bool {
+    #[cfg(test)]
+    crate::render_contract::record_io();
     let Ok(mut child) = Command::new(prog)
         .args(args)
         .stdin(Stdio::piped())
@@ -85,7 +92,10 @@ pub fn encode_osc52(text: &str, in_tmux: bool) -> String {
     }
 }
 
+#[allow(clippy::disallowed_methods)] // explicit I/O boundary
 fn write_osc52(text: &str) -> Result<()> {
+    #[cfg(test)]
+    crate::render_contract::record_io();
     let in_tmux = std::env::var_os("TMUX").is_some();
     let seq = encode_osc52(text, in_tmux);
 

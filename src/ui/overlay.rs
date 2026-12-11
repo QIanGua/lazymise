@@ -2,7 +2,9 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
+};
 use unicode_width::UnicodeWidthStr;
 
 use crate::action::{Domain, Panel};
@@ -187,7 +189,11 @@ fn render_help_modal(
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)])
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+        ])
         .split(inner);
 
     let mut search_spans = vec![Span::styled("Search: ", theme::label())];
@@ -234,7 +240,10 @@ fn render_help_modal(
             let mut spans = vec![
                 Span::styled(format!("[{slabel}] "), sstyle),
                 Span::styled(format!(" {:<8} ", b.key_display), theme::key_cap()),
-                Span::styled(format!(" {} ", pad_display_width(b.label, 9)), theme::primary()),
+                Span::styled(
+                    format!(" {} ", pad_display_width(b.label, 9)),
+                    theme::primary(),
+                ),
             ];
             spans.extend(highlighted_truncated_spans(
                 b.description,
@@ -302,7 +311,10 @@ fn render_filter_bar(
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(theme::border(true))
-            .title_top(Line::from(vec![Span::styled(" Fuzzy Filter ", theme::label())]));
+            .title_top(Line::from(vec![Span::styled(
+                " Fuzzy Filter ",
+                theme::label(),
+            )]));
         frame.render_widget(Paragraph::new(Line::from(spans)).block(block), rect);
     } else {
         frame.render_widget(
@@ -460,7 +472,11 @@ fn render_command_palette(
     } else {
         Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)])
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(1),
+            ])
             .split(inner)
     };
 
@@ -509,10 +525,7 @@ fn render_command_palette(
             } else {
                 format!(" {:<6} ", item.key_hint)
             };
-            let mut spans = vec![
-                Span::styled(key_tag, theme::key_cap()),
-                Span::raw(" "),
-            ];
+            let mut spans = vec![Span::styled(key_tag, theme::key_cap()), Span::raw(" ")];
             spans.extend(highlighted_truncated_spans(
                 &item.label,
                 &label_indices,
@@ -602,7 +615,11 @@ fn render_profile_switcher(
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)])
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+        ])
         .split(inner);
 
     let mut in_spans = vec![Span::styled(
@@ -701,7 +718,10 @@ fn render_confirm_modal(
         return;
     }
 
-    let mut lines = vec![Line::from(Span::styled(detail.to_string(), theme::primary()))];
+    let mut lines = vec![Line::from(Span::styled(
+        detail.to_string(),
+        theme::primary(),
+    ))];
     if !command_preview.trim().is_empty() {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
@@ -760,7 +780,11 @@ fn render_task_args_form(
         let mut row_spans = vec![
             Span::styled(
                 if is_focused { "▸ " } else { "  " },
-                if is_focused { theme::label() } else { theme::muted() },
+                if is_focused {
+                    theme::label()
+                } else {
+                    theme::muted()
+                },
             ),
             Span::styled(
                 format!("{}{:<16} ", req, truncate_display(label, 16)),
@@ -790,7 +814,11 @@ fn render_task_args_form(
     let mut extra_spans = vec![
         Span::styled(
             if extra_focused { "▸ " } else { "  " },
-            if extra_focused { theme::label() } else { theme::muted() },
+            if extra_focused {
+                theme::label()
+            } else {
+                theme::muted()
+            },
         ),
         Span::styled(format!(" {:<16} ", "Extra args"), theme::primary()),
         Span::styled("[", theme::subtle()),
@@ -937,12 +965,7 @@ fn render_registry_picker(
             let items: Vec<ListItem<'static>> = slice
                 .iter()
                 .map(|m| {
-                    let backend = m
-                        .entry
-                        .backends
-                        .first()
-                        .map(String::as_str)
-                        .unwrap_or("");
+                    let backend = m.entry.backends.first().map(String::as_str).unwrap_or("");
                     let backend_budget = (w / 2).clamp(12, 34);
                     let short_budget = w.saturating_sub(backend_budget + 6).clamp(10, 24);
                     let mut spans = vec![Span::raw(" ")];
@@ -1043,7 +1066,11 @@ fn render_registry_picker(
 
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)])
+                .constraints([
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                    Constraint::Min(1),
+                ])
                 .split(inner);
 
             let mut filter_spans = vec![Span::styled("Version: ", theme::label())];

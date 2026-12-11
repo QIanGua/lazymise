@@ -1,17 +1,24 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::action::{
-    Action, ConfigSubView, FocusArea, Panel, TaskSubView, ToolScope, ToolSubView,
-};
+use crate::action::{Action, ConfigSubView, FocusArea, Panel, TaskSubView, ToolScope, ToolSubView};
 use crate::app::state::{AppState, MenuItem};
 use crate::model::fuzzy::fuzzy_match;
 
-/// Single-source-of-truth keybinding specification.
-/// Footer hints, searchable `?` Help modal, Context Menu, Command Palette, and key dispatch
-/// all derive from this registry.
+#[derive(Debug, Clone)]
+struct PaletteEntry {
+    order: usize,
+    label: &'static str,
+    description: &'static str,
+    command_preview: Option<&'static str>,
+}
+
+/// A normal-mode action with its key sequences and display metadata.
 #[derive(Debug, Clone)]
 pub struct KeyBinding {
-    pub key_display: &'static str,
+    pub key_display: String,
+    pub keys: Vec<KeySequence>,
+    primary_display: String,
+    palette: Option<PaletteEntry>,
     pub label: &'static str,
     pub description: &'static str,
     pub scope: KeyScope,
@@ -62,520 +69,942 @@ impl KeyContext {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KeyStroke {
+    code: KeyCode,
+    control: bool,
+}
+
+impl KeyStroke {
+    fn from_event(key: KeyEvent) -> Option<Self> {
+        // Terminal backends may report SHIFT alongside already-shifted characters/BackTab.
+        let modifiers = key.modifiers - KeyModifiers::SHIFT;
+        if modifiers != KeyModifiers::NONE && modifiers != KeyModifiers::CONTROL {
+            return None;
+        }
+        Some(Self {
+            code: key.code,
+            control: modifiers == KeyModifiers::CONTROL,
+        })
+    }
+
+    fn display(self) -> String {
+        let label = match self.code {
+            KeyCode::Char(' ') => "Space".into(),
+            KeyCode::Char(c) => c.to_string(),
+            KeyCode::BackTab => "Shift-Tab".into(),
+            KeyCode::Enter => "Enter".into(),
+            KeyCode::PageUp => "PgUp".into(),
+            KeyCode::PageDown => "PgDn".into(),
+            KeyCode::Up => "↑".into(),
+            KeyCode::Down => "↓".into(),
+            KeyCode::Left => "←".into(),
+            KeyCode::Right => "→".into(),
+            other => other.to_string(),
+        };
+        if self.control {
+            format!("Ctrl-{label}")
+        } else {
+            label
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeySequence {
+    first: KeyStroke,
+    second: Option<KeyStroke>,
+    except_panel: Option<Panel>,
+}
+
+impl KeySequence {
+    pub fn display(self) -> String {
+        let first = self.first.display();
+        self.second.map_or(first.clone(), |second| {
+            format!("{first}{}", second.display())
+        })
+    }
+
+    fn available(self, panel: Panel) -> bool {
+        self.except_panel != Some(panel)
+    }
+
+    fn menu_stroke(self, panel: Panel) -> Option<KeyStroke> {
+        let KeyCode::Char(c) = self.first.code else {
+            return None;
+        };
+        (self.available(panel)
+            && self.second.is_none()
+            && !self.first.control
+            && !matches!(c, 'j' | 'k' | 'q' | 'x'))
+        .then_some(self.first)
+    }
+}
+
+fn stroke(code: KeyCode) -> KeyStroke {
+    KeyStroke {
+        code,
+        control: false,
+    }
+}
+fn key(code: KeyCode) -> KeySequence {
+    KeySequence {
+        first: stroke(code),
+        second: None,
+        except_panel: None,
+    }
+}
+fn ch(c: char) -> KeySequence {
+    key(KeyCode::Char(c))
+}
+fn ctrl(c: char) -> KeySequence {
+    KeySequence {
+        first: KeyStroke {
+            code: KeyCode::Char(c),
+            control: true,
+        },
+        second: None,
+        except_panel: None,
+    }
+}
+fn chord(a: char, b: char) -> KeySequence {
+    KeySequence {
+        first: stroke(KeyCode::Char(a)),
+        second: Some(stroke(KeyCode::Char(b))),
+        except_panel: None,
+    }
+}
+fn except(mut sequence: KeySequence, panel: Panel) -> KeySequence {
+    sequence.except_panel = Some(panel);
+    sequence
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PendingChord {
     #[default]
     None,
-    G,
-    Z,
+    Prefix(KeyStroke),
 }
 
-/// Return all registered keybindings (single source of truth).
-pub fn all_bindings() -> Vec<KeyBinding> {
-    vec![
-        // Global navigation & layout
-        KeyBinding {
-            key_display: "1-5",
-            label: "panel",
-            description: "Switch active panel (Tasks / Tools / Env / Config / Jobs)",
-            scope: KeyScope::Global,
-            action: Action::FocusPanel(Panel::Tasks),
-            show_in_footer: false,
-        },
-        KeyBinding {
-            key_display: "j/k",
-            label: "move",
-            description: "Move cursor or scroll detail down / up",
-            scope: KeyScope::Global,
-            action: Action::MoveDown,
-            show_in_footer: false,
-        },
-        KeyBinding {
-            key_display: "gg/G",
-            label: "top/end",
-            description: "Jump to top / bottom (Home / End)",
-            scope: KeyScope::Global,
-            action: Action::MoveTop,
-            show_in_footer: false,
-        },
-        KeyBinding {
-            key_display: "Ctrl-d/u",
-            label: "page",
-            description: "Scroll half-page down / up (PgDn / PgUp)",
-            scope: KeyScope::Global,
-            action: Action::HalfPageDown,
-            show_in_footer: false,
-        },
-        KeyBinding {
-            key_display: "h/l",
-            label: "pane",
-            description: "Focus left sidebar / right detail pane (Tab cycles)",
-            scope: KeyScope::Global,
-            action: Action::CycleFocusNext,
-            show_in_footer: false,
-        },
-        KeyBinding {
-            key_display: "[/]",
-            label: "subview",
-            description: "Switch right pane sub-view (Spec/Output/Deps/History...)",
-            scope: KeyScope::Global,
-            action: Action::NextSubView,
-            show_in_footer: false,
-        },
-        KeyBinding {
-            key_display: "+/_",
-            label: "zoom",
-            description: "Cycle screen zoom mode (Normal / Half / Full)",
-            scope: KeyScope::Global,
-            action: Action::ZoomIn,
-            show_in_footer: false,
-        },
-        KeyBinding {
-            key_display: "@",
-            label: "log",
-            description: "Toggle Command Log & Jobs drawer (Hidden / Compact / Expanded)",
-            scope: KeyScope::Global,
-            action: Action::ToggleLogPanel,
-            show_in_footer: false,
-        },
-        KeyBinding {
-            key_display: "R",
-            label: "reload",
-            description: "Reload mise state asynchronously",
-            scope: KeyScope::Global,
-            action: Action::ReloadAll,
-            show_in_footer: false,
-        },
-        KeyBinding {
-            key_display: "r",
-            label: "rerun",
-            description: "Re-run last executed task (or selected job in Jobs panel)",
-            scope: KeyScope::Global,
-            action: Action::RerunLastTask,
-            show_in_footer: false,
-        },
-        KeyBinding {
-            key_display: "x",
-            label: "menu",
-            description: "Open context action menu for current selection",
-            scope: KeyScope::Global,
-            action: Action::OpenContextMenu,
-            show_in_footer: true,
-        },
-        KeyBinding {
-            key_display: "/",
-            label: "filter",
-            description: "Fuzzy filter current panel (Esc clears)",
-            scope: KeyScope::Global,
-            action: Action::OpenFilter,
-            show_in_footer: true,
-        },
-        KeyBinding {
-            key_display: "E",
-            label: "env",
-            description: "Switch active MISE_ENV (-E) profile",
-            scope: KeyScope::Global,
-            action: Action::OpenProfileSwitcher,
-            show_in_footer: true,
-        },
-        KeyBinding {
-            key_display: ":",
-            label: "palette",
-            description: "Open global Command Palette (also Ctrl-p)",
-            scope: KeyScope::Global,
-            action: Action::OpenCommandPalette,
-            show_in_footer: true,
-        },
-        KeyBinding {
-            key_display: "?",
-            label: "help",
-            description: "Open searchable keybindings help",
-            scope: KeyScope::Global,
-            action: Action::OpenHelp,
-            show_in_footer: true,
-        },
-        KeyBinding {
-            key_display: "q",
-            label: "quit",
-            description: "Quit lazymise (guards running background jobs)",
-            scope: KeyScope::Global,
-            action: Action::Quit,
-            show_in_footer: true,
-        },
-        // Panel 1: Tasks
-        KeyBinding {
-            key_display: "Enter",
-            label: "run",
-            description: "Run task in background with live ANSI output (or fold group)",
-            scope: KeyScope::Panel(Panel::Tasks),
-            action: Action::TaskRunBackground,
-            show_in_footer: true,
-        },
-        KeyBinding {
-            key_display: "T",
-            label: "tty",
-            description: "Run task in foreground interactive TTY",
-            scope: KeyScope::Panel(Panel::Tasks),
-            action: Action::TaskRunForeground,
-            show_in_footer: false,
-        },
-        KeyBinding {
-            key_display: "A",
-            label: "args",
-            description: "Run task with arguments / #USAGE flags form",
-            scope: KeyScope::Panel(Panel::Tasks),
-            action: Action::TaskRunWithArgs,
-            show_in_footer: true,
-        },
-        KeyBinding {
-            key_display: "f",
-            label: "force",
-            description: "Run task with --force (bypass sources/outputs cache)",
-            scope: KeyScope::Panel(Panel::Tasks),
-            action: Action::TaskRunForce,
-            show_in_footer: false,
-        },
-        KeyBinding {
-            key_display: "w",
-            label: "watch",
-            description: "Watch task via `mise watch -t <task>`",
-            scope: KeyScope::Panel(Panel::Tasks),
-            action: Action::TaskWatch,
-            show_in_footer: true,
-        },
-        KeyBinding {
-            key_display: "Space",
-            label: "fold",
-            description: "Fold / unfold task namespace group (also za)",
-            scope: KeyScope::Panel(Panel::Tasks),
-            action: Action::TaskToggleFold,
-            show_in_footer: false,
-        },
-        KeyBinding {
-            key_display: "H",
-            label: "hidden",
-            description: "Toggle hidden tasks (--hidden)",
-            scope: KeyScope::Panel(Panel::Tasks),
-            action: Action::TaskToggleHidden,
-            show_in_footer: false,
-        },
-        KeyBinding {
-            key_display: "M",
-            label: "monorepo",
-            description: "Toggle monorepo all subpackage tasks (--all)",
-            scope: KeyScope::Panel(Panel::Tasks),
-            action: Action::TaskToggleMonorepoAll,
-            show_in_footer: false,
-        },
-        KeyBinding {
-            key_display: "v",
-            label: "validate",
-            description: "Validate tasks (`mise tasks validate`)",
-            scope: KeyScope::Panel(Panel::Tasks),
-            action: Action::TaskValidate,
-            show_in_footer: false,
-        },
-        KeyBinding {
-            key_display: "e",
-            label: "edit",
-            description: "Edit task source file in $EDITOR",
-            scope: KeyScope::Panel(Panel::Tasks),
-            action: Action::TaskEditSource,
-            show_in_footer: false,
-        },
-        KeyBinding {
-            key_display: "y",
-            label: "copy",
-            description: "Copy `mise run <task>` command to clipboard",
-            scope: KeyScope::Panel(Panel::Tasks),
-            action: Action::TaskCopyCommand,
-            show_in_footer: false,
-        },
-        KeyBinding {
-            key_display: "F",
-            label: "follow",
-            description: "Toggle auto-follow tailing in Output view",
-            scope: KeyScope::Panel(Panel::Tasks),
-            action: Action::TaskToggleAutoFollow,
-            show_in_footer: false,
-        },
-        KeyBinding {
-            key_display: "K",
-            label: "kill",
-            description: "Kill running background task process group",
-            scope: KeyScope::Panel(Panel::Tasks),
-            action: Action::JobKillSelected,
-            show_in_footer: false,
-        },
-        // Panel 2: Tools
-        KeyBinding {
-            key_display: "a",
-            label: "add",
-            description: "Search mise registry and add tool (`mise use`)",
-            scope: KeyScope::Panel(Panel::Tools),
-            action: Action::ToolOpenRegistry,
-            show_in_footer: true,
-        },
-        KeyBinding {
-            key_display: "i",
-            label: "install",
-            description: "Install configured tools (`mise install`)",
-            scope: KeyScope::Panel(Panel::Tools),
-            action: Action::ToolInstallAll,
-            show_in_footer: true,
-        },
-        KeyBinding {
-            key_display: "u",
-            label: "upgrade",
-            description: "Upgrade selected tool (`mise upgrade <tool>`)",
-            scope: KeyScope::Panel(Panel::Tools),
-            action: Action::ToolUpgradeSelected,
-            show_in_footer: true,
-        },
-        KeyBinding {
-            key_display: "U",
-            label: "upg-all",
-            description: "Upgrade all outdated tools (`mise upgrade`)",
-            scope: KeyScope::Panel(Panel::Tools),
-            action: Action::ToolUpgradeAll,
-            show_in_footer: false,
-        },
-        KeyBinding {
-            key_display: "V",
-            label: "fix-cve",
-            description: "Upgrade vulnerable tools (`mise upgrade --vulnerable`)",
-            scope: KeyScope::Panel(Panel::Tools),
-            action: Action::ToolUpgradeVulnerable,
-            show_in_footer: false,
-        },
-        KeyBinding {
-            key_display: "d",
-            label: "unuse/uninstall",
-            description: "Uninstall inactive/old version (`mise uninstall <tool>@<ver>`) or remove active tool from config (`mise unuse`)",
-            scope: KeyScope::Panel(Panel::Tools),
-            action: Action::ToolRemoveSelected,
-            show_in_footer: false,
-        },
-        KeyBinding {
-            key_display: "p",
-            label: "prune",
-            description: "Prune unused tool versions (`mise prune`)",
-            scope: KeyScope::Panel(Panel::Tools),
-            action: Action::ToolPrune,
-            show_in_footer: false,
-        },
-        KeyBinding {
-            key_display: "L",
-            label: "lock",
-            description: "Preview `mise lock --dry-run` / update mise.lock",
-            scope: KeyScope::Panel(Panel::Tools),
-            action: Action::ToolLockPreview,
-            show_in_footer: false,
-        },
-        KeyBinding {
-            key_display: "A",
-            label: "audit",
-            description: "Run OSV.dev security audit (`mise audit --json`)",
-            scope: KeyScope::Panel(Panel::Tools),
-            action: Action::ToolRunAudit,
-            show_in_footer: false,
-        },
-        KeyBinding {
-            key_display: "O",
-            label: "outdated",
-            description: "Refresh outdated tools check (`mise outdated --json`)",
-            scope: KeyScope::Panel(Panel::Tools),
-            action: Action::ToolRefreshOutdated,
-            show_in_footer: false,
-        },
-        KeyBinding {
-            key_display: "f",
-            label: "scope",
-            description: "Cycle tool scope (All / Active / Project / Missing / Prunable)",
-            scope: KeyScope::Panel(Panel::Tools),
-            action: Action::ToolCycleScope,
-            show_in_footer: true,
-        },
-        KeyBinding {
-            key_display: "o",
-            label: "open",
-            description: "Open tool homepage or release URL in browser",
-            scope: KeyScope::Panel(Panel::Tools),
-            action: Action::ToolOpenUrl,
-            show_in_footer: false,
-        },
-        KeyBinding {
-            key_display: "e",
-            label: "edit",
-            description: "Edit source mise.toml for selected tool",
-            scope: KeyScope::Panel(Panel::Tools),
-            action: Action::ToolEditSource,
-            show_in_footer: false,
-        },
-        // Panel 3: Env
-        KeyBinding {
-            key_display: "a",
-            label: "add",
-            description: "Add new environment variable (`mise set`)",
-            scope: KeyScope::Panel(Panel::Env),
-            action: Action::EnvAddNew,
-            show_in_footer: true,
-        },
-        KeyBinding {
-            key_display: "e",
-            label: "edit",
-            description: "Edit selected environment variable (`mise set`)",
-            scope: KeyScope::Panel(Panel::Env),
-            action: Action::EnvAddOrEdit,
-            show_in_footer: true,
-        },
-        KeyBinding {
-            key_display: "d",
-            label: "unset",
-            description: "Unset selected environment variable (`mise unset`)",
-            scope: KeyScope::Panel(Panel::Env),
-            action: Action::EnvUnset,
-            show_in_footer: false,
-        },
-        KeyBinding {
-            key_display: "S",
-            label: "reveal",
-            description: "Toggle reveal secret value (auto-remasks in 30s)",
-            scope: KeyScope::Panel(Panel::Env),
-            action: Action::EnvToggleReveal,
-            show_in_footer: true,
-        },
-        KeyBinding {
-            key_display: "y",
-            label: "copy",
-            description: "Copy env variable value to clipboard",
-            scope: KeyScope::Panel(Panel::Env),
-            action: Action::EnvCopyValue,
-            show_in_footer: false,
-        },
-        KeyBinding {
-            key_display: "Y",
-            label: "copy-kv",
-            description: "Copy `KEY=VALUE` pair to clipboard",
-            scope: KeyScope::Panel(Panel::Env),
-            action: Action::EnvCopyPair,
-            show_in_footer: false,
-        },
-        KeyBinding {
-            key_display: "f",
-            label: "filter",
-            description: "Cycle env source filter (All / Project / Local / Global / Tool / Redacted)",
-            scope: KeyScope::Panel(Panel::Env),
-            action: Action::EnvCycleFilter,
-            show_in_footer: true,
-        },
-        // Panel 4: Config & Health
-        KeyBinding {
-            key_display: "Enter/e",
-            label: "edit",
-            description: "Edit selected config file in $EDITOR",
-            scope: KeyScope::Panel(Panel::Config),
-            action: Action::ConfigEditSelected,
-            show_in_footer: true,
-        },
-        KeyBinding {
-            key_display: "t",
-            label: "trust",
-            description: "Trust / untrust selected config (`mise trust`)",
-            scope: KeyScope::Panel(Panel::Config),
-            action: Action::ConfigToggleTrust,
-            show_in_footer: true,
-        },
-        KeyBinding {
-            key_display: "F",
-            label: "fmt",
-            description: "Format mise.toml (`mise fmt`)",
-            scope: KeyScope::Panel(Panel::Config),
-            action: Action::ConfigFormat,
-            show_in_footer: false,
-        },
-        KeyBinding {
-            key_display: "D",
-            label: "doctor",
-            description: "Refresh `mise doctor --json` diagnostics",
-            scope: KeyScope::Panel(Panel::Config),
-            action: Action::ConfigRefreshDoctor,
-            show_in_footer: true,
-        },
-        KeyBinding {
-            key_display: "g",
-            label: "gen",
-            description: "Open Generate & Scaffold menu (`mise generate` + templates)",
-            scope: KeyScope::Panel(Panel::Config),
-            action: Action::ConfigOpenGenerate,
-            show_in_footer: true,
-        },
-        KeyBinding {
-            key_display: "s",
-            label: "daemon",
-            description: "Start / stop selected daemon (in Services sub-view)",
-            scope: KeyScope::Panel(Panel::Config),
-            action: Action::DaemonToggleSelected,
-            show_in_footer: false,
-        },
-        KeyBinding {
-            key_display: "S",
-            label: "deps",
-            description: "Sync project dependencies (`mise deps`)",
-            scope: KeyScope::Panel(Panel::Config),
-            action: Action::DepsSync,
-            show_in_footer: false,
-        },
-        // Panel 5: Jobs & Command Log
-        KeyBinding {
-            key_display: "Enter",
-            label: "inspect",
-            description: "Inspect selected job output in main pane",
-            scope: KeyScope::Panel(Panel::Jobs),
-            action: Action::JobInspect,
-            show_in_footer: true,
-        },
-        KeyBinding {
-            key_display: "K",
-            label: "kill",
-            description: "Kill running background job process group",
-            scope: KeyScope::Panel(Panel::Jobs),
-            action: Action::JobKillSelected,
-            show_in_footer: true,
-        },
-        KeyBinding {
-            key_display: "y",
-            label: "copy",
-            description: "Copy exact CLI command to clipboard",
-            scope: KeyScope::Panel(Panel::Jobs),
-            action: Action::JobCopyCommand,
-            show_in_footer: true,
-        },
-        KeyBinding {
-            key_display: "c",
-            label: "clear",
-            description: "Clear completed entries from Command Log",
-            scope: KeyScope::Panel(Panel::Jobs),
-            action: Action::JobClearFinished,
-            show_in_footer: false,
-        },
-        KeyBinding {
-            key_display: "i",
-            label: "internal",
-            description: "Toggle showing internal read/refresh mise commands",
-            scope: KeyScope::Panel(Panel::Jobs),
-            action: Action::ToggleInternalCommands,
-            show_in_footer: true,
-        },
-        KeyBinding {
-            key_display: "F",
-            label: "follow",
-            description: "Toggle auto-follow tailing in job output",
-            scope: KeyScope::Panel(Panel::Jobs),
-            action: Action::JobToggleAutoFollow,
-            show_in_footer: false,
-        },
-    ]
+fn binding(
+    scope: KeyScope,
+    action: Action,
+    keys: Vec<KeySequence>,
+    label: &'static str,
+    description: &'static str,
+    show_in_footer: bool,
+) -> KeyBinding {
+    // The complete alias list shown by Help is derived from dispatchable sequences.
+    let key_display = keys
+        .iter()
+        .map(|k| k.display())
+        .collect::<Vec<_>>()
+        .join("/");
+    let primary_display = keys.first().map(|k| k.display()).unwrap_or_default();
+    KeyBinding {
+        key_display,
+        keys,
+        primary_display,
+        palette: None,
+        label,
+        description,
+        scope,
+        action,
+        show_in_footer,
+    }
+}
+
+impl KeyBinding {
+    fn in_palette(
+        mut self,
+        order: usize,
+        label: &'static str,
+        description: &'static str,
+        command_preview: Option<&'static str>,
+    ) -> Self {
+        self.palette = Some(PaletteEntry {
+            order,
+            label,
+            description,
+            command_preview,
+        });
+        self
+    }
+
+    fn applies(&self, panel: Panel) -> bool {
+        self.scope == KeyScope::Global || self.scope == KeyScope::Panel(panel)
+    }
+    fn primary_hint(&self) -> &str {
+        &self.primary_display
+    }
+}
+
+struct KeyRegistry {
+    normal: Vec<KeyBinding>,
+    menu_only: [(Panel, KeyStroke, Action); 2],
+}
+
+fn key_registry() -> &'static KeyRegistry {
+    static REGISTRY: std::sync::LazyLock<KeyRegistry> = std::sync::LazyLock::new(|| {
+        use KeyCode::*;
+        use KeyScope::{Global, Panel as Scoped};
+        let normal = vec![
+            binding(
+                Global,
+                Action::FocusPanel(Panel::Tasks),
+                vec![ch('1')],
+                "panel",
+                "Switch to Tasks",
+                false,
+            )
+            .in_palette(0, "Panel: Tasks", "Focus Tasks tree & DAG inspector", None),
+            binding(
+                Global,
+                Action::FocusPanel(Panel::Tools),
+                vec![ch('2')],
+                "panel",
+                "Switch to Tools",
+                false,
+            )
+            .in_palette(
+                1,
+                "Panel: Tools",
+                "Focus Tools manager, Outdated, Audit & Lock",
+                None,
+            ),
+            binding(
+                Global,
+                Action::FocusPanel(Panel::Env),
+                vec![ch('3')],
+                "panel",
+                "Switch to Env",
+                false,
+            )
+            .in_palette(
+                2,
+                "Panel: Env",
+                "Focus Environment variables, PATH & Vars",
+                None,
+            ),
+            binding(
+                Global,
+                Action::FocusPanel(Panel::Config),
+                vec![ch('4')],
+                "panel",
+                "Switch to Config & Health",
+                false,
+            )
+            .in_palette(
+                3,
+                "Panel: Config & Health",
+                "Focus Config hierarchy, Doctor, Settings & Services",
+                None,
+            ),
+            binding(
+                Global,
+                Action::FocusPanel(Panel::Jobs),
+                vec![ch('5')],
+                "panel",
+                "Switch to Jobs & Log",
+                false,
+            )
+            .in_palette(
+                4,
+                "Panel: Jobs & Command Log",
+                "Focus live background jobs & command audit log",
+                None,
+            ),
+            binding(
+                Global,
+                Action::MoveDown,
+                vec![ch('j'), key(Down)],
+                "down",
+                "Move cursor or scroll down",
+                false,
+            ),
+            binding(
+                Global,
+                Action::MoveUp,
+                vec![ch('k'), key(Up)],
+                "up",
+                "Move cursor or scroll up",
+                false,
+            ),
+            binding(
+                Global,
+                Action::MoveTop,
+                vec![except(chord('g', 'g'), Panel::Config), key(Home)],
+                "top",
+                "Jump to top (gg outside Config; Home everywhere)",
+                false,
+            ),
+            binding(
+                Global,
+                Action::MoveBottom,
+                vec![ch('G'), key(End)],
+                "bottom",
+                "Jump to bottom",
+                false,
+            ),
+            binding(
+                Global,
+                Action::HalfPageDown,
+                vec![ctrl('d'), key(PageDown)],
+                "page down",
+                "Scroll half-page down",
+                false,
+            ),
+            binding(
+                Global,
+                Action::HalfPageUp,
+                vec![ctrl('u'), key(PageUp)],
+                "page up",
+                "Scroll half-page up",
+                false,
+            ),
+            binding(
+                Global,
+                Action::FocusLeft,
+                vec![ch('h'), key(Left)],
+                "left",
+                "Focus left sidebar / fold group",
+                false,
+            ),
+            binding(
+                Global,
+                Action::FocusRight,
+                vec![ch('l'), key(Right)],
+                "right",
+                "Focus right detail / unfold group",
+                false,
+            ),
+            binding(
+                Global,
+                Action::CycleFocusNext,
+                vec![key(Tab)],
+                "next pane",
+                "Cycle focus forward",
+                false,
+            ),
+            binding(
+                Global,
+                Action::CycleFocusPrev,
+                vec![key(BackTab)],
+                "prev pane",
+                "Cycle focus backward",
+                false,
+            ),
+            binding(
+                Global,
+                Action::PrevSubView,
+                vec![ch('[')],
+                "prev view",
+                "Switch to previous sub-view",
+                false,
+            ),
+            binding(
+                Global,
+                Action::NextSubView,
+                vec![ch(']')],
+                "next view",
+                "Switch to next sub-view",
+                false,
+            ),
+            binding(
+                Global,
+                Action::ZoomIn,
+                vec![ch('+'), ch('=')],
+                "zoom in",
+                "Cycle screen zoom in",
+                false,
+            )
+            .in_palette(16, "Zoom screen in", "Normal -> Half -> Full screen", None),
+            binding(
+                Global,
+                Action::ZoomOut,
+                vec![ch('_'), ch('-')],
+                "zoom out",
+                "Cycle screen zoom out",
+                false,
+            )
+            .in_palette(17, "Zoom screen out", "Full -> Half -> Normal screen", None),
+            binding(
+                Global,
+                Action::ToggleLogPanel,
+                vec![ch('@')],
+                "log",
+                "Toggle Command Log & Jobs drawer (Hidden / Compact / Expanded)",
+                false,
+            )
+            .in_palette(
+                15,
+                "Toggle Command Log drawer",
+                "Cycle Hidden / Compact / Expanded",
+                None,
+            ),
+            binding(
+                Global,
+                Action::ReloadAll,
+                vec![ch('R')],
+                "reload",
+                "Reload mise state asynchronously",
+                false,
+            )
+            .in_palette(
+                14,
+                "Reload all mise state",
+                "Async refresh Tasks, Tools, Env, Config",
+                None,
+            ),
+            binding(
+                Global,
+                Action::RerunLastTask,
+                vec![except(ch('r'), Panel::Jobs)],
+                "rerun",
+                "Re-run last executed task",
+                false,
+            ),
+            binding(
+                Global,
+                Action::OpenContextMenu,
+                vec![ch('x')],
+                "menu",
+                "Open context action menu for current selection",
+                true,
+            ),
+            binding(
+                Global,
+                Action::OpenFilter,
+                vec![ch('/')],
+                "filter",
+                "Fuzzy filter current panel",
+                true,
+            ),
+            binding(
+                Global,
+                Action::ClearFilter,
+                vec![key(Esc)],
+                "clear",
+                "Clear active filter",
+                false,
+            ),
+            binding(
+                Global,
+                Action::OpenProfileSwitcher,
+                vec![ch('E')],
+                "env",
+                "Switch active MISE_ENV (-E) profile",
+                true,
+            )
+            .in_palette(
+                5,
+                "Switch MISE_ENV profile",
+                "Select or enter active -E environment profile",
+                None,
+            ),
+            binding(
+                Global,
+                Action::OpenCommandPalette,
+                vec![ch(':'), ctrl('p')],
+                "palette",
+                "Open global Command Palette",
+                true,
+            ),
+            binding(
+                Global,
+                Action::OpenHelp,
+                vec![ch('?')],
+                "help",
+                "Open searchable keybindings help",
+                true,
+            ),
+            binding(
+                Global,
+                Action::Quit,
+                vec![ch('q')],
+                "quit",
+                "Quit lazymise (guards running background jobs)",
+                true,
+            ),
+            binding(
+                Global,
+                Action::ForceQuit,
+                vec![ctrl('c')],
+                "quit",
+                "Quit (double Ctrl-c force-quits)",
+                false,
+            ),
+            binding(
+                Scoped(Panel::Tasks),
+                Action::TaskRunBackground,
+                vec![key(Enter), ch('b')],
+                "run",
+                "Run task in background with live ANSI output (or fold group)",
+                true,
+            ),
+            binding(
+                Scoped(Panel::Tasks),
+                Action::TaskRunForeground,
+                vec![ch('T')],
+                "tty",
+                "Run task in foreground interactive TTY",
+                false,
+            ),
+            binding(
+                Scoped(Panel::Tasks),
+                Action::TaskRunWithArgs,
+                vec![ch('A')],
+                "args",
+                "Run task with arguments / #USAGE flags form",
+                true,
+            ),
+            binding(
+                Scoped(Panel::Tasks),
+                Action::TaskRunForce,
+                vec![ch('f')],
+                "force",
+                "Run task with --force (bypass sources/outputs cache)",
+                false,
+            ),
+            binding(
+                Scoped(Panel::Tasks),
+                Action::TaskWatch,
+                vec![ch('w')],
+                "watch",
+                "Watch task via `mise watch -t <task>`",
+                true,
+            ),
+            binding(
+                Scoped(Panel::Tasks),
+                Action::TaskToggleFold,
+                vec![ch(' '), chord('z', 'a')],
+                "fold",
+                "Fold / unfold task namespace group (also za)",
+                false,
+            ),
+            binding(
+                Scoped(Panel::Tasks),
+                Action::TaskToggleHidden,
+                vec![ch('H')],
+                "hidden",
+                "Toggle hidden tasks (--hidden)",
+                false,
+            ),
+            binding(
+                Scoped(Panel::Tasks),
+                Action::TaskToggleMonorepoAll,
+                vec![ch('M')],
+                "monorepo",
+                "Toggle monorepo all subpackage tasks (--all)",
+                false,
+            ),
+            binding(
+                Scoped(Panel::Tasks),
+                Action::TaskValidate,
+                vec![ch('v')],
+                "validate",
+                "Validate tasks (`mise tasks validate`)",
+                false,
+            )
+            .in_palette(
+                13,
+                "Tasks: Validate",
+                "Run `mise tasks validate`",
+                Some("mise tasks validate"),
+            ),
+            binding(
+                Scoped(Panel::Tasks),
+                Action::TaskEditSource,
+                vec![ch('e')],
+                "edit",
+                "Edit task source file in $EDITOR",
+                false,
+            ),
+            binding(
+                Scoped(Panel::Tasks),
+                Action::TaskCopyCommand,
+                vec![ch('y')],
+                "copy",
+                "Copy `mise run <task>` command to clipboard",
+                false,
+            ),
+            binding(
+                Scoped(Panel::Tasks),
+                Action::TaskToggleAutoFollow,
+                vec![ch('F')],
+                "follow",
+                "Toggle auto-follow tailing in Output view",
+                false,
+            ),
+            binding(
+                Scoped(Panel::Tasks),
+                Action::JobKillSelected,
+                vec![ch('K')],
+                "kill",
+                "Kill running background task process group",
+                false,
+            ),
+            binding(
+                Scoped(Panel::Tools),
+                Action::ToolOpenRegistry,
+                vec![ch('a')],
+                "add",
+                "Search mise registry and add tool (`mise use`)",
+                true,
+            )
+            .in_palette(
+                6,
+                "Tools: Search Registry & Install",
+                "Fuzzy search official mise registry and run `mise use`",
+                Some("mise use <tool>@<version>"),
+            ),
+            binding(
+                Scoped(Panel::Tools),
+                Action::ToolInstallAll,
+                vec![ch('i')],
+                "install",
+                "Install configured tools (`mise install`)",
+                true,
+            ),
+            binding(
+                Scoped(Panel::Tools),
+                Action::ToolUpgradeSelected,
+                vec![ch('u')],
+                "upgrade",
+                "Upgrade selected tool (`mise upgrade <tool>`)",
+                true,
+            ),
+            binding(
+                Scoped(Panel::Tools),
+                Action::ToolUpgradeAll,
+                vec![ch('U')],
+                "upg-all",
+                "Upgrade all outdated tools (`mise upgrade`)",
+                false,
+            ),
+            binding(
+                Scoped(Panel::Tools),
+                Action::ToolUpgradeVulnerable,
+                vec![ch('V')],
+                "fix-cve",
+                "Upgrade vulnerable tools (`mise upgrade --vulnerable`)",
+                false,
+            ),
+            binding(
+                Scoped(Panel::Tools),
+                Action::ToolRemoveSelected,
+                vec![ch('d')],
+                "unuse/uninstall",
+                "Uninstall inactive/old version (`mise uninstall <tool>@<ver>`) or remove active tool from config (`mise unuse`)",
+                false,
+            ),
+            binding(
+                Scoped(Panel::Tools),
+                Action::ToolPrune,
+                vec![ch('p')],
+                "prune",
+                "Prune unused tool versions (`mise prune`)",
+                false,
+            ),
+            binding(
+                Scoped(Panel::Tools),
+                Action::ToolLockPreview,
+                vec![ch('L')],
+                "lock",
+                "Preview `mise lock --dry-run` / update mise.lock",
+                false,
+            )
+            .in_palette(
+                9,
+                "Tools: Lockfile Dry-Run Preview",
+                "Preview `mise lock --dry-run` changes",
+                Some("mise lock --dry-run"),
+            ),
+            binding(
+                Scoped(Panel::Tools),
+                Action::ToolRunAudit,
+                vec![ch('A')],
+                "audit",
+                "Run OSV.dev security audit (`mise audit --json`)",
+                false,
+            )
+            .in_palette(
+                7,
+                "Tools: Security Audit (OSV.dev)",
+                "Scan installed tools for known CVEs",
+                Some("mise audit --json"),
+            ),
+            binding(
+                Scoped(Panel::Tools),
+                Action::ToolRefreshOutdated,
+                vec![ch('O')],
+                "outdated",
+                "Refresh outdated tools check (`mise outdated --json`)",
+                false,
+            )
+            .in_palette(
+                8,
+                "Tools: Refresh Outdated",
+                "Check upstream versions for installed tools",
+                Some("mise outdated --json"),
+            ),
+            binding(
+                Scoped(Panel::Tools),
+                Action::ToolCycleScope,
+                vec![ch('f')],
+                "scope",
+                "Cycle tool scope (All / Active / Project / Missing / Prunable)",
+                true,
+            ),
+            binding(
+                Scoped(Panel::Tools),
+                Action::ToolOpenUrl,
+                vec![ch('o')],
+                "open",
+                "Open tool homepage or release URL in browser",
+                false,
+            ),
+            binding(
+                Scoped(Panel::Tools),
+                Action::ToolEditSource,
+                vec![ch('e')],
+                "edit",
+                "Edit source mise.toml for selected tool",
+                false,
+            ),
+            binding(
+                Scoped(Panel::Env),
+                Action::EnvAddNew,
+                vec![ch('a')],
+                "add",
+                "Add new environment variable (`mise set`)",
+                true,
+            ),
+            binding(
+                Scoped(Panel::Env),
+                Action::EnvAddOrEdit,
+                vec![ch('e')],
+                "edit",
+                "Edit selected environment variable (`mise set`)",
+                true,
+            ),
+            binding(
+                Scoped(Panel::Env),
+                Action::EnvUnset,
+                vec![ch('d')],
+                "unset",
+                "Unset selected environment variable (`mise unset`)",
+                false,
+            ),
+            binding(
+                Scoped(Panel::Env),
+                Action::EnvToggleReveal,
+                vec![ch('S')],
+                "reveal",
+                "Toggle reveal secret value (auto-remasks in 30s)",
+                true,
+            ),
+            binding(
+                Scoped(Panel::Env),
+                Action::EnvCopyValue,
+                vec![ch('y')],
+                "copy",
+                "Copy env variable value to clipboard",
+                false,
+            ),
+            binding(
+                Scoped(Panel::Env),
+                Action::EnvCopyPair,
+                vec![ch('Y')],
+                "copy-kv",
+                "Copy `KEY=VALUE` pair to clipboard",
+                false,
+            ),
+            binding(
+                Scoped(Panel::Env),
+                Action::EnvCycleFilter,
+                vec![ch('f')],
+                "filter",
+                "Cycle env source filter (All / Project / Local / Global / Tool / Redacted)",
+                true,
+            ),
+            binding(
+                Scoped(Panel::Config),
+                Action::ConfigEditSelected,
+                vec![key(Enter), ch('e')],
+                "edit",
+                "Edit selected config file in $EDITOR",
+                true,
+            ),
+            binding(
+                Scoped(Panel::Config),
+                Action::ConfigToggleTrust,
+                vec![ch('t')],
+                "trust",
+                "Trust / untrust selected config (`mise trust`)",
+                true,
+            ),
+            binding(
+                Scoped(Panel::Config),
+                Action::ConfigFormat,
+                vec![ch('F')],
+                "fmt",
+                "Format mise.toml (`mise fmt`)",
+                false,
+            )
+            .in_palette(
+                11,
+                "Config: Format mise.toml",
+                "Run `mise fmt` on project configuration",
+                Some("mise fmt"),
+            ),
+            binding(
+                Scoped(Panel::Config),
+                Action::ConfigRefreshDoctor,
+                vec![ch('D')],
+                "doctor",
+                "Refresh `mise doctor --json` diagnostics",
+                true,
+            )
+            .in_palette(
+                10,
+                "Config: Run Mise Doctor",
+                "Refresh `mise doctor --json` diagnostics",
+                Some("mise doctor --json"),
+            ),
+            binding(
+                Scoped(Panel::Config),
+                Action::ConfigOpenGenerate,
+                vec![ch('g')],
+                "gen",
+                "Open Generate & Scaffold menu (`mise generate` + templates)",
+                true,
+            )
+            .in_palette(
+                12,
+                "Generate & Scaffold",
+                "Run `mise generate` or scaffold from template",
+                Some("mise generate ..."),
+            ),
+            binding(
+                Scoped(Panel::Config),
+                Action::DaemonToggleSelected,
+                vec![ch('s')],
+                "daemon",
+                "Start / stop selected daemon (in Services sub-view)",
+                false,
+            ),
+            binding(
+                Scoped(Panel::Config),
+                Action::DepsSync,
+                vec![ch('S')],
+                "deps",
+                "Sync project dependencies (`mise deps`)",
+                false,
+            ),
+            binding(
+                Scoped(Panel::Jobs),
+                Action::JobInspect,
+                vec![key(Enter)],
+                "inspect",
+                "Inspect selected job output in main pane",
+                true,
+            ),
+            binding(
+                Scoped(Panel::Jobs),
+                Action::JobKillSelected,
+                vec![ch('K')],
+                "kill",
+                "Kill running background job process group",
+                true,
+            ),
+            binding(
+                Scoped(Panel::Jobs),
+                Action::JobCopyCommand,
+                vec![ch('y')],
+                "copy",
+                "Copy exact CLI command to clipboard",
+                true,
+            ),
+            binding(
+                Scoped(Panel::Jobs),
+                Action::JobClearFinished,
+                vec![ch('c')],
+                "clear",
+                "Clear completed entries from Command Log",
+                false,
+            ),
+            binding(
+                Scoped(Panel::Jobs),
+                Action::ToggleInternalCommands,
+                vec![ch('i')],
+                "internal",
+                "Toggle showing internal read/refresh mise commands",
+                true,
+            )
+            .in_palette(
+                18,
+                "Jobs: Toggle internal commands",
+                "Show/hide read-only mise queries in Command Log",
+                None,
+            ),
+            binding(
+                Scoped(Panel::Jobs),
+                Action::JobToggleAutoFollow,
+                vec![ch('F')],
+                "follow",
+                "Toggle auto-follow tailing in job output",
+                false,
+            ),
+            binding(
+                Scoped(Panel::Jobs),
+                Action::JobRerunSelected,
+                vec![ch('r')],
+                "rerun",
+                "Re-run selected command",
+                false,
+            ),
+        ];
+        KeyRegistry {
+            normal,
+            menu_only: [
+                (Panel::Tools, stroke(Char(' ')), Action::ToolLockApply),
+                (Panel::Config, stroke(Char(' ')), Action::ConfigDoctorReshim),
+            ],
+        }
+    });
+    &REGISTRY
+}
+
+pub fn all_bindings() -> &'static [KeyBinding] {
+    &key_registry().normal
+}
+
+fn menu_shortcuts(panel: Panel) -> impl Iterator<Item = (KeyStroke, &'static Action)> {
+    let registry = key_registry();
+    let inherited = registry
+        .normal
+        .iter()
+        .filter(move |b| b.applies(panel))
+        .flat_map(move |binding| {
+            binding
+                .keys
+                .iter()
+                .filter_map(move |seq| seq.menu_stroke(panel).map(|key| (key, &binding.action)))
+        });
+    registry
+        .menu_only
+        .iter()
+        .filter(move |(scope, _, _)| *scope == panel)
+        .map(|(_, key, action)| (*key, action))
+        .chain(inherited)
+}
+
+pub(super) fn resolve_menu_key(key: KeyEvent, ctx: KeyContext) -> Option<Action> {
+    let pressed = KeyStroke::from_event(key)?;
+    menu_shortcuts(ctx.effective_panel())
+        .find(|(key, _)| *key == pressed)
+        .map(|(_, action)| action.clone())
 }
 
 /// Footer key hints dynamically derived from `all_bindings()` for the active panel/focus.
@@ -588,9 +1017,9 @@ pub fn footer_hints(ctx: KeyContext) -> Vec<(&'static str, &'static str)> {
             continue;
         }
         if b.scope == KeyScope::Panel(eff) {
-            panel_hints.push((b.key_display, b.label));
+            panel_hints.push((b.primary_hint(), b.label));
         } else if b.scope == KeyScope::Global {
-            global_hints.push((b.key_display, b.label));
+            global_hints.push((b.primary_hint(), b.label));
         }
     }
     panel_hints.extend(global_hints);
@@ -611,10 +1040,9 @@ pub fn footer_hint_groups_for_state(state: &AppState) -> (Vec<FooterHint>, Vec<F
         bindings
             .iter()
             .find(|b| {
-                b.action == action
-                    && (b.scope == KeyScope::Panel(eff) || b.scope == KeyScope::Global)
+                b.action == action && (b.applies(eff) && b.keys.iter().any(|k| k.available(eff)))
             })
-            .map(|b| (b.key_display, b.label))
+            .map(|b| (b.primary_hint(), b.label))
     };
 
     let mut panel_actions: Vec<Action> = Vec::new();
@@ -825,7 +1253,7 @@ pub fn footer_hint_groups_for_state(state: &AppState) -> (Vec<FooterHint>, Vec<F
             } else {
                 panel_actions.extend([
                     Action::JobInspect,
-                    Action::RerunLastTask,
+                    Action::JobRerunSelected,
                     Action::JobCopyCommand,
                     Action::JobClearFinished,
                     Action::ToggleInternalCommands,
@@ -856,9 +1284,9 @@ pub fn footer_hint_groups_for_state(state: &AppState) -> (Vec<FooterHint>, Vec<F
     }
 
     let mut global_hints: Vec<(&'static str, &'static str)> = Vec::new();
-    for b in &bindings {
+    for b in bindings {
         if b.show_in_footer && b.scope == KeyScope::Global {
-            let hint = (b.key_display, b.label);
+            let hint = (b.primary_hint(), b.label);
             if !panel_hints.contains(&hint) && !global_hints.contains(&hint) {
                 global_hints.push(hint);
             }
@@ -878,7 +1306,19 @@ pub fn footer_hints_for_state(state: &AppState) -> Vec<(&'static str, &'static s
 /// optionally filtered by fuzzy query (used by searchable `?` Help modal).
 pub fn help_entries(state: &AppState, query: &str) -> Vec<KeyBinding> {
     let eff = KeyContext::from_state(state).effective_panel();
-    let mut all = all_bindings();
+    let mut all = all_bindings().to_vec();
+    // Global aliases that are shadowed in the effective panel must not be advertised there.
+    for binding in &mut all {
+        if binding.scope == KeyScope::Global {
+            binding.keys.retain(|sequence| sequence.available(eff));
+            binding.key_display = binding
+                .keys
+                .iter()
+                .map(|key| key.display())
+                .collect::<Vec<_>>()
+                .join("/");
+        }
+    }
     all.sort_by_key(|b| match b.scope {
         KeyScope::Panel(p) if p == eff => 0u8,
         KeyScope::Global => 1u8,
@@ -907,8 +1347,18 @@ pub fn help_entries(state: &AppState, query: &str) -> Vec<KeyBinding> {
 
 /// Contextual action menu items for the `x` modal based on the currently focused panel & selection.
 pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
-    let eff = KeyContext::from_state(state).effective_panel();
-    match eff {
+    let panel = KeyContext::from_state(state).effective_panel();
+    let mut items = panel_items(state, panel);
+    for item in &mut items {
+        if let Some((key, _)) = menu_shortcuts(panel).find(|(_, action)| **action == item.action) {
+            item.key_hint = key.display();
+        }
+    }
+    items
+}
+
+fn panel_items(state: &AppState, panel: Panel) -> Vec<MenuItem> {
+    match panel {
         Panel::Tasks => {
             let task_name = state
                 .selected_task()
@@ -916,16 +1366,17 @@ pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
                 .unwrap_or_else(|| "<task>".to_string());
             vec![
                 MenuItem {
-                    key_hint: "Enter".into(),
+                    key_hint: String::new(),
                     label: "Run task (background)".into(),
-                    description: "Run in background with live ANSI output & top-right status".into(),
+                    description: "Run in background with live ANSI output & top-right status"
+                        .into(),
                     action: Action::TaskRunBackground,
                     command_preview: Some(
                         state.format_mise_command(&["run".into(), task_name.clone()]),
                     ),
                 },
                 MenuItem {
-                    key_hint: "T".into(),
+                    key_hint: String::new(),
                     label: "Run in foreground TTY".into(),
                     description: "Suspend TUI and run interactively in terminal".into(),
                     action: Action::TaskRunForeground,
@@ -934,7 +1385,7 @@ pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
                     ),
                 },
                 MenuItem {
-                    key_hint: "A".into(),
+                    key_hint: String::new(),
                     label: "Run with arguments / flags".into(),
                     description: "Open interactive usage_spec / args form".into(),
                     action: Action::TaskRunWithArgs,
@@ -946,7 +1397,7 @@ pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
                     ])),
                 },
                 MenuItem {
-                    key_hint: "f".into(),
+                    key_hint: String::new(),
                     label: "Run with --force".into(),
                     description: "Ignore sources/outputs freshness cache".into(),
                     action: Action::TaskRunForce,
@@ -957,7 +1408,7 @@ pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
                     ])),
                 },
                 MenuItem {
-                    key_hint: "w".into(),
+                    key_hint: String::new(),
                     label: "Watch task".into(),
                     description: "Re-run on file changes (requires watchexec)".into(),
                     action: Action::TaskWatch,
@@ -968,7 +1419,7 @@ pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
                     ])),
                 },
                 MenuItem {
-                    key_hint: "v".into(),
+                    key_hint: String::new(),
                     label: "Validate tasks".into(),
                     description: "Check dependency cycles & task definitions".into(),
                     action: Action::TaskValidate,
@@ -977,7 +1428,7 @@ pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
                     ),
                 },
                 MenuItem {
-                    key_hint: "e".into(),
+                    key_hint: String::new(),
                     label: "Edit task source".into(),
                     description: "Open task file or mise.toml in $EDITOR".into(),
                     action: Action::TaskEditSource,
@@ -986,16 +1437,14 @@ pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
                         .and_then(|t| t.editable_path().map(|p| format!("$EDITOR {p}"))),
                 },
                 MenuItem {
-                    key_hint: "y".into(),
+                    key_hint: String::new(),
                     label: "Copy run command".into(),
                     description: "Copy exact `mise run` CLI command".into(),
                     action: Action::TaskCopyCommand,
-                    command_preview: Some(
-                        state.format_mise_command(&["run".into(), task_name]),
-                    ),
+                    command_preview: Some(state.format_mise_command(&["run".into(), task_name])),
                 },
                 MenuItem {
-                    key_hint: "H".into(),
+                    key_hint: String::new(),
                     label: if state.show_hidden_tasks {
                         "Hide hidden tasks".into()
                     } else {
@@ -1006,7 +1455,7 @@ pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
                     command_preview: None,
                 },
                 MenuItem {
-                    key_hint: "M".into(),
+                    key_hint: String::new(),
                     label: if state.monorepo_all_tasks {
                         "Show local tasks only".into()
                     } else {
@@ -1025,21 +1474,21 @@ pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
                 .unwrap_or_else(|| "<tool>".to_string());
             vec![
                 MenuItem {
-                    key_hint: "a".into(),
+                    key_hint: String::new(),
                     label: "Add tool from Registry".into(),
                     description: "Fuzzy search 1,079+ mise registry tools".into(),
                     action: Action::ToolOpenRegistry,
                     command_preview: Some("mise use <tool>@<version>".into()),
                 },
                 MenuItem {
-                    key_hint: "i".into(),
+                    key_hint: String::new(),
                     label: "Install all configured tools".into(),
                     description: "Install missing versions from mise.toml".into(),
                     action: Action::ToolInstallAll,
                     command_preview: Some(state.format_mise_command(&["install".into()])),
                 },
                 MenuItem {
-                    key_hint: "u".into(),
+                    key_hint: String::new(),
                     label: format!("Upgrade `{tool_name}`"),
                     description: "Upgrade selected tool to latest matching version".into(),
                     action: Action::ToolUpgradeSelected,
@@ -1048,14 +1497,14 @@ pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
                     ),
                 },
                 MenuItem {
-                    key_hint: "U".into(),
+                    key_hint: String::new(),
                     label: "Upgrade all outdated tools".into(),
                     description: "Upgrade all tools in current config".into(),
                     action: Action::ToolUpgradeAll,
                     command_preview: Some(state.format_mise_command(&["upgrade".into()])),
                 },
                 MenuItem {
-                    key_hint: "V".into(),
+                    key_hint: String::new(),
                     label: "Upgrade vulnerable tools (CVE)".into(),
                     description: "Fix reported OSV.dev vulnerabilities".into(),
                     action: Action::ToolUpgradeVulnerable,
@@ -1068,7 +1517,7 @@ pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
                 {
                     let spec = format!("{}@{}", sel.name, sel.entry.version);
                     MenuItem {
-                        key_hint: "d".into(),
+                        key_hint: String::new(),
                         label: format!("Uninstall `{spec}` (version only)"),
                         description: "Uninstall this version without editing mise.toml".into(),
                         action: Action::ToolRemoveSelected,
@@ -1078,7 +1527,7 @@ pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
                     }
                 } else {
                     MenuItem {
-                        key_hint: "d".into(),
+                        key_hint: String::new(),
                         label: format!("Unuse `{tool_name}` from config"),
                         description: "Remove tool from mise.toml and uninstall it".into(),
                         action: Action::ToolRemoveSelected,
@@ -1088,14 +1537,14 @@ pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
                     }
                 },
                 MenuItem {
-                    key_hint: "p".into(),
+                    key_hint: String::new(),
                     label: "Prune unused versions".into(),
                     description: "Remove unreferenced tool installations".into(),
                     action: Action::ToolPrune,
                     command_preview: Some(state.format_mise_command(&["prune".into()])),
                 },
                 MenuItem {
-                    key_hint: "L".into(),
+                    key_hint: String::new(),
                     label: "Lockfile preview (`mise lock --dry-run`)".into(),
                     description: "Inspect lockfile updates before writing".into(),
                     action: Action::ToolLockPreview,
@@ -1104,14 +1553,14 @@ pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
                     ),
                 },
                 MenuItem {
-                    key_hint: " ".into(),
+                    key_hint: String::new(),
                     label: "Apply lockfile (`mise lock`)".into(),
                     description: "Update mise.lock checksums & URLs".into(),
                     action: Action::ToolLockApply,
                     command_preview: Some(state.format_mise_command(&["lock".into()])),
                 },
                 MenuItem {
-                    key_hint: "A".into(),
+                    key_hint: String::new(),
                     label: "Run security audit".into(),
                     description: "Query OSV.dev for known CVEs".into(),
                     action: Action::ToolRunAudit,
@@ -1120,7 +1569,7 @@ pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
                     ),
                 },
                 MenuItem {
-                    key_hint: "O".into(),
+                    key_hint: String::new(),
                     label: "Check outdated tools".into(),
                     description: "Refresh available upstream versions".into(),
                     action: Action::ToolRefreshOutdated,
@@ -1129,14 +1578,14 @@ pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
                     ),
                 },
                 MenuItem {
-                    key_hint: "o".into(),
+                    key_hint: String::new(),
                     label: "Open homepage / release URL".into(),
                     description: "Launch URL in default browser".into(),
                     action: Action::ToolOpenUrl,
                     command_preview: None,
                 },
                 MenuItem {
-                    key_hint: "e".into(),
+                    key_hint: String::new(),
                     label: "Edit source config".into(),
                     description: "Open config defining this tool in $EDITOR".into(),
                     action: Action::ToolEditSource,
@@ -1151,14 +1600,16 @@ pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
                 .unwrap_or_else(|| "<KEY>".to_string());
             vec![
                 MenuItem {
-                    key_hint: "a".into(),
+                    key_hint: String::new(),
                     label: "Add env variable".into(),
                     description: "Set a new key=value in mise config".into(),
                     action: Action::EnvAddNew,
-                    command_preview: Some(state.format_mise_command(&["set".into(), "KEY=VAL".into()])),
+                    command_preview: Some(
+                        state.format_mise_command(&["set".into(), "KEY=VAL".into()]),
+                    ),
                 },
                 MenuItem {
-                    key_hint: "e".into(),
+                    key_hint: String::new(),
                     label: format!("Edit `{key}`"),
                     description: "Update selected variable via `mise set`".into(),
                     action: Action::EnvAddOrEdit,
@@ -1167,35 +1618,35 @@ pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
                     ),
                 },
                 MenuItem {
-                    key_hint: "d".into(),
+                    key_hint: String::new(),
                     label: format!("Unset `{key}`"),
                     description: "Remove variable from mise config".into(),
                     action: Action::EnvUnset,
                     command_preview: Some(state.format_mise_command(&["unset".into(), key])),
                 },
                 MenuItem {
-                    key_hint: "S".into(),
+                    key_hint: String::new(),
                     label: "Toggle reveal secret".into(),
                     description: "Show masked value (auto-hides after 30s)".into(),
                     action: Action::EnvToggleReveal,
                     command_preview: None,
                 },
                 MenuItem {
-                    key_hint: "y".into(),
+                    key_hint: String::new(),
                     label: "Copy value".into(),
                     description: "Copy value to clipboard (warns on secrets)".into(),
                     action: Action::EnvCopyValue,
                     command_preview: None,
                 },
                 MenuItem {
-                    key_hint: "Y".into(),
+                    key_hint: String::new(),
                     label: "Copy KEY=VALUE".into(),
                     description: "Copy assignment pair to clipboard".into(),
                     action: Action::EnvCopyPair,
                     command_preview: None,
                 },
                 MenuItem {
-                    key_hint: "E".into(),
+                    key_hint: String::new(),
                     label: "Switch MISE_ENV profile".into(),
                     description: "Switch active environment profile".into(),
                     action: Action::OpenProfileSwitcher,
@@ -1210,30 +1661,28 @@ pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
                 .unwrap_or_else(|| "mise.toml".to_string());
             let mut items = vec![
                 MenuItem {
-                    key_hint: "e".into(),
+                    key_hint: String::new(),
                     label: "Edit config file".into(),
                     description: "Open selected config in $EDITOR".into(),
                     action: Action::ConfigEditSelected,
                     command_preview: Some(format!("$EDITOR {cfg_path}")),
                 },
                 MenuItem {
-                    key_hint: "t".into(),
+                    key_hint: String::new(),
                     label: "Toggle trust".into(),
                     description: "Trust or untrust selected config".into(),
                     action: Action::ConfigToggleTrust,
-                    command_preview: Some(
-                        state.format_mise_command(&["trust".into(), cfg_path]),
-                    ),
+                    command_preview: Some(state.format_mise_command(&["trust".into(), cfg_path])),
                 },
                 MenuItem {
-                    key_hint: "F".into(),
+                    key_hint: String::new(),
                     label: "Format config (`mise fmt`)".into(),
                     description: "Format mise.toml according to mise rules".into(),
                     action: Action::ConfigFormat,
                     command_preview: Some(state.format_mise_command(&["fmt".into()])),
                 },
                 MenuItem {
-                    key_hint: "D".into(),
+                    key_hint: String::new(),
                     label: "Refresh Doctor diagnostics".into(),
                     description: "Re-run `mise doctor --json`".into(),
                     action: Action::ConfigRefreshDoctor,
@@ -1242,14 +1691,14 @@ pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
                     ),
                 },
                 MenuItem {
-                    key_hint: " ".into(),
+                    key_hint: String::new(),
                     label: "Fix shims (`mise reshim`)".into(),
                     description: "Rebuild mise shims directory".into(),
                     action: Action::ConfigDoctorReshim,
                     command_preview: Some(state.format_mise_command(&["reshim".into()])),
                 },
                 MenuItem {
-                    key_hint: " ".into(),
+                    key_hint: String::new(),
                     label: "Run project checks (`mise doctor project`)".into(),
                     description: "Execute custom [doctor.checks]".into(),
                     action: Action::ConfigDoctorProject,
@@ -1258,7 +1707,7 @@ pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
                     ),
                 },
                 MenuItem {
-                    key_hint: "g".into(),
+                    key_hint: String::new(),
                     label: "Generate & Scaffold".into(),
                     description: "Official `mise generate` + workspace templates".into(),
                     action: Action::ConfigOpenGenerate,
@@ -1267,21 +1716,21 @@ pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
             ];
             if state.config_subview == ConfigSubView::Services || state.config_vm.has_services() {
                 items.push(MenuItem {
-                    key_hint: "s".into(),
+                    key_hint: String::new(),
                     label: "Start / stop daemon".into(),
                     description: "Toggle selected daemon in [daemons]".into(),
                     action: Action::DaemonToggleSelected,
                     command_preview: Some("mise daemons start|stop <name>".into()),
                 });
                 items.push(MenuItem {
-                    key_hint: " ".into(),
+                    key_hint: String::new(),
                     label: "Restart daemon".into(),
                     description: "Restart selected daemon".into(),
                     action: Action::DaemonRestartSelected,
                     command_preview: Some("mise daemons restart <name>".into()),
                 });
                 items.push(MenuItem {
-                    key_hint: "S".into(),
+                    key_hint: String::new(),
                     label: "Sync project deps (`mise deps`)".into(),
                     description: "Synchronize configured project dependencies".into(),
                     action: Action::DepsSync,
@@ -1292,21 +1741,21 @@ pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
         }
         Panel::Jobs => vec![
             MenuItem {
-                key_hint: "Enter".into(),
+                key_hint: String::new(),
                 label: "Inspect job output".into(),
                 description: "View full ANSI output in main pane".into(),
                 action: Action::JobInspect,
                 command_preview: None,
             },
             MenuItem {
-                key_hint: "K".into(),
+                key_hint: String::new(),
                 label: "Kill running job".into(),
                 description: "Send SIGTERM (then SIGKILL) to job process group".into(),
                 action: Action::JobKillSelected,
                 command_preview: None,
             },
             MenuItem {
-                key_hint: "r".into(),
+                key_hint: String::new(),
                 label: "Re-run selected command".into(),
                 description: "Spawn selected command again in background".into(),
                 action: Action::JobRerunSelected,
@@ -1315,14 +1764,14 @@ pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
                     .map(|e| e.command.clone()),
             },
             MenuItem {
-                key_hint: "y".into(),
+                key_hint: String::new(),
                 label: "Copy CLI command".into(),
                 description: "Copy exact command string to clipboard".into(),
                 action: Action::JobCopyCommand,
                 command_preview: None,
             },
             MenuItem {
-                key_hint: "i".into(),
+                key_hint: String::new(),
                 label: if state.show_internal_commands {
                     "Hide internal refresh queries".into()
                 } else {
@@ -1333,7 +1782,7 @@ pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
                 command_preview: None,
             },
             MenuItem {
-                key_hint: "c".into(),
+                key_hint: String::new(),
                 label: "Clear finished entries".into(),
                 description: "Keep only currently running jobs".into(),
                 action: Action::JobClearFinished,
@@ -1343,155 +1792,49 @@ pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
     }
 }
 
-/// Global Command Palette items (all actions across panels + quick task jumps), fuzzy-filtered.
+/// Return command palette entries ranked by the search query.
 pub fn palette_items(state: &AppState, query: &str) -> Vec<MenuItem> {
-    let mut items: Vec<MenuItem> = vec![
-        MenuItem {
-            key_hint: "1".into(),
-            label: "Panel: Tasks".into(),
-            description: "Focus Tasks tree & DAG inspector".into(),
-            action: Action::FocusPanel(Panel::Tasks),
-            command_preview: None,
-        },
-        MenuItem {
-            key_hint: "2".into(),
-            label: "Panel: Tools".into(),
-            description: "Focus Tools manager, Outdated, Audit & Lock".into(),
-            action: Action::FocusPanel(Panel::Tools),
-            command_preview: None,
-        },
-        MenuItem {
-            key_hint: "3".into(),
-            label: "Panel: Env".into(),
-            description: "Focus Environment variables, PATH & Vars".into(),
-            action: Action::FocusPanel(Panel::Env),
-            command_preview: None,
-        },
-        MenuItem {
-            key_hint: "4".into(),
-            label: "Panel: Config & Health".into(),
-            description: "Focus Config hierarchy, Doctor, Settings & Services".into(),
-            action: Action::FocusPanel(Panel::Config),
-            command_preview: None,
-        },
-        MenuItem {
-            key_hint: "5".into(),
-            label: "Panel: Jobs & Command Log".into(),
-            description: "Focus live background jobs & command audit log".into(),
-            action: Action::FocusPanel(Panel::Jobs),
-            command_preview: None,
-        },
-        MenuItem {
-            key_hint: "E".into(),
-            label: "Switch MISE_ENV profile".into(),
-            description: "Select or enter active -E environment profile".into(),
-            action: Action::OpenProfileSwitcher,
-            command_preview: None,
-        },
-        MenuItem {
-            key_hint: "a".into(),
-            label: "Tools: Search Registry & Install".into(),
-            description: "Fuzzy search official mise registry and run `mise use`".into(),
-            action: Action::ToolOpenRegistry,
-            command_preview: Some("mise use <tool>@<version>".into()),
-        },
-        MenuItem {
-            key_hint: "A".into(),
-            label: "Tools: Security Audit (OSV.dev)".into(),
-            description: "Scan installed tools for known CVEs".into(),
-            action: Action::ToolRunAudit,
-            command_preview: Some("mise audit --json".into()),
-        },
-        MenuItem {
-            key_hint: "O".into(),
-            label: "Tools: Refresh Outdated".into(),
-            description: "Check upstream versions for installed tools".into(),
-            action: Action::ToolRefreshOutdated,
-            command_preview: Some("mise outdated --json".into()),
-        },
-        MenuItem {
-            key_hint: "L".into(),
-            label: "Tools: Lockfile Dry-Run Preview".into(),
-            description: "Preview `mise lock --dry-run` changes".into(),
-            action: Action::ToolLockPreview,
-            command_preview: Some("mise lock --dry-run".into()),
-        },
-        MenuItem {
-            key_hint: "D".into(),
-            label: "Config: Run Mise Doctor".into(),
-            description: "Refresh `mise doctor --json` diagnostics".into(),
-            action: Action::ConfigRefreshDoctor,
-            command_preview: Some("mise doctor --json".into()),
-        },
-        MenuItem {
-            key_hint: "F".into(),
-            label: "Config: Format mise.toml".into(),
-            description: "Run `mise fmt` on project configuration".into(),
-            action: Action::ConfigFormat,
-            command_preview: Some("mise fmt".into()),
-        },
-        MenuItem {
-            key_hint: "g".into(),
-            label: "Generate & Scaffold".into(),
-            description: "Run `mise generate` or scaffold from template".into(),
-            action: Action::ConfigOpenGenerate,
-            command_preview: Some("mise generate ...".into()),
-        },
-        MenuItem {
-            key_hint: "v".into(),
-            label: "Tasks: Validate".into(),
-            description: "Run `mise tasks validate`".into(),
-            action: Action::TaskValidate,
-            command_preview: Some("mise tasks validate".into()),
-        },
-        MenuItem {
-            key_hint: "R".into(),
-            label: "Reload all mise state".into(),
-            description: "Async refresh Tasks, Tools, Env, Config".into(),
-            action: Action::ReloadAll,
-            command_preview: None,
-        },
-        MenuItem {
-            key_hint: "@".into(),
-            label: "Toggle Command Log drawer".into(),
-            description: "Cycle Hidden / Compact / Expanded".into(),
-            action: Action::ToggleLogPanel,
-            command_preview: None,
-        },
-        MenuItem {
-            key_hint: "+".into(),
-            label: "Zoom screen in".into(),
-            description: "Normal -> Half -> Full screen".into(),
-            action: Action::ZoomIn,
-            command_preview: None,
-        },
-        MenuItem {
-            key_hint: "_".into(),
-            label: "Zoom screen out".into(),
-            description: "Full -> Half -> Normal screen".into(),
-            action: Action::ZoomOut,
-            command_preview: None,
-        },
-        MenuItem {
-            key_hint: "i".into(),
-            label: "Jobs: Toggle internal commands".into(),
-            description: "Show/hide read-only mise queries in Command Log".into(),
-            action: Action::ToggleInternalCommands,
-            command_preview: None,
-        },
-    ];
+    let panel = KeyContext::from_state(state).effective_panel();
+    let mut curated: Vec<_> = all_bindings()
+        .iter()
+        .filter_map(|binding| {
+            let entry = binding.palette.as_ref()?;
+            Some((
+                entry.order,
+                MenuItem {
+                    key_hint: String::new(),
+                    label: entry.label.into(),
+                    description: entry.description.into(),
+                    action: binding.action.clone(),
+                    command_preview: entry.command_preview.map(str::to_owned),
+                },
+            ))
+        })
+        .collect();
+    curated.sort_by_key(|(order, _)| *order);
+    let mut items: Vec<MenuItem> = curated.into_iter().map(|(_, item)| item).collect();
 
     // Append current panel's contextual items that aren't duplicated by action
-    for item in context_menu_items(state) {
+    for item in panel_items(state, panel) {
         if !items.iter().any(|existing| existing.action == item.action) {
             items.push(item);
+        }
+    }
+
+    for item in &mut items {
+        if let Some(seq) = all_bindings()
+            .iter()
+            .find(|b| b.applies(panel) && b.action == item.action)
+            .and_then(|b| b.keys.iter().find(|seq| seq.available(panel)))
+        {
+            item.key_hint = seq.display();
         }
     }
 
     // Append quick-jump entries for all loaded mise tasks
     for task in &state.tasks {
         items.push(MenuItem {
-            key_hint: "Task".into(),
+            key_hint: String::new(),
             label: format!("Task: {}", task.name),
             description: if task.description.is_empty() {
                 format!("Jump to task `{}`", task.name)
@@ -1541,146 +1884,40 @@ pub fn resolve(key: KeyEvent, state: &AppState, chord: &mut PendingChord) -> Opt
 
 /// Resolve a pressed key into a semantic `Action` for a given `KeyContext`.
 pub fn resolve_key(key: KeyEvent, ctx: KeyContext, chord: &mut PendingChord) -> Option<Action> {
-    if key.modifiers.contains(KeyModifiers::CONTROL) {
-        *chord = PendingChord::None;
-        return match key.code {
-            KeyCode::Char('c') => Some(Action::ForceQuit),
-            KeyCode::Char('p') => Some(Action::OpenCommandPalette),
-            KeyCode::Char('d') => Some(Action::HalfPageDown),
-            KeyCode::Char('u') => Some(Action::HalfPageUp),
-            _ => None,
-        };
-    }
+    resolve_from(all_bindings(), key, ctx, chord)
+}
 
-    if *chord != PendingChord::None {
-        let prev = *chord;
-        *chord = PendingChord::None;
-        return match (prev, key.code) {
-            (PendingChord::G, KeyCode::Char('g')) => Some(Action::MoveTop),
-            (PendingChord::Z, KeyCode::Char('a')) => Some(Action::TaskToggleFold),
-            _ => None,
-        };
-    }
-
-    let eff = ctx.effective_panel();
-
-    // Global navigation & discovery bindings
-    match key.code {
-        KeyCode::Char('q') => return Some(Action::Quit),
-        KeyCode::Char('1') => return Some(Action::FocusPanel(Panel::Tasks)),
-        KeyCode::Char('2') => return Some(Action::FocusPanel(Panel::Tools)),
-        KeyCode::Char('3') => return Some(Action::FocusPanel(Panel::Env)),
-        KeyCode::Char('4') => return Some(Action::FocusPanel(Panel::Config)),
-        KeyCode::Char('5') => return Some(Action::FocusPanel(Panel::Jobs)),
-        KeyCode::Tab => return Some(Action::CycleFocusNext),
-        KeyCode::BackTab => return Some(Action::CycleFocusPrev),
-        KeyCode::Char('h') | KeyCode::Left => return Some(Action::FocusLeft),
-        KeyCode::Char('l') | KeyCode::Right => return Some(Action::FocusRight),
-        KeyCode::Char('j') | KeyCode::Down => return Some(Action::MoveDown),
-        KeyCode::Char('k') | KeyCode::Up => return Some(Action::MoveUp),
-        KeyCode::Home => return Some(Action::MoveTop),
-        KeyCode::End | KeyCode::Char('G') => return Some(Action::MoveBottom),
-        KeyCode::PageDown => return Some(Action::HalfPageDown),
-        KeyCode::PageUp => return Some(Action::HalfPageUp),
-        KeyCode::Char('g') if eff != Panel::Config => {
-            *chord = PendingChord::G;
-            return None;
+fn resolve_from(
+    bindings: &[KeyBinding],
+    key: KeyEvent,
+    ctx: KeyContext,
+    chord: &mut PendingChord,
+) -> Option<Action> {
+    let prev = std::mem::take(chord);
+    let pressed = KeyStroke::from_event(key)?;
+    let panel = ctx.effective_panel();
+    for binding in bindings.iter().filter(|b| b.applies(panel)) {
+        for sequence in binding.keys.iter().filter(|s| s.available(panel)) {
+            if let PendingChord::Prefix(first) = prev
+                && !pressed.control
+            {
+                if first == sequence.first && sequence.second == Some(pressed) {
+                    return Some(binding.action.clone());
+                }
+            } else if sequence.first == pressed {
+                if sequence.second.is_some() {
+                    *chord = PendingChord::Prefix(pressed);
+                    return None;
+                }
+                return Some(binding.action.clone());
+            }
         }
-        KeyCode::Char('z') if eff == Panel::Tasks => {
-            *chord = PendingChord::Z;
-            return None;
-        }
-        KeyCode::Char('[') => return Some(Action::PrevSubView),
-        KeyCode::Char(']') => return Some(Action::NextSubView),
-        KeyCode::Char('+') | KeyCode::Char('=') => return Some(Action::ZoomIn),
-        KeyCode::Char('_') | KeyCode::Char('-') => return Some(Action::ZoomOut),
-        KeyCode::Char('@') => return Some(Action::ToggleLogPanel),
-        KeyCode::Char('/') => return Some(Action::OpenFilter),
-        KeyCode::Esc => return Some(Action::ClearFilter),
-        KeyCode::Char('?') => return Some(Action::OpenHelp),
-        KeyCode::Char('x') => return Some(Action::OpenContextMenu),
-        KeyCode::Char(':') => return Some(Action::OpenCommandPalette),
-        KeyCode::Char('E') => return Some(Action::OpenProfileSwitcher),
-        KeyCode::Char('R') => return Some(Action::ReloadAll),
-        KeyCode::Char('r') => {
-            return if eff == Panel::Jobs {
-                Some(Action::JobRerunSelected)
-            } else {
-                Some(Action::RerunLastTask)
-            };
-        }
-        _ => {}
     }
-
-    // Panel-specific bindings
-    match eff {
-        Panel::Tasks => match key.code {
-            KeyCode::Enter | KeyCode::Char('b') => Some(Action::TaskRunBackground),
-            KeyCode::Char('T') => Some(Action::TaskRunForeground),
-            KeyCode::Char('A') => Some(Action::TaskRunWithArgs),
-            KeyCode::Char('f') => Some(Action::TaskRunForce),
-            KeyCode::Char('w') => Some(Action::TaskWatch),
-            KeyCode::Char(' ') => Some(Action::TaskToggleFold),
-            KeyCode::Char('H') => Some(Action::TaskToggleHidden),
-            KeyCode::Char('M') => Some(Action::TaskToggleMonorepoAll),
-            KeyCode::Char('v') => Some(Action::TaskValidate),
-            KeyCode::Char('e') => Some(Action::TaskEditSource),
-            KeyCode::Char('y') => Some(Action::TaskCopyCommand),
-            KeyCode::Char('F') => Some(Action::TaskToggleAutoFollow),
-            KeyCode::Char('K') => Some(Action::JobKillSelected),
-            _ => None,
-        },
-        Panel::Tools => match key.code {
-            KeyCode::Char('a') => Some(Action::ToolOpenRegistry),
-            KeyCode::Char('i') => Some(Action::ToolInstallAll),
-            KeyCode::Char('u') => Some(Action::ToolUpgradeSelected),
-            KeyCode::Char('U') => Some(Action::ToolUpgradeAll),
-            KeyCode::Char('V') => Some(Action::ToolUpgradeVulnerable),
-            KeyCode::Char('d') => Some(Action::ToolRemoveSelected),
-            KeyCode::Char('p') => Some(Action::ToolPrune),
-            KeyCode::Char('L') => Some(Action::ToolLockPreview),
-            KeyCode::Char('A') => Some(Action::ToolRunAudit),
-            KeyCode::Char('O') => Some(Action::ToolRefreshOutdated),
-            KeyCode::Char('f') => Some(Action::ToolCycleScope),
-            KeyCode::Char('o') => Some(Action::ToolOpenUrl),
-            KeyCode::Char('e') => Some(Action::ToolEditSource),
-            _ => None,
-        },
-        Panel::Env => match key.code {
-            KeyCode::Char('a') => Some(Action::EnvAddNew),
-            KeyCode::Char('e') => Some(Action::EnvAddOrEdit),
-            KeyCode::Char('d') => Some(Action::EnvUnset),
-            KeyCode::Char('S') => Some(Action::EnvToggleReveal),
-            KeyCode::Char('y') => Some(Action::EnvCopyValue),
-            KeyCode::Char('Y') => Some(Action::EnvCopyPair),
-            KeyCode::Char('f') => Some(Action::EnvCycleFilter),
-            _ => None,
-        },
-        Panel::Config => match key.code {
-            KeyCode::Enter | KeyCode::Char('e') => Some(Action::ConfigEditSelected),
-            KeyCode::Char('t') => Some(Action::ConfigToggleTrust),
-            KeyCode::Char('F') => Some(Action::ConfigFormat),
-            KeyCode::Char('D') => Some(Action::ConfigRefreshDoctor),
-            KeyCode::Char('g') => Some(Action::ConfigOpenGenerate),
-            KeyCode::Char('s') => Some(Action::DaemonToggleSelected),
-            KeyCode::Char('S') => Some(Action::DepsSync),
-            _ => None,
-        },
-        Panel::Jobs => match key.code {
-            KeyCode::Enter => Some(Action::JobInspect),
-            KeyCode::Char('K') => Some(Action::JobKillSelected),
-            KeyCode::Char('y') => Some(Action::JobCopyCommand),
-            KeyCode::Char('c') => Some(Action::JobClearFinished),
-            KeyCode::Char('i') => Some(Action::ToggleInternalCommands),
-            KeyCode::Char('F') => Some(Action::JobToggleAutoFollow),
-            _ => None,
-        },
-    }
+    None
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
     use std::path::PathBuf;
 
     use pretty_assertions::assert_eq;
@@ -1691,19 +1928,191 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
-    #[test]
-    fn no_duplicate_key_displays_within_any_panel_scope() {
-        let bindings = all_bindings();
+    fn validate_registry(bindings: &[KeyBinding]) -> Result<(), String> {
+        for binding in bindings {
+            for sequence in &binding.keys {
+                if !Panel::ALL
+                    .into_iter()
+                    .any(|panel| binding.applies(panel) && sequence.available(panel))
+                {
+                    return Err(format!(
+                        "shortcut {} is unavailable in every panel",
+                        sequence.display()
+                    ));
+                }
+            }
+        }
         for panel in Panel::ALL {
-            let mut seen = HashSet::new();
-            for b in &bindings {
-                if b.scope == KeyScope::Global || b.scope == KeyScope::Panel(panel) {
-                    assert!(
-                        seen.insert(b.key_display),
-                        "duplicate key `{}` in panel {:?}",
-                        b.key_display,
-                        panel
+            for focus in [FocusArea::Sidebar, FocusArea::Main, FocusArea::Log] {
+                let ctx = KeyContext { panel, focus };
+                let eff = ctx.effective_panel();
+                let mut seen: Vec<KeySequence> = Vec::new();
+                for b in bindings.iter().filter(|b| b.applies(eff)) {
+                    for seq in b.keys.iter().filter(|s| s.available(eff)) {
+                        if seen.iter().any(|other| {
+                            other.first == seq.first
+                                && (other.second == seq.second
+                                    || other.second.is_none()
+                                    || seq.second.is_none())
+                        }) {
+                            return Err(format!(
+                                "conflicting shortcut {} in {eff:?}",
+                                seq.display()
+                            ));
+                        }
+                        seen.push(*seq);
+                        let event = |s: KeyStroke| {
+                            KeyEvent::new(
+                                s.code,
+                                if s.control {
+                                    KeyModifiers::CONTROL
+                                } else {
+                                    KeyModifiers::NONE
+                                },
+                            )
+                        };
+                        let mut pending = PendingChord::None;
+                        let mut result =
+                            resolve_from(bindings, event(seq.first), ctx, &mut pending);
+                        if let Some(second) = seq.second {
+                            if result.is_some() || pending == PendingChord::None {
+                                return Err(format!("unreachable chord {}", seq.display()));
+                            }
+                            result = resolve_from(bindings, event(second), ctx, &mut pending);
+                        }
+                        if result.as_ref() != Some(&b.action) || pending != PendingChord::None {
+                            return Err(format!(
+                                "unreachable shortcut {} for {:?} in {eff:?}",
+                                seq.display(),
+                                b.action
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn all_registered_sequences_are_conflict_free_and_reachable() {
+        assert_eq!(validate_registry(all_bindings()), Ok(()));
+        let mut duplicate = all_bindings().to_vec();
+        duplicate.push(duplicate[0].clone());
+        assert!(
+            validate_registry(&duplicate)
+                .unwrap_err()
+                .contains("conflicting shortcut")
+        );
+        let mut prefix_conflict = all_bindings().to_vec();
+        prefix_conflict.push(binding(
+            KeyScope::Panel(Panel::Tasks),
+            Action::Quit,
+            vec![ch('g')],
+            "test",
+            "test",
+            false,
+        ));
+        assert!(validate_registry(&prefix_conflict).is_err());
+        let mut unreachable = all_bindings().to_vec();
+        unreachable.push(binding(
+            KeyScope::Panel(Panel::Config),
+            Action::Quit,
+            vec![except(ch('!'), Panel::Config)],
+            "test",
+            "test",
+            false,
+        ));
+        assert!(
+            validate_registry(&unreachable)
+                .unwrap_err()
+                .contains("unavailable in every panel")
+        );
+    }
+
+    #[test]
+    fn menu_palette_and_footer_hints_are_reachable() {
+        for panel in Panel::ALL {
+            let mut state = AppState::new(PathBuf::from("/tmp/repo"), None, panel);
+            for focus in [FocusArea::Sidebar, FocusArea::Main, FocusArea::Log] {
+                state.focus = focus;
+                let ctx = KeyContext::from_state(&state);
+                let hint_key = |hint: &str| {
+                    key(match hint {
+                        "Enter" => KeyCode::Enter,
+                        "Space" => KeyCode::Char(' '),
+                        _ => KeyCode::Char(hint.parse::<char>().expect("single-key hint")),
+                    })
+                };
+                let dispatch =
+                    |hint: &str| resolve_key(hint_key(hint), ctx, &mut PendingChord::None);
+                let palette = palette_items(&state, "");
+                for item in &palette {
+                    if !item.key_hint.is_empty() {
+                        assert_eq!(dispatch(&item.key_hint), Some(item.action.clone()));
+                    }
+                }
+                for item in context_menu_items(&state) {
+                    if !item.key_hint.is_empty() {
+                        assert_eq!(
+                            resolve_menu_key(hint_key(&item.key_hint), ctx),
+                            Some(item.action)
+                        );
+                    }
+                }
+                let audit = palette
+                    .iter()
+                    .find(|item| item.action == Action::ToolRunAudit)
+                    .unwrap();
+                assert_eq!(
+                    audit.key_hint.as_str(),
+                    if ctx.effective_panel() == Panel::Tools {
+                        "A"
+                    } else {
+                        ""
+                    }
+                );
+                if ctx.effective_panel() == Panel::Jobs {
+                    assert_eq!(
+                        palette
+                            .iter()
+                            .find(|item| item.action == Action::JobInspect)
+                            .unwrap()
+                            .key_hint,
+                        "Enter"
                     );
+                }
+                let (local, global) = footer_hint_groups_for_state(&state);
+                for (scope, hints) in [
+                    (KeyScope::Panel(ctx.effective_panel()), local),
+                    (KeyScope::Global, global),
+                ] {
+                    for (hint, label) in hints {
+                        let binding = all_bindings()
+                            .iter()
+                            .find(|b| {
+                                b.scope == scope
+                                    && if scope == KeyScope::Global {
+                                        b.show_in_footer && b.label == label
+                                    } else if matches!(label, "unuse" | "uninstall") {
+                                        b.action == Action::ToolRemoveSelected
+                                    } else {
+                                        b.label == label
+                                    }
+                            })
+                            .unwrap();
+                        assert_eq!(dispatch(hint), Some(binding.action.clone()));
+                    }
+                }
+                for binding in help_entries(&state, "") {
+                    if binding.scope == KeyScope::Global {
+                        assert!(
+                            binding
+                                .keys
+                                .iter()
+                                .all(|s| s.available(ctx.effective_panel()))
+                        );
+                    }
                 }
             }
         }
@@ -1717,8 +2126,11 @@ mod tests {
             focus: FocusArea::Sidebar,
         };
         // `gg` chord -> MoveTop
-        assert_eq!(resolve_key(key(KeyCode::Char('g')), ctx_tasks, &mut chord), None);
-        assert_eq!(chord, PendingChord::G);
+        assert_eq!(
+            resolve_key(key(KeyCode::Char('g')), ctx_tasks, &mut chord),
+            None
+        );
+        assert_eq!(chord, PendingChord::Prefix(stroke(KeyCode::Char('g'))));
         assert_eq!(
             resolve_key(key(KeyCode::Char('g')), ctx_tasks, &mut chord),
             Some(Action::MoveTop)
@@ -1726,7 +2138,10 @@ mod tests {
         assert_eq!(chord, PendingChord::None);
 
         // `za` chord -> TaskToggleFold
-        assert_eq!(resolve_key(key(KeyCode::Char('z')), ctx_tasks, &mut chord), None);
+        assert_eq!(
+            resolve_key(key(KeyCode::Char('z')), ctx_tasks, &mut chord),
+            None
+        );
         assert_eq!(
             resolve_key(key(KeyCode::Char('a')), ctx_tasks, &mut chord),
             Some(Action::TaskToggleFold)
@@ -1769,7 +2184,11 @@ mod tests {
         assert!(filtered.iter().any(|b| b.action == Action::ToolRunAudit));
 
         let palette = palette_items(&state, "doctor");
-        assert!(palette.iter().any(|m| m.action == Action::ConfigRefreshDoctor));
+        assert!(
+            palette
+                .iter()
+                .any(|m| m.action == Action::ConfigRefreshDoctor)
+        );
     }
 
     #[test]

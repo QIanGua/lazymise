@@ -70,6 +70,9 @@ pub struct ConfigViewModel {
     pub file_cache: ScriptCache,
     pub rows: Vec<ConfigFileRow>,
     pub filtered_settings: Vec<SettingEntry>,
+    // File-derived presentation snapshot, rebuilt before the next frame.
+    file_stats: ConfigStats,
+    file_diagnostics: HashMap<String, Vec<ConfigExplainItem>>,
 }
 
 impl ConfigViewModel {
@@ -80,29 +83,34 @@ impl ConfigViewModel {
             .first()
             .map(|f| normalize_path(Path::new(&f.path)));
 
+        let mut stats = ConfigStats {
+            total_files: self.raw_files.len(),
+            ..Default::default()
+        };
+        let mut diagnostics = HashMap::new();
         let mut scored_rows: Vec<(ConfigFileRow, i32)> = Vec::new();
         for entry in &self.raw_files {
+            let (trusted, trust_status) = self.resolve_trust_status(&entry.path);
+            match trusted {
+                Some(true) => stats.trusted_files += 1,
+                Some(false) => stats.untrusted_files += 1,
+                None => {}
+            }
+            let items = self.explain_items_for_internal(&entry.path, primary_path_norm.as_deref());
+            let diags: Vec<_> = sorted_diagnostics(items).into_iter().cloned().collect();
+            let explain_warnings = diags.len();
+            stats.explain_warnings += explain_warnings;
+            diagnostics.insert(entry.path.clone(), diags);
+
             let (match_indices, score) = if needle.is_empty() {
                 (Vec::new(), 0)
             } else if let Some(m) = fuzzy_match(needle, &entry.path) {
                 (m.matched_indices, m.score + 20)
-            } else if entry
-                .tools
-                .iter()
-                .any(|t| fuzzy_match(needle, t).is_some())
-            {
+            } else if entry.tools.iter().any(|t| fuzzy_match(needle, t).is_some()) {
                 (Vec::new(), 10)
             } else {
                 continue;
             };
-
-            let (trusted, trust_status) = self.resolve_trust_status(&entry.path);
-            let explain_warnings = self
-                .explain_items_for_internal(&entry.path, primary_path_norm.as_deref())
-                .iter()
-                .filter(|item| item.deprecated || !item.known)
-                .count();
-
             scored_rows.push((
                 ConfigFileRow {
                     entry: entry.clone(),
@@ -114,6 +122,8 @@ impl ConfigViewModel {
                 score,
             ));
         }
+        self.file_stats = stats;
+        self.file_diagnostics = diagnostics;
 
         if !needle.is_empty() {
             scored_rows.sort_by(|(_, sa), (_, sb)| sb.cmp(sa));
@@ -127,35 +137,30 @@ impl ConfigViewModel {
             .collect();
     }
 
-    /// Store `mise config explain --json` items scoped to a specific config file path.
-    pub fn set_explain_for_file(
-        &mut self,
-        path: impl AsRef<Path>,
-        items: Vec<ConfigExplainItem>,
-    ) {
+    /// Store `mise config explain --json` items scoped to a config file path.
+    /// As with raw file/trust updates, call `rebuild` before drawing the next frame.
+    pub fn set_explain_for_file(&mut self, path: impl AsRef<Path>, items: Vec<ConfigExplainItem>) {
         let norm = normalize_path(path.as_ref());
         self.explain_by_file.insert(norm, items);
     }
 
-    /// Return all explain items associated with `path` (falling back to top-level `explain_items`
-    /// only for the primary config file `raw_files[0]`).
     pub fn explain_items_for(&self, path: &str) -> &[ConfigExplainItem] {
-        let primary_norm = self
+        let primary = self
             .raw_files
             .first()
             .map(|f| normalize_path(Path::new(&f.path)));
-        self.explain_items_for_internal(path, primary_norm.as_deref())
+        self.explain_items_for_internal(path, primary.as_deref())
     }
 
-    /// Return diagnostic items (unknown or deprecated keys) for `path`, sorted by line number.
     pub fn diagnostics_for(&self, path: &str) -> Vec<&ConfigExplainItem> {
-        let mut diags: Vec<&ConfigExplainItem> = self
-            .explain_items_for(path)
-            .iter()
-            .filter(|item| item.deprecated || !item.known)
-            .collect();
-        diags.sort_by_key(|item| item.line);
-        diags
+        sorted_diagnostics(self.explain_items_for(path))
+    }
+
+    pub(crate) fn cached_diagnostics_for(&self, path: &str) -> &[ConfigExplainItem] {
+        self.file_diagnostics
+            .get(path)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
     }
 
     /// Fuzzy search across `settings` (matching key, description, source, and formatted value).
@@ -278,39 +283,13 @@ impl ConfigViewModel {
     }
 
     pub fn stats(&self) -> ConfigStats {
-        let mut trusted_files = 0usize;
-        let mut untrusted_files = 0usize;
-        let mut explain_warnings = 0usize;
-        let primary_norm = self
-            .raw_files
-            .first()
-            .map(|f| normalize_path(Path::new(&f.path)));
-
-        for entry in &self.raw_files {
-            if let (Some(trusted), _) = self.resolve_trust_status(&entry.path) {
-                if trusted {
-                    trusted_files += 1;
-                } else {
-                    untrusted_files += 1;
-                }
-            }
-            explain_warnings += self
-                .explain_items_for_internal(&entry.path, primary_norm.as_deref())
-                .iter()
-                .filter(|item| item.deprecated || !item.known)
-                .count();
-        }
-
         ConfigStats {
-            total_files: self.raw_files.len(),
-            trusted_files,
-            untrusted_files,
-            explain_warnings,
             doctor_errors: self.doctor_error_count(),
             doctor_warnings: self.doctor_warning_count(),
             settings_count: self.settings.len(),
             daemons_count: self.daemons.len(),
             deps_count: self.deps.len(),
+            ..self.file_stats
         }
     }
 
@@ -373,6 +352,15 @@ impl ConfigViewModel {
     }
 }
 
+fn sorted_diagnostics(items: &[ConfigExplainItem]) -> Vec<&ConfigExplainItem> {
+    let mut diagnostics: Vec<_> = items
+        .iter()
+        .filter(|item| item.deprecated || !item.known)
+        .collect();
+    diagnostics.sort_by_key(|item| item.line);
+    diagnostics
+}
+
 /// Returns `true` if `norm_path` resides in mise's implicitly-trusted global config locations.
 pub fn is_global_mise_config_path(norm_path: &Path) -> bool {
     if let Ok(global_file) = std::env::var("MISE_GLOBAL_CONFIG_FILE")
@@ -406,7 +394,10 @@ pub fn is_global_mise_config_path(norm_path: &Path) -> bool {
 }
 
 /// Expand leading `~`, canonicalize when path exists, and lexically normalize components.
+#[allow(clippy::disallowed_methods)]
 pub fn normalize_path(path: &Path) -> PathBuf {
+    #[cfg(test)]
+    crate::render_contract::record_io();
     let expanded = expand_tilde(path);
     if let Ok(canon) = std::fs::canonicalize(&expanded) {
         return strip_macos_private_owned(canon);
@@ -463,6 +454,59 @@ mod tests {
 
     use super::*;
     use crate::mise::schema::DoctorShell;
+
+    #[test]
+    #[should_panic(expected = "adapter I/O during render")]
+    fn render_probe_rejects_normalization() {
+        crate::render_contract::assert_no_io(|| {
+            normalize_path(Path::new("/nonexistent/mise.toml"));
+        });
+    }
+
+    #[test]
+    fn cached_file_snapshot_is_independent_of_filter() {
+        let mut vm = ConfigViewModel {
+            raw_files: vec![ConfigFileEntry {
+                path: "/tmp/project/mise.toml".into(),
+                ..Default::default()
+            }],
+            trust_entries: vec![TrustEntry {
+                path: "/tmp/project".into(),
+                trusted: true,
+                raw_status: "trusted".into(),
+            }],
+            explain_items: vec![ConfigExplainItem {
+                key: "unknown".into(),
+                known: false,
+                line: 7,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        vm.rebuild("does-not-match");
+        assert!(vm.rows.is_empty());
+        crate::render_contract::assert_no_io(|| {
+            assert_eq!(vm.stats().total_files, 1);
+            assert_eq!(vm.stats().trusted_files, 1);
+            assert_eq!(vm.stats().explain_warnings, 1);
+            assert_eq!(
+                vm.cached_diagnostics_for("/tmp/project/mise.toml")[0].line,
+                7
+            );
+            assert!(vm.cached_diagnostics_for("/missing").is_empty());
+        });
+        vm.trust_entries.clear();
+        vm.explain_items.clear();
+        vm.rebuild("");
+        crate::render_contract::assert_no_io(|| {
+            assert_eq!(vm.stats().trusted_files, 0);
+            assert_eq!(vm.stats().explain_warnings, 0);
+            assert!(
+                vm.cached_diagnostics_for("/tmp/project/mise.toml")
+                    .is_empty()
+            );
+        });
+    }
 
     #[test]
     fn resolves_trust_across_tilde_and_directory_hierarchy() {
@@ -571,6 +615,11 @@ mod tests {
             }],
         );
 
+        assert_eq!(
+            vm.explain_items_for("/global/./config.toml")[0].key,
+            "unknown_global"
+        );
+        assert_eq!(vm.diagnostics_for("/proj/./mise.toml")[0].line, 5);
         vm.rebuild("");
         assert_eq!(vm.rows[0].explain_warnings, 2);
         assert_eq!(vm.rows[1].explain_warnings, 1);

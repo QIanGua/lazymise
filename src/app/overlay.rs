@@ -1,13 +1,11 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::action::{Domain, ToastLevel};
-use crate::app::keymap::{help_entries, palette_items};
+use crate::app::keymap::{KeyContext, help_entries, palette_items, resolve_menu_key};
 use crate::app::reducer::{
     apply_action, execute_confirmed, jump_to_task, launch_task_execution, trigger_hot_reload,
 };
-use crate::app::state::{
-    AppState, ConfirmAction, GenerateKind, Overlay, RegistryStep, TextInput,
-};
+use crate::app::state::{AppState, ConfirmAction, GenerateKind, Overlay, RegistryStep, TextInput};
 use crate::mise::loader::MiseLoader;
 use crate::runner::{BackgroundRunner, split_shell_words};
 
@@ -128,9 +126,9 @@ pub fn handle_overlay_key(
                     apply_action(state, action, loader, runner);
                 }
             }
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                let s = c.to_string();
-                if let Some(item) = items.iter().find(|i| i.key_hint == s) {
+            KeyCode::Char(_) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let action = resolve_menu_key(key, KeyContext::from_state(state));
+                if let Some(item) = items.iter().find(|i| Some(&i.action) == action.as_ref()) {
                     let action = item.action.clone();
                     apply_action(state, action, loader, runner);
                 } else {
@@ -391,7 +389,9 @@ pub fn handle_overlay_key(
                                 }
                             }
                         }
-                        launch_task_execution(state, runner, task_name, built_args, background, force);
+                        launch_task_execution(
+                            state, runner, task_name, built_args, background, force,
+                        );
                     }
                 }
                 _ => {
@@ -595,7 +595,10 @@ pub fn handle_overlay_key(
                 KeyCode::Enter => {
                     let spec = format!("{tool}@{version}");
                     let (args, scope_desc) = if selected == 1 {
-                        (vec!["use".into(), "-g".into(), spec.clone()], "global config")
+                        (
+                            vec!["use".into(), "-g".into(), spec.clone()],
+                            "global config",
+                        )
                     } else {
                         (vec!["use".into(), spec.clone()], "project mise.toml")
                     };

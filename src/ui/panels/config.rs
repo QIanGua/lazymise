@@ -13,9 +13,9 @@ use crate::mise::schema::ConfigExplainItem;
 use crate::ui::layout::LayoutMap;
 use crate::ui::theme::{self, glyphs};
 use crate::ui::widgets::{
-    empty_state_lines, highlight_toml_line, highlighted_truncated_spans, kv_line, main_subtab_block,
-    pad_display_width, panel_block, render_scrollbar, section_divider, shorten_path,
-    truncate_display,
+    empty_state_lines, highlight_toml_line, highlighted_truncated_spans, kv_line,
+    main_subtab_block, pad_display_width, panel_block, render_scrollbar, section_divider,
+    shorten_path, truncate_display,
 };
 
 /// Render the collapsed accordion summary card (1-line or 3-line) for `[4] CONFIG & HEALTH`.
@@ -35,16 +35,29 @@ pub fn render_summary_card(
     let loading = state.loading_domains.contains(&Domain::Config)
         || state.loading_domains.contains(&Domain::Doctor);
 
-    let mut badge_spans = vec![Span::styled(format!("({}", stats.total_files), theme::muted())];
+    let mut badge_spans = vec![Span::styled(
+        format!("({}", stats.total_files),
+        theme::muted(),
+    )];
     if stats.doctor_errors > 0 {
         badge_spans.push(Span::styled(
-            format!(" {} {}{}E", glyphs::BULLET, glyphs::FAIL, stats.doctor_errors),
+            format!(
+                " {} {}{}E",
+                glyphs::BULLET,
+                glyphs::FAIL,
+                stats.doctor_errors
+            ),
             theme::danger(),
         ));
     }
     if stats.doctor_warnings > 0 {
         badge_spans.push(Span::styled(
-            format!(" {} {}{}W", glyphs::BULLET, glyphs::WARN, stats.doctor_warnings),
+            format!(
+                " {} {}{}W",
+                glyphs::BULLET,
+                glyphs::WARN,
+                stats.doctor_warnings
+            ),
             theme::warning(),
         ));
     } else if stats.doctor_errors == 0 && state.config_vm.doctor.is_some() {
@@ -71,7 +84,10 @@ pub fn render_summary_card(
         return;
     }
 
-    let mut title_spans = vec![Span::styled(" [4] CONFIG & HEALTH ", theme::panel_title(false))];
+    let mut title_spans = vec![Span::styled(
+        " [4] CONFIG & HEALTH ",
+        theme::panel_title(false),
+    )];
     title_spans.extend(badge_spans);
     let block = panel_block(Line::from(title_spans), None, false);
     let inner = block.inner(area);
@@ -97,13 +113,22 @@ pub fn render_summary_card(
         if stats.doctor_errors > 0 || stats.doctor_warnings > 0 {
             spans.push(Span::styled("  doctor:", theme::muted()));
             if stats.doctor_errors > 0 {
-                spans.push(Span::styled(format!(" {}E", stats.doctor_errors), theme::danger()));
+                spans.push(Span::styled(
+                    format!(" {}E", stats.doctor_errors),
+                    theme::danger(),
+                ));
             }
             if stats.doctor_warnings > 0 {
-                spans.push(Span::styled(format!(" {}W", stats.doctor_warnings), theme::warning()));
+                spans.push(Span::styled(
+                    format!(" {}W", stats.doctor_warnings),
+                    theme::warning(),
+                ));
             }
         } else if state.config_vm.doctor.is_some() {
-            spans.push(Span::styled(format!("  {} healthy", glyphs::OK), theme::success()));
+            spans.push(Span::styled(
+                format!("  {} healthy", glyphs::OK),
+                theme::success(),
+            ));
         }
         Line::from(spans)
     } else if loading {
@@ -118,12 +143,7 @@ pub fn render_summary_card(
 }
 
 /// Render the expanded `[4] CONFIG & HEALTH` sidebar showing config hierarchy, trust, and warnings.
-pub fn render_sidebar(
-    frame: &mut Frame,
-    state: &mut AppState,
-    area: Rect,
-    layout: &mut LayoutMap,
-) {
+pub fn render_sidebar(frame: &mut Frame, state: &mut AppState, area: Rect, layout: &mut LayoutMap) {
     if area.height == 0 || area.width == 0 {
         return;
     }
@@ -138,13 +158,23 @@ pub fn render_sidebar(
     ];
     if stats.doctor_errors > 0 {
         title_spans.push(Span::styled(
-            format!(" {} {}{}E", glyphs::BULLET, glyphs::FAIL, stats.doctor_errors),
+            format!(
+                " {} {}{}E",
+                glyphs::BULLET,
+                glyphs::FAIL,
+                stats.doctor_errors
+            ),
             theme::danger(),
         ));
     }
     if stats.doctor_warnings > 0 {
         title_spans.push(Span::styled(
-            format!(" {} {}{}W", glyphs::BULLET, glyphs::WARN, stats.doctor_warnings),
+            format!(
+                " {} {}{}W",
+                glyphs::BULLET,
+                glyphs::WARN,
+                stats.doctor_warnings
+            ),
             theme::warning(),
         ));
     }
@@ -183,8 +213,7 @@ pub fn render_sidebar(
             "No mise.toml files detected. Press `g` to generate a starter config.".to_string()
         };
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(msg, theme::muted())))
-                .wrap(Wrap { trim: true }),
+            Paragraph::new(Line::from(Span::styled(msg, theme::muted()))).wrap(Wrap { trim: true }),
             inner,
         );
         return;
@@ -208,7 +237,10 @@ pub fn render_sidebar(
             if row.trusted == Some(false) {
                 let s = " [UNTRUSTED]";
                 badges_w += s.len();
-                badges.push(Span::styled(s, theme::danger().add_modifier(Modifier::BOLD)));
+                badges.push(Span::styled(
+                    s,
+                    theme::danger().add_modifier(Modifier::BOLD),
+                ));
             } else if row.trusted == Some(true) && inner_w > 34 {
                 let (s, style) = if row.trust_status == "trusted (global)" {
                     (" [GLOBAL]", theme::accent())
@@ -228,7 +260,12 @@ pub fn render_sidebar(
             let short = shorten_path(&row.entry.path, path_budget);
             // If path was shortened, match_indices refer to raw path; highlight cleanly if unchanged.
             let spans_path = if short == row.entry.path {
-                highlighted_truncated_spans(&short, &row.match_indices, theme::primary(), path_budget)
+                highlighted_truncated_spans(
+                    &short,
+                    &row.match_indices,
+                    theme::primary(),
+                    path_budget,
+                )
             } else {
                 vec![Span::styled(short, theme::primary())]
             };
@@ -255,12 +292,7 @@ pub fn render_sidebar(
 }
 
 /// Render the right multi-subview main pane for `[4] CONFIG & HEALTH` (`File & Explain | Doctor | Settings | Daemons & Deps`).
-pub fn render_main(
-    frame: &mut Frame,
-    state: &mut AppState,
-    area: Rect,
-    layout: &mut LayoutMap,
-) {
+pub fn render_main(frame: &mut Frame, state: &mut AppState, area: Rect, layout: &mut LayoutMap) {
     if area.height == 0 || area.width == 0 {
         return;
     }
@@ -328,34 +360,50 @@ fn build_file_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
 
     let (tg, ts) = trust_glyph(row.trusted);
     let mut trust_spans = vec![
-        Span::styled(format!("{:<10} ", "TRUST"), theme::muted().add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format!("{:<10} ", "TRUST"),
+            theme::muted().add_modifier(Modifier::BOLD),
+        ),
         Span::styled(format!("{tg} {}", row.trust_status), ts),
     ];
     if row.entry.is_override {
-        trust_spans.push(Span::styled("   [OVERRIDE]", theme::warning().add_modifier(Modifier::BOLD)));
+        trust_spans.push(Span::styled(
+            "   [OVERRIDE]",
+            theme::warning().add_modifier(Modifier::BOLD),
+        ));
     }
     lines.push(Line::from(trust_spans));
 
     if !row.entry.tools.is_empty() {
-        lines.push(kv_line("TOOLS", row.entry.tools.join(", "), theme::success()));
+        lines.push(kv_line(
+            "TOOLS",
+            row.entry.tools.join(", "),
+            theme::success(),
+        ));
     }
 
-    let diags = state.config_vm.diagnostics_for(&row.entry.path);
+    let diags = state.config_vm.cached_diagnostics_for(&row.entry.path);
     let mut diags_by_line: HashMap<u32, Vec<&ConfigExplainItem>> = HashMap::new();
-    for d in &diags {
-        diags_by_line.entry(d.line).or_default().push(*d);
+    for d in diags {
+        diags_by_line.entry(d.line).or_default().push(d);
     }
 
     if !diags.is_empty() {
         lines.push(Line::from(""));
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("  {} {} explain diagnostic(s) in this file:", glyphs::WARN, diags.len()),
-                theme::warning().add_modifier(Modifier::BOLD),
+        lines.push(Line::from(vec![Span::styled(
+            format!(
+                "  {} {} explain diagnostic(s) in this file:",
+                glyphs::WARN,
+                diags.len()
             ),
-        ]));
-        for d in &diags {
-            let kind = if d.deprecated { "DEPRECATED" } else { "UNKNOWN" };
+            theme::warning().add_modifier(Modifier::BOLD),
+        )]));
+        for d in diags {
+            let kind = if d.deprecated {
+                "DEPRECATED"
+            } else {
+                "UNKNOWN"
+            };
             let mut msg = format!("  • line {}: [{kind}] `{}`", d.line, d.key);
             if let Some(sug) = &d.suggestion {
                 msg.push_str(&format!(" → did you mean `{sug}`?"));
@@ -378,13 +426,20 @@ fn build_file_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
                 theme::subtle()
             };
             let marker = if has_diag { "!" } else { " " };
-            let mut spans = vec![Span::styled(format!("{marker}{line_no:>3} │ "), gutter_style)];
+            let mut spans = vec![Span::styled(
+                format!("{marker}{line_no:>3} │ "),
+                gutter_style,
+            )];
             spans.extend(highlight_toml_line(raw).spans);
             lines.push(Line::from(spans));
 
             if let Some(line_diags) = diags_by_line.get(&line_no) {
                 for d in line_diags {
-                    let kind = if d.deprecated { "deprecated" } else { "unknown key" };
+                    let kind = if d.deprecated {
+                        "deprecated"
+                    } else {
+                        "unknown key"
+                    };
                     let sug = d
                         .suggestion
                         .as_deref()
@@ -448,7 +503,10 @@ fn build_doctor_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
     };
 
     lines.push(Line::from(vec![
-        Span::styled(format!("{:<10} ", "HEALTH"), theme::muted().add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format!("{:<10} ", "HEALTH"),
+            theme::muted().add_modifier(Modifier::BOLD),
+        ),
         health_span,
         Span::styled("   MISE: ", theme::muted()),
         Span::styled(
@@ -466,7 +524,10 @@ fn build_doctor_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
     }
 
     lines.push(Line::from(vec![
-        Span::styled(format!("{:<10} ", "ACTIVATED"), theme::muted().add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format!("{:<10} ", "ACTIVATED"),
+            theme::muted().add_modifier(Modifier::BOLD),
+        ),
         if summary.activated {
             Span::styled(format!("{} yes", glyphs::OK), theme::success())
         } else {
@@ -487,10 +548,16 @@ fn build_doctor_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
 
     if !summary.errors.is_empty() {
         lines.push(Line::from(""));
-        lines.push(section_divider(&format!("ERRORS ({})", summary.errors.len()), width));
+        lines.push(section_divider(
+            &format!("ERRORS ({})", summary.errors.len()),
+            width,
+        ));
         for err in &summary.errors {
             lines.push(Line::from(vec![
-                Span::styled(format!("  {} ", glyphs::FAIL), theme::danger().add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    format!("  {} ", glyphs::FAIL),
+                    theme::danger().add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(err.clone(), theme::danger()),
             ]));
         }
@@ -498,10 +565,16 @@ fn build_doctor_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
 
     if !summary.warnings.is_empty() {
         lines.push(Line::from(""));
-        lines.push(section_divider(&format!("WARNINGS ({})", summary.warnings.len()), width));
+        lines.push(section_divider(
+            &format!("WARNINGS ({})", summary.warnings.len()),
+            width,
+        ));
         for warn in &summary.warnings {
             lines.push(Line::from(vec![
-                Span::styled(format!("  {} ", glyphs::WARN), theme::warning().add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    format!("  {} ", glyphs::WARN),
+                    theme::warning().add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(warn.clone(), theme::warning()),
             ]));
         }
@@ -522,7 +595,10 @@ fn build_doctor_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
     if !summary.ignored_config_files.is_empty() {
         lines.push(Line::from(""));
         lines.push(section_divider(
-            &format!("IGNORED CONFIG FILES ({})", summary.ignored_config_files.len()),
+            &format!(
+                "IGNORED CONFIG FILES ({})",
+                summary.ignored_config_files.len()
+            ),
             width,
         ));
         for p in &summary.ignored_config_files {
@@ -536,7 +612,10 @@ fn build_doctor_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
     lines.push(Line::from(""));
     lines.push(Line::from(vec![
         Span::styled("  Quick Fixes: ", theme::label()),
-        Span::styled("D: refresh doctor   x: menu (mise reshim / doctor project / fmt)", theme::muted()),
+        Span::styled(
+            "D: refresh doctor   x: menu (mise reshim / doctor project / fmt)",
+            theme::muted(),
+        ),
     ]));
     lines
 }
@@ -544,13 +623,20 @@ fn build_doctor_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
 fn build_settings_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
     let matches = state.config_vm.search_settings(&state.filters.config);
     let mut lines = vec![section_divider(
-        &format!("MISE SETTINGS ({}/{})", matches.len(), state.config_vm.settings.len()),
+        &format!(
+            "MISE SETTINGS ({}/{})",
+            matches.len(),
+            state.config_vm.settings.len()
+        ),
         width,
     )];
 
     if state.loading_domains.contains(&Domain::Settings) && state.config_vm.settings.is_empty() {
         lines.push(Line::from(Span::styled(
-            format!("  {} Loading `mise settings ls --json-extended`…", state.spinner_char()),
+            format!(
+                "  {} Loading `mise settings ls --json-extended`…",
+                state.spinner_char()
+            ),
             theme::accent(),
         )));
         return lines;
@@ -670,14 +756,15 @@ fn build_services_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
             } else {
                 (glyphs::IDLE, theme::muted())
             };
-            let pid_str = daemon
-                .pid
-                .map(|p| format!("  pid:{p}"))
-                .unwrap_or_default();
+            let pid_str = daemon.pid.map(|p| format!("  pid:{p}")).unwrap_or_default();
             lines.push(Line::from(vec![
                 Span::styled(
                     if is_selected { "▸ " } else { "  " },
-                    if is_selected { theme::label() } else { theme::muted() },
+                    if is_selected {
+                        theme::label()
+                    } else {
+                        theme::muted()
+                    },
                 ),
                 Span::styled(format!("{glyph} "), gstyle),
                 Span::styled(
@@ -698,7 +785,10 @@ fn build_services_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
             ]));
             if let Some(cmd) = &daemon.command {
                 lines.push(Line::from(Span::styled(
-                    format!("      $ {}", truncate_display(cmd, width.saturating_sub(10))),
+                    format!(
+                        "      $ {}",
+                        truncate_display(cmd, width.saturating_sub(10))
+                    ),
                     theme::muted(),
                 )));
             }

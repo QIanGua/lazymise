@@ -110,12 +110,7 @@ pub fn render_summary_card(
 }
 
 /// Render the expanded `[3] ENV` sidebar with source filter pills, source badges, and redaction locks.
-pub fn render_sidebar(
-    frame: &mut Frame,
-    state: &mut AppState,
-    area: Rect,
-    layout: &mut LayoutMap,
-) {
+pub fn render_sidebar(frame: &mut Frame, state: &mut AppState, area: Rect, layout: &mut LayoutMap) {
     if area.height == 0 || area.width == 0 {
         return;
     }
@@ -206,8 +201,7 @@ pub fn render_sidebar(
             )
         };
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(msg, theme::muted())))
-                .wrap(Wrap { trim: true }),
+            Paragraph::new(Line::from(Span::styled(msg, theme::muted()))).wrap(Wrap { trim: true }),
             list_area,
         );
         return;
@@ -254,12 +248,7 @@ pub fn render_sidebar(
 }
 
 /// Render the right multi-subview main pane for `[3] ENV` (`Value & Source | PATH | Vars`).
-pub fn render_main(
-    frame: &mut Frame,
-    state: &mut AppState,
-    area: Rect,
-    layout: &mut LayoutMap,
-) {
+pub fn render_main(frame: &mut Frame, state: &mut AppState, area: Rect, layout: &mut LayoutMap) {
     if area.height == 0 || area.width == 0 {
         return;
     }
@@ -313,7 +302,9 @@ fn build_detail_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
         return empty_state_lines(
             "No Environment Variable Selected",
             "Select a variable from the left sidebar to inspect its source and value.",
-            Some("Press `a` to add a variable (`mise set`), `S` to reveal secrets, or `y` to copy."),
+            Some(
+                "Press `a` to add a variable (`mise set`), `S` to reveal secrets, or `y` to copy.",
+            ),
         );
     };
 
@@ -338,16 +329,27 @@ fn build_detail_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
         ));
     }
     if let Some(tool) = &row.tool {
-        lines.push(kv_line("TOOL", format!("{} {tool}", glyphs::TOOL), theme::accent()));
+        lines.push(kv_line(
+            "TOOL",
+            format!("{} {tool}", glyphs::TOOL),
+            theme::accent(),
+        ));
     }
 
     let profile = state.profile.as_deref().unwrap_or("default");
-    lines.push(kv_line("PROFILE", format!("MISE_ENV={profile}"), theme::muted()));
+    lines.push(kv_line(
+        "PROFILE",
+        format!("MISE_ENV={profile}"),
+        theme::muted(),
+    ));
 
     if row.sensitive {
         let sec_line = if let Some(secs) = reveal_remaining_secs {
             Line::from(vec![
-                Span::styled(format!("{:<10} ", "SECURITY"), theme::muted().add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    format!("{:<10} ", "SECURITY"),
+                    theme::muted().add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(
                     format!("{} REVEALED — auto-hides in {secs}s ", glyphs::UNLOCK),
                     theme::danger().add_modifier(Modifier::BOLD),
@@ -361,7 +363,10 @@ fn build_detail_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
                 "sensitive key heuristic"
             };
             Line::from(vec![
-                Span::styled(format!("{:<10} ", "SECURITY"), theme::muted().add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    format!("{:<10} ", "SECURITY"),
+                    theme::muted().add_modifier(Modifier::BOLD),
+                ),
                 Span::styled(
                     format!("{} MASKED ({reason}) ", glyphs::LOCK),
                     theme::warning().add_modifier(Modifier::BOLD),
@@ -406,7 +411,10 @@ fn build_detail_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
     lines.push(Line::from(""));
     lines.push(Line::from(vec![
         Span::styled("  Actions: ", theme::label()),
-        Span::styled("e: edit  a: add new  d: unset  S: reveal/mask  y: copy value  Y: copy KEY=VAL", theme::muted()),
+        Span::styled(
+            "e: edit  a: add new  d: unset  S: reveal/mask  y: copy value  Y: copy KEY=VAL",
+            theme::muted(),
+        ),
     ]));
     lines
 }
@@ -416,12 +424,15 @@ fn build_paths_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
     let missing = entries.iter().filter(|p| !p.exists).count();
     let dups = entries.iter().filter(|p| p.is_duplicate).count();
 
-    let mut lines = vec![
-        section_divider(
-            &format!("PATH INSPECTOR ({} entries • {} missing • {} dup)", entries.len(), missing, dups),
-            width,
+    let mut lines = vec![section_divider(
+        &format!(
+            "PATH INSPECTOR ({} entries • {} missing • {} dup)",
+            entries.len(),
+            missing,
+            dups
         ),
-    ];
+        width,
+    )];
 
     if entries.is_empty() {
         lines.extend(empty_state_lines(

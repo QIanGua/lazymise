@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+#MISE description="Enforce native release binary byte budget (fail closed for uncalibrated targets)"
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from native_release import ROOT, host_target, release_binary
+
+
+def check_size(binary: Path, target: str, budgets: dict) -> None:
+    if not binary.is_file():
+        raise ValueError(f"missing release binary: {binary}")
+    actual = binary.stat().st_size
+    if target not in budgets:
+        raise ValueError(f"unknown release target {target}: {actual:,} bytes")
+    cap = budgets[target]
+    if cap is None:
+        raise ValueError(f"{target}: measured {actual} bytes; budget PENDING native calibration (15–20% headroom required before merge)")
+    if type(cap) is not int or cap <= 0:
+        raise ValueError(f"invalid byte budget for {target}: {cap!r}")
+    if actual == 0 or actual > cap:
+        raise ValueError(f"{target}: {actual} bytes exceeds budget {cap} bytes or is empty")
+    print(f"release-size: {target}: {actual} / {cap} bytes ({cap - actual} bytes remaining)")
+
+
+def main() -> None:
+    host = host_target()
+    if expected := os.environ.get("LAZYMISE_EXPECT_TARGET"):
+        if host != expected:
+            raise ValueError(f"expected native target {expected}, got {host}")
+    budgets = json.loads((ROOT / ".mise/release-budgets.json").read_text())
+    check_size(release_binary(host), host, budgets)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"release-size: {exc}")

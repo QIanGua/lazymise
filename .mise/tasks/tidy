@@ -22,56 +22,59 @@ report() {
   ERRORS=$((ERRORS + 1))
 }
 
+# Materialize find output so traversal errors cannot disappear in process substitution.
+LIST="$(mktemp)"
+trap 'rm -f "$LIST"' EXIT
+
 # 1. Unexpected root entries outside allowlist
-while IFS= read -r entry; do
+find "$ROOT" -mindepth 1 -maxdepth 1 -print0 > "$LIST"
+while IFS= read -r -d '' entry; do
   base="$(basename "$entry")"
   if [[ "$ALLOW_LIST" != *" $base "* ]]; then
     report "unexpected root entry: $base (add to home folder or TIDY_ROOT_ALLOW in mise.toml)"
   fi
-done < <(find "$ROOT" -mindepth 1 -maxdepth 1)
+done < "$LIST"
 
 # 2. Non-standard top-level directories missing README.md
-while IFS= read -r dir; do
+find "$ROOT" -mindepth 1 -maxdepth 1 -type d -print0 > "$LIST"
+while IFS= read -r -d '' dir; do
   base="$(basename "$dir")"
   [[ "$base" == .* ]] && continue
   if [[ "$STANDARD_DIRS" != *" $base "* ]] && [ ! -f "$dir/README.md" ]; then
     report "top-level directory missing README.md: $base/"
   fi
-done < <(find "$ROOT" -mindepth 1 -maxdepth 1 -type d)
+done < "$LIST"
 
 # 3. Relative-word or copy-style names (excluding VCS, caches, outputs)
 BAD_NAME_RE='(^|[-_. ])(new|final|old|tmp|misc|latest|copy|bak)([-_. ]|$)|(^|[-_. ])(report|paper|draft|v)[0-9]+(\.[^.]+)?$|新|最终|副本'
-while IFS= read -r path; do
+find "$ROOT" -mindepth 1 \
+  \( -name .git -o -name .jj -o -name .mise -o -name .venv -o -name node_modules -o -name outputs -o -name target -o -name __pycache__ \) -prune \
+  -o -print0 > "$LIST"
+while IFS= read -r -d '' path; do
   rel="${path#"$ROOT/"}"
   base="$(basename "$path")"
   if [[ "$base" =~ $BAD_NAME_RE ]]; then
     report "time/copy-style name: $rel"
   fi
-done < <(
-  find "$ROOT" \
-    \( -name .git -o -name .jj -o -name .mise -o -name .venv -o -name node_modules -o -name outputs -o -name target -o -name __pycache__ \) -prune \
-    -o -print | tail -n +2
-)
+done < "$LIST"
 
-# 4. Oversized tracked/unignored files (> MAX_MB)
-while IFS= read -r file; do
-  size="$(stat -f%z "$file" 2>/dev/null || stat -c%s "$file" 2>/dev/null || echo 0)"
+# 4. Oversized files outside excluded VCS/cache/output directories (> MAX_MB)
+find "$ROOT" \
+  \( -name .git -o -name .jj -o -name .venv -o -name node_modules -o -name outputs -o -name target \) -prune \
+  -o -type f -print0 > "$LIST"
+while IFS= read -r -d '' file; do
+  size="$(stat -f%z "$file" 2>/dev/null || stat -c%s "$file")"
   if [ "$size" -gt "$MAX_BYTES" ]; then
     rel="${file#"$ROOT/"}"
     mb=$((size / 1024 / 1024))
     report "oversized file (${mb}MB > ${MAX_MB}MB): $rel (ignore or move to outputs/)"
   fi
-done < <(
-  find "$ROOT" \
-    \( -name .git -o -name .jj -o -name .venv -o -name node_modules -o -name outputs -o -name target \) -prune \
-    -o -type f -print
-)
+done < "$LIST"
 
 # 5. Bilingual README sync check (README.md <-> README.zh-CN.md)
-if [ -f "README.md" ] || [ -f "README.zh-CN.md" ]; then
-  if [ ! -f "README.md" ] || [ ! -f "README.zh-CN.md" ]; then
+if [ ! -f "README.md" ] || [ ! -f "README.zh-CN.md" ]; then
     report "bilingual README out of sync: both README.md and README.zh-CN.md must exist"
-  else
+else
     if ! grep -q "README.zh-CN.md" "README.md"; then
       report "README.md missing language switcher link to README.zh-CN.md"
     fi
@@ -87,7 +90,6 @@ if [ -f "README.md" ] || [ -f "README.zh-CN.md" ]; then
     if [ "$en_h2" != "$zh_h2" ] || [ "$en_h3" != "$zh_h3" ] || [ "$en_tbl" != "$zh_tbl" ]; then
       report "README.md and README.zh-CN.md structure drift (H2: ${en_h2}/${zh_h2}, H3: ${en_h3}/${zh_h3}, tables: ${en_tbl}/${zh_tbl})"
     fi
-  fi
 fi
 
 if [ "$ERRORS" -gt 0 ]; then
@@ -95,4 +97,5 @@ if [ "$ERRORS" -gt 0 ]; then
   exit 1
 fi
 
+cargo test --locked --test readme_contract
 echo "tidy: OK"

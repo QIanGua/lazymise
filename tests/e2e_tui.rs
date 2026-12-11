@@ -4,9 +4,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
-use crossterm::event::{
-    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use pretty_assertions::assert_eq;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -17,9 +15,9 @@ use lazymise::action::{
     ConfigSubView, Domain, EnvFilter, EnvSubView, FocusArea, LogPanelMode, Panel, ScreenMode,
     TaskSubView, ToastLevel, ToolScope, ToolSubView,
 };
+use lazymise::app::App;
 use lazymise::app::keymap::PendingChord;
 use lazymise::app::state::{Overlay, RegistryStep};
-use lazymise::app::App;
 use lazymise::cli::Cli;
 use lazymise::events::{
     AppEvent, CommandLogEntry, CommandSource, JobId, JobOutputLine, JobRecord, JobStatus,
@@ -858,7 +856,11 @@ fn e2e_runner_ansi_streaming_job_isolation_internal_toggle_and_quit_guard() {
 
     assert_eq!(app.state.jobs[&JobId(10)].pid, Some(7777));
     assert_eq!(app.state.jobs[&JobId(10)].lines.len(), 1);
-    assert!(app.state.jobs[&JobId(10)].lines[0].text.contains("100% compiled ok"));
+    assert!(
+        app.state.jobs[&JobId(10)].lines[0]
+            .text
+            .contains("100% compiled ok")
+    );
     assert_eq!(app.state.jobs[&JobId(11)].lines.len(), 1);
 
     // Render Jobs panel (`5`) and verify ANSI text without raw ESC leakage
@@ -915,7 +917,8 @@ fn e2e_cli_compatibility_and_no_color_palette() {
     assert_eq!(cli.env.as_deref(), Some("dev"));
     assert_eq!(Panel::from(cli.tab), Panel::Config);
 
-    let cap = detect_color_capability_from(Some("1"), None, Some("truecolor"), Some("xterm-256color"));
+    let cap =
+        detect_color_capability_from(Some("1"), None, Some("truecolor"), Some("xterm-256color"));
     assert_eq!(cap, ColorCapability::NoColor);
     let pal = Palette::for_capability(cap);
     assert!(pal.is_no_color());
@@ -935,7 +938,10 @@ fn e2e_verifier_regressions_palette_jump_secret_guard_daemon_and_mouse_offset() 
     assert!(pal_frame.contains("Task: deploy"));
     app.handle_event(key(KeyCode::Enter));
     assert_eq!(app.state.active_panel, Panel::Tasks);
-    assert_eq!(app.state.selected_task().map(|t| t.name.as_str()), Some("deploy"));
+    assert_eq!(
+        app.state.selected_task().map(|t| t.name.as_str()),
+        Some("deploy")
+    );
 
     // 2. Env editing a masked secret must NOT pre-fill plaintext or leak into Confirm preview
     app.handle_event(key(KeyCode::Char('3')));

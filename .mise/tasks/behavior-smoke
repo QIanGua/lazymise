@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+#MISE description="Run the checked release binary in isolated real subprocesses and a controlling PTY"
+import errno
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+
+if not __debug__:
+    raise RuntimeError("gate must run with Python assertions enabled")
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from native_release import host_target, release_binary
+
+BIN = release_binary(host_target())
+NESTED = b"nested lazymise sessions are disabled"
+NON_TTY = b"requires an interactive terminal (TTY)"
+ENTER_ALT = b"\x1b[?1049h"
+LEAVE_ALT = b"\x1b[?1049l"
+CURSOR_VISIBLE = 25
+ALT_SCREEN = 1049
+MOUSE_TRACKING = {9, 1000, 1001, 1002, 1003}
+SCREEN_MODES = MOUSE_TRACKING | {1005, 1006, 1015, 1016, CURSOR_VISIBLE, ALT_SCREEN}
+
+# No real mise or inherited user config/credentials can be used by the fixture.
+FAKE = r'''
+import errno, json, os, pathlib, subprocess, sys, termios, time
+root = pathlib.Path(os.environ["HOME"])
+args = sys.argv[1:]
+assert args[:4] == ["-C", str(root), "-E", "smoke"], args
+args = args[4:]
+tasks = [{"name": name, "description": "Isolated smoke task", "source": str(root / "mise.toml"), "interactive": name == "smoke-fg"} for name in ["smoke-bg", "smoke-fg", "smoke-hold"]]
+if args[:2] == ["tasks", "ls"]:
+    print(json.dumps(tasks))
+elif args[:2] == ["tasks", "info"]:
+    print(json.dumps(next(task for task in tasks if task["name"] == args[2])))
+elif args[:2] == ["tasks", "history"]:
+    print("[]")
+elif args[0] == "run":
+    name = args[-1]
+    tty = [os.isatty(fd) for fd in (0, 1, 2)]
+    try:
+        fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+    except OSError as exc:
+        if exc.errno != errno.ENXIO:
+            raise
+        controlling_tty = False
+    else:
+        os.close(fd)
+        controlling_tty = True
+    marker = os.environ.get("LAZYMISE_NESTED")
+    with (root / "calls.jsonl").open("a") as log:
+        log.write(json.dumps({"name": name, "args": args, "tty": tty, "controlling_tty": controlling_tty, "nested": marker, "pid": os.getpid()}) + "\n")
+    assert controlling_tty == (name == "smoke-fg"), (name, controlling_tty)
+    if marker != "1":
+        sys.exit(91)
+    result = subprocess.run([os.environ["SMOKE_BIN"]], capture_output=True, timeout=3)
+    if result.returncode == 0 or b"nested lazymise sessions are disabled" not in result.stderr:
+        sys.exit(92)
+    if name == "smoke-bg":
+        assert tty == [False, False, False], tty
+        print("SMOKE_BG_OUTPUT", flush=True)
+    elif name == "smoke-fg":
+        assert tty == [True, True, True], tty
+        assert termios.tcgetattr(0)[3] & termios.ICANON
+        print("SMOKE_FG_READY", flush=True)
+        assert input() == "foreground-input"
+        print("SMOKE_FG_INPUT_OK", flush=True)
+        sys.exit(7)
+    elif name == "smoke-hold":
+        assert tty == [False, False, False], tty
+        print("SMOKE_HOLD_RUNNING", flush=True)
+        time.sleep(30)
+    else:
+        sys.exit(93)
+elif args[0] in ["trust", "deps"] or args[:2] == ["env", "--paths"] or args[:2] == ["tasks", "deps"]:
+    pass
+elif args[0] in ["config", "registry", "outdated", "daemons"]:
+    print("[]")
+else:
+    print("{}")
+'''
+
+
+class Terminal:
+    def __init__(self, home, env):
+        self.master, self.slave = os.openpty()
+        fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 140, 0, 0))
+        self.original = termios.tcgetattr(self.slave)
+        self.output = bytearray()
+        self.cursor = 0
+
+        def attach():
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+        # Keep a session leader alive after lazymise exits. Darwin revokes the slave
+        # when its session leader exits, making post-exit termios checks impossible.
+        self.status_read, status_write = os.pipe()
+        release_read, self.release_write = os.pipe()
+        wrapper = "import os, subprocess, sys; code = subprocess.call(sys.argv[3:]); os.write(int(sys.argv[1]), str(code).encode()); os.read(int(sys.argv[2]), 1)"
+        self.process = subprocess.Popen([sys.executable, "-c", wrapper, str(status_write), str(release_read), str(BIN), "-C", str(home), "-E", "smoke"], stdin=self.slave, stdout=self.slave, stderr=self.slave, cwd=home, env=env, preexec_fn=attach, pass_fds=(status_write, release_read))
+        os.close(status_write)
+        os.close(release_read)
+        self.exited = False
+
+    def read(self, timeout):
+        if select.select([self.master], [], [], timeout)[0]:
+            try:
+                chunk = os.read(self.master, 65536)
+                self.output.extend(chunk)
+                return bool(chunk)
+            except OSError as exc:
+                if exc.errno != errno.EIO:
+                    raise
+        return False
+
+    def wait(self, needle, timeout=10):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            index = self.output.find(needle, self.cursor)
+            if index != -1:
+                self.cursor = index + len(needle)
+                return
+            self.read(0.05)
+        raise AssertionError(f"PTY did not emit {needle!r}; tail={bytes(self.output[-2400:])!r}")
+
+    def send(self, data):
+        os.write(self.master, data)
+
+    def choose_task(self, name):
+        self.send(b":")
+        self.wait(b"Command Palette")
+        self.send(name.encode())
+        # The palette search and Enter are processed in order by the input thread.
+        self.send(b"\r")
+        self.send(b"\r")
+
+    def wait_exit(self, timeout=5):
+        assert select.select([self.status_read], [], [], timeout)[0], "lazymise did not exit"
+        result = os.read(self.status_read, 32)
+        assert result, "PTY wrapper exited without a lazymise exit code"
+        self.exited = True
+        while self.read(0):
+            pass
+        return int(result)
+
+    def screen_modes(self):
+        active = {CURSOR_VISIBLE}
+        for modes, operation in re.findall(rb"\x1b\[\?([0-9;]+)([hl])", self.output):
+            changed = {int(mode) for mode in modes.split(b";") if mode}
+            if operation == b"h":
+                active.update(changed)
+            else:
+                active.difference_update(changed)
+        return active & SCREEN_MODES
+
+    def restored(self):
+        assert self.screen_modes() == {CURSOR_VISIBLE}, self.screen_modes()
+        assert termios.tcgetattr(self.slave) == self.original, "terminal attributes not restored"
+
+    def close(self):
+        os.close(self.release_write)
+        os.close(self.status_read)
+        if self.process.poll() is None:
+            if not self.exited:
+                os.killpg(self.process.pid, signal.SIGKILL)
+            self.process.wait(timeout=5)
+        os.close(self.master)
+        os.close(self.slave)
+
+
+def non_tty(env, nested):
+    result = subprocess.run([str(BIN)], env={**env, "LAZYMISE_NESTED": nested}, stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+    expected = NESTED if nested not in ("", "0") else NON_TTY
+    assert result.returncode != 0 and expected in result.stderr, result
+
+
+with tempfile.TemporaryDirectory(prefix="lazymise-pty-") as temp:
+    home = Path(temp)
+    (home / "mise.toml").write_text("# smoke fixture\n")
+    fake = home / "mise"
+    (home / "python3").symlink_to(sys.executable)
+    fake.write_text("#!/usr/bin/env python3\n" + FAKE)
+    fake.chmod(0o755)
+    env = {"HOME": temp, "XDG_CONFIG_HOME": str(home / "config"), "XDG_CACHE_HOME": str(home / "cache"), "XDG_DATA_HOME": str(home / "data"), "PATH": f"{temp}:/usr/bin:/bin", "TERM": "xterm-256color", "LANG": "en_US.UTF-8", "SMOKE_BIN": str(BIN)}
+    for value in ("1", "nested", "0", ""):
+        non_tty(env, value)
+    help_result = subprocess.run([str(BIN), "--help"], env={**env, "LAZYMISE_NESTED": "1"}, capture_output=True, timeout=5)
+    assert help_result.returncode == 0 and b"--tab" in help_result.stdout
+
+    # A real controlling terminal must not bypass the nested guard.
+    nested = Terminal(home, {**env, "LAZYMISE_NESTED": "1"})
+    try:
+        nested.wait(NESTED, timeout=5)
+        assert nested.wait_exit() != 0
+        assert ENTER_ALT not in nested.output
+        nested.restored()
+    finally:
+        nested.close()
+
+    tui = Terminal(home, env)
+    completed = False
+    try:
+        tui.wait(ENTER_ALT)
+        tui.wait(b"smoke-bg")
+        initial_modes = tui.screen_modes()
+        assert initial_modes & MOUSE_TRACKING and ALT_SCREEN in initial_modes, initial_modes
+        assert CURSOR_VISIBLE not in initial_modes, initial_modes
+        assert not termios.tcgetattr(tui.slave)[3] & termios.ICANON
+        tui.choose_task("smoke-bg")
+        tui.wait(b"SMOKE_BG_OUTPUT")
+        tui.choose_task("smoke-fg")
+        tui.wait(LEAVE_ALT)
+        tui.wait(b"SMOKE_FG_READY")
+        tui.restored()
+        tui.send(b"foreground-input\n")
+        tui.wait(b"SMOKE_FG_INPUT_OK")
+        tui.wait(b"failed: exit 7")
+        tui.send(b"\n")
+        tui.wait(ENTER_ALT)
+        # The guard re-enters alt screen before the app resumes input and drains
+        # stale events. Wait for the first actual post-handoff frame.
+        tui.wait(b"ran in foreground TTY")
+        assert tui.screen_modes() == initial_modes, tui.screen_modes()
+        assert not termios.tcgetattr(tui.slave)[3] & termios.ICANON
+        tui.choose_task("smoke-hold")
+        tui.wait(b"SMOKE_HOLD_RUNNING")
+        tui.send(b"q")
+        tui.wait(b"SIGTERM")
+        tui.send(b"\r")
+        tui.wait(LEAVE_ALT)
+        assert tui.wait_exit() == 0
+        tui.restored()
+        calls = [json.loads(line) for line in (home / "calls.jsonl").read_text().splitlines()]
+        assert [(c["name"], c["tty"], c["controlling_tty"], c["nested"]) for c in calls] == [
+            ("smoke-bg", [False] * 3, False, "1"),
+            ("smoke-fg", [True] * 3, True, "1"),
+            ("smoke-hold", [False] * 3, False, "1"),
+        ], calls
+        assert all(c["args"] == ["run", c["name"]] for c in calls), calls
+        try:
+            os.kill(calls[-1]["pid"], 0)
+        except ProcessLookupError:
+            pass
+        else:
+            raise AssertionError("confirmed quit left a live background job")
+        completed = True
+    finally:
+        tui.close()
+        # Cleanup only fixture-owned PIDs on failure; never leave a detached test job.
+        calls_file = home / "calls.jsonl"
+        if not completed and calls_file.exists():
+            for line in calls_file.read_text().splitlines():
+                call = json.loads(line)
+                if call["name"] == "smoke-hold":
+                    try:
+                        os.kill(call["pid"], signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+print("behavior-smoke: real CLI, nested guard, fake mise background/foreground, failed TTY handoff, quit cleanup and terminal restoration passed")

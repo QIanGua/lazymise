@@ -2,31 +2,28 @@
 # Run `mise tasks` to list all available tasks.
 
 [tools]
-rust = "stable"
+rust = "1.100.1"
 
 [env]
 OUT_DIR = "{{config_root}}/outputs"
-TIDY_ROOT_ALLOW = "target STRATEGY.md README.zh-CN.md"
+TIDY_ROOT_ALLOW = "target STRATEGY.md README.zh-CN.md clippy.toml"
 
 [tasks.dev]
 description = "Run lazymise in debug mode"
 interactive = true
-run = "cargo run"
+run = "cargo run --locked"
 
 [tasks.test]
 description = "Run Rust unit and integration tests"
-run = "cargo test"
+run = ["cargo test --locked --all-targets", "cargo test --locked --doc"]
 
 [tasks.lint]
 description = "Run clippy lints"
-run = "cargo clippy --all-targets -- -D warnings"
+run = "cargo clippy --locked --all-targets -- -D warnings"
 
 [tasks.build]
 description = "Build release binary"
-sources = ["src/**/*.rs", "Cargo.lock", "Cargo.toml"]
-outputs = ["target/release/lazymise"]
-cache = { enabled = true }
-run = "cargo build --release"
+run = "cargo build --release --locked"
 
 [tasks.install]
 description = "Install lazymise to ~/.cargo/bin"
@@ -34,5 +31,14 @@ depends = ["build"]
 run = "cargo install --path . --locked"
 
 [tasks.check]
-description = "Run workspace hygiene, tests, and clippy"
-depends = ["tidy", "test", "lint"]
+description = "Full deterministic local and PR release gate"
+run = [
+    "mise run tidy",
+    "cargo fmt --all --check",
+    "mise run test",
+    "mise run lint",
+    "python3 .mise/native_release.py",
+    "mise run gate-self-test",
+    "mise run behavior-smoke",
+    "mise run release-size",
+]

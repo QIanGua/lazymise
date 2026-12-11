@@ -40,7 +40,13 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout_map: &mut LayoutMa
     layout_map.footer = computed.footer;
     layout_map.is_narrow = computed.is_narrow;
 
-    render_header(frame, state, computed.header, computed.is_narrow, layout_map);
+    render_header(
+        frame,
+        state,
+        computed.header,
+        computed.is_narrow,
+        layout_map,
+    );
 
     if let Some(sidebar) = computed.sidebar {
         if computed.is_narrow || state.screen_mode == ScreenMode::Full {
@@ -124,10 +130,16 @@ fn render_collapsed_summary_card(
     layout_map: &mut LayoutMap,
 ) {
     match panel {
-        Panel::Tasks => panels::tasks::render_summary_card(frame, state, area, one_line, layout_map),
-        Panel::Tools => panels::tools::render_summary_card(frame, state, area, one_line, layout_map),
+        Panel::Tasks => {
+            panels::tasks::render_summary_card(frame, state, area, one_line, layout_map)
+        }
+        Panel::Tools => {
+            panels::tools::render_summary_card(frame, state, area, one_line, layout_map)
+        }
         Panel::Env => panels::env::render_summary_card(frame, state, area, one_line, layout_map),
-        Panel::Config => panels::config::render_summary_card(frame, state, area, one_line, layout_map),
+        Panel::Config => {
+            panels::config::render_summary_card(frame, state, area, one_line, layout_map)
+        }
         Panel::Jobs => {}
     }
 }
@@ -346,10 +358,7 @@ fn build_header_job_status_span(state: &AppState, compact: bool) -> Option<Span<
     }
 
     let latest = state.jobs.values().next_back()?;
-    let raw_name = latest
-        .label
-        .strip_prefix("task:")
-        .unwrap_or(&latest.label);
+    let raw_name = latest.label.strip_prefix("task:").unwrap_or(&latest.label);
     let name = truncate_display(raw_name, max_label);
     match latest.status {
         JobStatus::Success { duration_ms } => Some(Span::styled(
@@ -365,10 +374,9 @@ fn build_header_job_status_span(state: &AppState, compact: bool) -> Option<Span<
             format!("[{} {} exit {code}]", glyphs::FAIL, name),
             theme::danger(),
         )),
-        JobStatus::Killed { .. } => Some(Span::styled(
-            format!("[⊘ {name} killed]"),
-            theme::warning(),
-        )),
+        JobStatus::Killed { .. } => {
+            Some(Span::styled(format!("[⊘ {name} killed]"), theme::warning()))
+        }
         JobStatus::Running => None,
     }
 }
@@ -505,7 +513,9 @@ mod tests {
                 tags: vec!["ci".to_string()],
                 cache: Some(TaskCacheConfig::Bool(true)),
                 depends: vec![json!("test"), json!("lint")],
-                run: vec!["#!/usr/bin/env bash\ncargo test --all-targets\ncargo clippy".to_string()],
+                run: vec![
+                    "#!/usr/bin/env bash\ncargo test --all-targets\ncargo clippy".to_string(),
+                ],
                 history: Some(TaskHistorySummary {
                     task: "check".to_string(),
                     runs: 14,
@@ -527,9 +537,14 @@ mod tests {
         state.task_rows = build_task_rows(&tasks, &BTreeSet::new(), "", false);
         state.tasks = tasks;
         state.list_states.tasks.select(Some(1));
-        state
-            .task_deps_cache
-            .insert("check".to_string(), vec!["check".to_string(), "├─ test".to_string(), "└─ lint".to_string()]);
+        state.task_deps_cache.insert(
+            "check".to_string(),
+            vec![
+                "check".to_string(),
+                "├─ test".to_string(),
+                "└─ lint".to_string(),
+            ],
+        );
         state.task_history_cache.insert(
             "check".to_string(),
             vec![TaskHistoryEntry {
@@ -634,7 +649,8 @@ mod tests {
                 ..Default::default()
             },
         );
-        state.tools_vm.lock_preview = Some("+ [tools.node]\n- version = \"22.0.0\"\n+ version = \"22.1.0\"".to_string());
+        state.tools_vm.lock_preview =
+            Some("+ [tools.node]\n- version = \"22.0.0\"\n+ version = \"22.1.0\"".to_string());
         state.tools_vm.registry = vec![
             RegistryEntry {
                 short: "ripgrep".to_string(),
@@ -740,9 +756,9 @@ mod tests {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).unwrap();
         let mut layout = LayoutMap::default();
-        terminal
-            .draw(|f| render(f, state, &mut layout))
-            .unwrap();
+        crate::render_contract::assert_no_io(|| {
+            terminal.draw(|f| render(f, state, &mut layout)).unwrap();
+        });
         let buf = terminal.backend().buffer();
         let mut text = String::new();
         for y in 0..height {
@@ -809,9 +825,10 @@ mod tests {
 
         // Cycle Env panel & all 3 subviews (plus revealed countdown)
         state.active_panel = Panel::Env;
-        state
-            .revealed_env_keys
-            .insert("API_TOKEN".to_string(), Instant::now() + Duration::from_secs(20));
+        state.revealed_env_keys.insert(
+            "API_TOKEN".to_string(),
+            Instant::now() + Duration::from_secs(20),
+        );
         for sub in EnvSubView::ALL {
             state.env_subview = sub;
             let (s, _) = render_to_string(&mut state, 140, 40);
@@ -978,7 +995,9 @@ mod tests {
             state.overlay = ov;
 
             let (_, wide_layout) = render_to_string(&mut state, 140, 40);
-            let ov_rect = wide_layout.overlay_area.expect("overlay rect must be registered");
+            let ov_rect = wide_layout
+                .overlay_area
+                .expect("overlay rect must be registered");
             assert!(ov_rect.width > 0 && ov_rect.height > 0);
             assert_eq!(
                 wide_layout.hit_test(ov_rect.x, ov_rect.y, 0),

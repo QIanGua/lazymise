@@ -147,7 +147,11 @@ mod tests {
         }
 
         assert_eq!(log.len(), 3);
-        let cmds: Vec<&str> = log.filtered(true).iter().map(|e| e.command.as_str()).collect();
+        let cmds: Vec<&str> = log
+            .filtered(true)
+            .iter()
+            .map(|e| e.command.as_str())
+            .collect();
         assert_eq!(
             cmds,
             vec!["mise run task-5", "mise run task-4", "mise run task-3"]

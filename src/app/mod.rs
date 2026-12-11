@@ -126,11 +126,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let loader = MiseLoader::new(PathBuf::from("/tmp/lazymise-unit-test"), tx.clone());
         let runner = BackgroundRunner::new(tx);
-        let mut state = AppState::new(
-            PathBuf::from("/tmp/lazymise-unit-test"),
-            None,
-            Panel::Tasks,
-        );
+        let mut state = AppState::new(PathBuf::from("/tmp/lazymise-unit-test"), None, Panel::Tasks);
         state.generation = loader.next_generation();
         let app = App {
             state,
@@ -148,6 +144,108 @@ mod tests {
 
     fn ctrl(c: char) -> AppEvent {
         AppEvent::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+    }
+
+    #[test]
+    fn menu_space_confirms_lock_and_reshim_only_in_their_panels() {
+        for (panel, action, command) in [
+            (Panel::Tools, Action::ToolLockApply, "lock"),
+            (Panel::Config, Action::ConfigDoctorReshim, "reshim"),
+        ] {
+            let (mut app, _rx) = test_app();
+            app.state.active_panel = panel;
+            app.handle_event(key(KeyCode::Char(' ')));
+            assert!(matches!(app.state.overlay, Overlay::None));
+            app.handle_event(key(KeyCode::Char('x')));
+            let Overlay::ContextMenu { items, .. } = &app.state.overlay else {
+                panic!("expected menu");
+            };
+            assert_eq!(
+                items
+                    .iter()
+                    .find(|item| item.action == action)
+                    .unwrap()
+                    .key_hint,
+                "Space"
+            );
+            app.handle_event(key(KeyCode::Char(' ')));
+            let Overlay::Confirm {
+                action: state::ConfirmAction::MiseCommand { args, .. },
+                ..
+            } = &app.state.overlay
+            else {
+                panic!("expected confirmation");
+            };
+            assert_eq!(args.as_slice(), &[command]);
+            app.handle_event(key(KeyCode::Esc));
+
+            app.state.focus = FocusArea::Log;
+            app.handle_event(key(KeyCode::Char('x')));
+            app.handle_event(key(KeyCode::Char(' ')));
+            assert!(matches!(app.state.overlay, Overlay::ContextMenu { .. }));
+        }
+    }
+
+    #[test]
+    fn help_runs_last_task_action_when_jobs_owns_its_key() {
+        for (panel, focus) in [
+            (Panel::Jobs, FocusArea::Main),
+            (Panel::Tasks, FocusArea::Log),
+        ] {
+            let (mut app, _rx) = test_app();
+            app.state.active_panel = panel;
+            app.state.focus = focus;
+            let query = "re-run last executed task";
+            app.handle_event(key(KeyCode::Char('?')));
+            for ch in query.chars() {
+                app.handle_event(key(KeyCode::Char(ch)));
+            }
+            let entries = keymap::help_entries(&app.state, query);
+            assert_eq!(entries[0].action, Action::RerunLastTask);
+            assert!(entries[0].key_display.is_empty());
+            app.handle_event(key(KeyCode::Enter));
+            assert_eq!(
+                app.state.active_toast().unwrap().message,
+                "No previous task to re-run"
+            );
+        }
+    }
+
+    #[test]
+    fn jobs_menu_shortcuts_work_with_another_row_selected() {
+        let (mut app, _rx) = test_app();
+        app.state.active_panel = Panel::Jobs;
+        app.handle_event(key(KeyCode::Char('x')));
+        app.handle_event(key(KeyCode::Down));
+        let Overlay::ContextMenu {
+            items, selected, ..
+        } = &app.state.overlay
+        else {
+            panic!("expected Jobs menu");
+        };
+        assert_eq!(items[*selected].action, Action::JobKillSelected);
+        let hint = |action| {
+            &items
+                .iter()
+                .find(|item| item.action == action)
+                .unwrap()
+                .key_hint
+        };
+        assert!(hint(Action::JobInspect).is_empty());
+        let toggle_key = hint(Action::ToggleInternalCommands)
+            .parse::<char>()
+            .unwrap();
+        let was_visible = app.state.show_internal_commands;
+        app.handle_event(key(KeyCode::Char(toggle_key)));
+        assert_eq!(app.state.show_internal_commands, !was_visible);
+
+        app.handle_event(key(KeyCode::Char('x')));
+        app.handle_event(key(KeyCode::Down));
+        app.handle_event(key(KeyCode::Enter));
+        assert_eq!(
+            app.state.active_toast().unwrap().message,
+            "No running background job to kill"
+        );
     }
 
     #[test]
@@ -402,10 +500,8 @@ mod tests {
         app.state.detail_scroll.content_len = 50;
         app.state.detail_scroll.viewport_height = 10;
         app.layout_map.main_area = Rect::new(40, 2, 60, 20);
-        app.layout_map.main_subtabs = vec![
-            (0, Rect::new(41, 2, 8, 1)),
-            (1, Rect::new(50, 2, 8, 1)),
-        ];
+        app.layout_map.main_subtabs =
+            vec![(0, Rect::new(41, 2, 8, 1)), (1, Rect::new(50, 2, 8, 1))];
 
         // Hover scroll over Main scrolls detail_scroll even while Sidebar is focused!
         assert_eq!(app.state.focus, FocusArea::Sidebar);
@@ -429,7 +525,12 @@ mod tests {
         assert_eq!(app.state.focus, FocusArea::Main);
 
         // Verify ToolScope cycling via direct action
-        reducer::apply_action(&mut app.state, Action::ToolCycleScope, &app.loader, &app.runner);
+        reducer::apply_action(
+            &mut app.state,
+            Action::ToolCycleScope,
+            &app.loader,
+            &app.runner,
+        );
         assert_eq!(app.state.tool_scope, ToolScope::Active);
     }
 
@@ -453,7 +554,10 @@ mod tests {
         }
         app.handle_event(key(KeyCode::Enter));
         assert!(matches!(app.state.overlay, Overlay::None));
-        assert_eq!(app.state.config_subview, crate::action::ConfigSubView::Doctor);
+        assert_eq!(
+            app.state.config_subview,
+            crate::action::ConfigSubView::Doctor
+        );
 
         // EnvSetForm (`3` -> `a` -> type key, Tab, type val, Enter -> Confirm `mise set FOO=bar`)
         app.handle_event(key(KeyCode::Char('3')));
