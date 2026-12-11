@@ -1,0 +1,31 @@
+# Lightweight P0 guard: common direct disk/subprocess I/O is permitted only in
+# explicit adapter/update functions. The render tests also detect indirect calls
+# to these adapters. This is not a complete module dependency/AST policy.
+disallowed-methods = [
+  "std::fs::canonicalize",
+  "std::fs::metadata",
+  "std::fs::symlink_metadata",
+  "std::fs::read",
+  "std::fs::read_to_string",
+  "std::fs::read_dir",
+  "std::fs::write",
+  "std::fs::create_dir",
+  "std::fs::create_dir_all",
+  "std::fs::remove_dir_all",
+  "std::fs::remove_file",
+  "std::fs::File::open",
+  "std::fs::File::create",
+  "std::fs::OpenOptions::open",
+  "std::path::Path::canonicalize",
+  "std::path::Path::metadata",
+  "std::path::Path::symlink_metadata",
+  "std::path::Path::exists",
+  "std::path::Path::try_exists",
+  "std::path::Path::is_file",
+  "std::path::Path::is_dir",
+  "std::path::Path::read_dir",
+  "std::process::Command::new",
+  "std::process::Command::spawn",
+  "std::process::Command::output",
+  "std::process::Command::status",
+]

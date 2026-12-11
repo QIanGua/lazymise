@@ -63,7 +63,7 @@ On wide terminals (`>= 96` columns), `lazymise` renders a 5-panel workbench with
 
 ## Highlights
 
-- **Zero-Blocking Async Loading**: Renders the first frame immediately without blocking on subprocesses; Tier-1 hot domains (`Tasks`, `Tools`, `Env`, `Config`, `Templates`) fan out in parallel while Tier-2 domains (`Registry`, `Outdated`, `Doctor`, `Audit`, `Lock`, `Settings`, `Daemons`, `Deps`) load in the background or on demand with generation-based stale-response cancellation and 0% CPU idle blocking.
+- **Zero-Blocking Async Loading**: Renders the first frame immediately without blocking on subprocesses; Tier-1 hot domains (`Tasks`, `Tools`, `Env`, `Config`, `Templates`) fan out in parallel while Tier-2 domains (`Registry`, `Outdated`, `Doctor`, `Audit`, `Lock`, `Settings`, `Daemons`, `Deps`) load in the background or on demand with generation-based stale-response cancellation and blocking event waits when idle.
 - **`MISE_ENV` Profile Switching (`E`)**: Auto-discovers workspace `mise.<env>.toml` profiles (or accepts comma-separated profiles like `dev,local`), displays an interactive `ENV:[profile]` header badge, and injects `-E <profile>` consistently across all queries and commands.
 - **Instant Registry Search & Install (`2` → `a`)**: Fuzzy-search `mise`'s 1,079+ tool registry in memory, pick a version from asynchronous `mise ls-remote`, choose project or global scope, and confirm the exact `mise use` command before running.
 - **Supply-Chain Security & Lockfiles**: Run OSV.dev CVE audits (`mise audit --json`), upgrade vulnerable tools (`mise upgrade --vulnerable`), inspect `mise lock --dry-run` diffs, and update `mise.lock` with explicit confirmation.
@@ -108,88 +108,89 @@ lazymise --tab jobs               # Start focused on Command Log & Jobs
 
 ## Keybindings
 
-All keybindings are defined in a single registry ([`src/app/keymap.rs`](src/app/keymap.rs)) that drives dispatch, footer hints, `?` Help, `x` Context Menu, and `:` Command Palette.
+Normal-mode keybindings and aliases are defined in a single typed registry ([`src/app/keymap.rs`](src/app/keymap.rs)) that drives dispatch, footer hints, `?` Help, `x` Context Menu, and `:` Command Palette.
 
 ### Global
 
 | Key | Action |
 | --- | --- |
-| `1` – `5` | Switch active panel (`Tasks` / `Tools` / `Env` / `Config & Health` / `Jobs & Log`) |
-| `j` / `k` (or `↓` / `↑`) | Move cursor or scroll detail down / up |
-| `gg` / `G` (or `Home` / `End`) | Jump to top / bottom (`g` opens Generate on Config; `Home` works everywhere) |
-| `Ctrl-d` / `Ctrl-u` (or `PgDn` / `PgUp`) | Scroll half-page down / up |
-| `h` / `l` (or `←` / `→`), `Tab` / `Shift-Tab` | Switch focus between Sidebar, Main detail, and Log drawer (`h`/`l` also fold/unfold Tasks groups) |
-| `[` / `]` | Switch right pane sub-view |
-| `+` / `_` (also `=` / `-`) | Zoom screen in / out (`Normal` ↔ `Half` ↔ `Full`) |
-| `@` | Cycle Command Log & Jobs drawer (`Hidden` → `Compact` → `Expanded`) |
-| `/` | Fuzzy filter current panel (`Enter` apply, `Esc` clear) |
-| `Esc` | Clear active filter or close overlay |
-| `x` | Open context action menu for current selection |
-| `:` or `Ctrl-p` | Open global Command Palette |
-| `E` | Switch active `MISE_ENV` (`-E`) profile |
-| `R` | Reload `mise` state asynchronously |
-| `r` | Re-run last executed task (or selected command in Jobs & Log) |
-| `?` | Open searchable keybindings help (`Enter` executes highlighted action) |
-| `q` / `Ctrl-c` | Quit (`q` prompts if jobs are running; double `Ctrl-c` within 3s force-quits) |
+| `1` / `2` / `3` / `4` / `5` | Switch active panel (`Tasks` / `Tools` / `Env` / `Config & Health` / `Jobs & Log`) <!-- key:FocusPanel(Tasks),FocusPanel(Tools),FocusPanel(Env),FocusPanel(Config),FocusPanel(Jobs) --> |
+| `j` / `k` (or `↓` / `↑`) | Move cursor or scroll detail down / up <!-- key:MoveDown,MoveUp --> |
+| `gg` / `G` (or `Home` / `End`) | Jump to top / bottom (`g` opens Generate on Config; `Home` works everywhere) <!-- key:MoveTop,MoveBottom --> |
+| `Ctrl-d` / `Ctrl-u` (or `PgDn` / `PgUp`) | Scroll half-page down / up <!-- key:HalfPageDown,HalfPageUp --> |
+| `h` / `l` (or `←` / `→`), `Tab` / `Shift-Tab` | Switch focus between Sidebar, Main detail, and Log drawer (`h`/`l` also fold/unfold Tasks groups) <!-- key:FocusLeft,FocusRight,CycleFocusNext,CycleFocusPrev --> |
+| `[` / `]` | Switch right pane sub-view <!-- key:PrevSubView,NextSubView --> |
+| `+` / `_` (also `=` / `-`) | Zoom screen in / out (`Normal` ↔ `Half` ↔ `Full`) <!-- key:ZoomIn,ZoomOut --> |
+| `@` | Cycle Command Log & Jobs drawer (`Hidden` → `Compact` → `Expanded`) <!-- key:ToggleLogPanel --> |
+| `/` | Fuzzy filter current panel (`Enter` apply, `Esc` clear) <!-- key:OpenFilter --> |
+| `Esc` | Clear active filter or close overlay <!-- key:ClearFilter --> |
+| `x` | Open context action menu for current selection <!-- key:OpenContextMenu --> |
+| `:` or `Ctrl-p` | Open global Command Palette <!-- key:OpenCommandPalette --> |
+| `E` | Switch active `MISE_ENV` (`-E`) profile <!-- key:OpenProfileSwitcher --> |
+| `R` | Reload `mise` state asynchronously <!-- key:ReloadAll --> |
+| `r` | Re-run last executed task (or selected command in Jobs & Log) <!-- key:RerunLastTask --> |
+| `?` | Open searchable keybindings help (`Enter` executes highlighted action) <!-- key:OpenHelp --> |
+| `q` / `Ctrl-c` | Quit (`q` prompts if jobs are running; double `Ctrl-c` within 3s force-quits) <!-- key:Quit,ForceQuit --> |
 
 ### Panel `[1]` Tasks
 
 | Key | Action |
 | --- | --- |
-| `Enter` | Run task in background with live ANSI output & top-right status (or fold group; auto-opens args form if required) |
-| `T` | Run task in foreground interactive TTY |
-| `A` | Run task with arguments / `#USAGE` flags form |
-| `f` | Run task with `--force` (bypass `sources`/`outputs` cache) |
-| `w` | Watch task via `mise watch -t <task>` |
-| `Space` or `za` | Fold / unfold task namespace group |
-| `H` | Toggle hidden tasks (`--hidden`) |
-| `M` | Toggle monorepo all subpackage tasks (`--all`) |
-| `v` | Validate tasks (`mise tasks validate`) |
-| `e` | Edit task source file in `$EDITOR` (fallback `$VISUAL`, default `nvim`) |
-| `y` | Copy `mise run <task>` command to clipboard |
-| `F` | Toggle auto-follow tailing in `Output` view |
+| `Enter` / `b` | Run task in background with live ANSI output & top-right status; interactive/raw tasks run in foreground TTY (or fold group; auto-opens args form if required) <!-- key:TaskRunBackground --> |
+| `T` | Run task in foreground interactive TTY <!-- key:TaskRunForeground --> |
+| `A` | Run task with arguments / `#USAGE` flags form <!-- key:TaskRunWithArgs --> |
+| `f` | Run task with `--force` (bypass `sources`/`outputs` cache) <!-- key:TaskRunForce --> |
+| `w` | Watch task via `mise watch -t <task>` <!-- key:TaskWatch --> |
+| `Space` or `za` | Fold / unfold task namespace group <!-- key:TaskToggleFold --> |
+| `H` | Toggle hidden tasks (`--hidden`) <!-- key:TaskToggleHidden --> |
+| `M` | Toggle monorepo all subpackage tasks (`--all`) <!-- key:TaskToggleMonorepoAll --> |
+| `v` | Validate tasks (`mise tasks validate`) <!-- key:TaskValidate --> |
+| `e` | Edit task source file in `$EDITOR` (fallback `$VISUAL`, default `nvim`) <!-- key:TaskEditSource --> |
+| `y` | Copy `mise run <task>` command to clipboard <!-- key:TaskCopyCommand --> |
+| `F` | Toggle auto-follow tailing in `Output` view <!-- key:TaskToggleAutoFollow --> |
+| `K` | Kill selected running background task process group <!-- key:JobKillSelected --> |
 
 ### Panel `[2]` Tools
 
 | Key | Action |
 | --- | --- |
-| `a` | Search `mise` registry and add tool (`mise use`) |
-| `i` | Install configured tools (`mise install`) |
-| `u` | Upgrade selected tool (`mise upgrade <tool>`) |
-| `U` | Upgrade all outdated tools (`mise upgrade`) |
-| `V` | Upgrade vulnerable tools (`mise upgrade --vulnerable`) |
-| `d` | Uninstall selected inactive/old version (`mise uninstall <tool>@<ver>`) or remove active tool from config (`mise unuse <tool>`) |
-| `p` | Prune unused tool versions (`mise prune`) |
-| `L` | Preview `mise lock --dry-run` (apply `mise lock` via `x` menu) |
-| `A` | Run OSV.dev security audit (`mise audit --json`) |
-| `O` | Refresh outdated tools check (`mise outdated --json`) |
-| `f` | Cycle tool scope (`All` / `Active` / `Project` / `Missing` / `Prunable`) |
-| `o` | Open tool homepage or release URL in browser |
-| `e` | Edit source `mise.toml` for selected tool |
+| `a` | Search `mise` registry and add tool (`mise use`) <!-- key:ToolOpenRegistry --> |
+| `i` | Install configured tools (`mise install`) <!-- key:ToolInstallAll --> |
+| `u` | Upgrade selected tool (`mise upgrade <tool>`) <!-- key:ToolUpgradeSelected --> |
+| `U` | Upgrade all outdated tools (`mise upgrade`) <!-- key:ToolUpgradeAll --> |
+| `V` | Upgrade vulnerable tools (`mise upgrade --vulnerable`) <!-- key:ToolUpgradeVulnerable --> |
+| `d` | Uninstall selected inactive/old version (`mise uninstall <tool>@<ver>`) or remove active tool from config (`mise unuse <tool>`) <!-- key:ToolRemoveSelected --> |
+| `p` | Prune unused tool versions (`mise prune`) <!-- key:ToolPrune --> |
+| `L` | Preview `mise lock --dry-run` (apply `mise lock` via `x` menu) <!-- key:ToolLockPreview --> |
+| `A` | Run OSV.dev security audit (`mise audit --json`) <!-- key:ToolRunAudit --> |
+| `O` | Refresh outdated tools check (`mise outdated --json`) <!-- key:ToolRefreshOutdated --> |
+| `f` | Cycle tool scope (`All` / `Active` / `Project` / `Missing` / `Prunable`) <!-- key:ToolCycleScope --> |
+| `o` | Open tool homepage or release URL in browser <!-- key:ToolOpenUrl --> |
+| `e` | Edit source `mise.toml` for selected tool <!-- key:ToolEditSource --> |
 
 ### Panel `[3]` Env
 
 | Key | Action |
 | --- | --- |
-| `a` | Add new environment variable (`mise set`) |
-| `e` | Edit selected environment variable (`mise set`) |
-| `d` | Unset selected environment variable (`mise unset`) |
-| `S` | Toggle reveal secret value (auto-re-masks in 30s) |
-| `y` | Copy environment variable value to clipboard |
-| `Y` | Copy `KEY=VALUE` pair to clipboard |
-| `f` | Cycle env source filter (`All` / `Project` / `Local` / `Global` / `Tool` / `Redacted`) |
+| `a` | Add new environment variable (`mise set`) <!-- key:EnvAddNew --> |
+| `e` | Edit selected environment variable (`mise set`) <!-- key:EnvAddOrEdit --> |
+| `d` | Unset selected environment variable (`mise unset`) <!-- key:EnvUnset --> |
+| `S` | Toggle reveal secret value (auto-re-masks in 30s) <!-- key:EnvToggleReveal --> |
+| `y` | Copy environment variable value to clipboard <!-- key:EnvCopyValue --> |
+| `Y` | Copy `KEY=VALUE` pair to clipboard <!-- key:EnvCopyPair --> |
+| `f` | Cycle env source filter (`All` / `Project` / `Local` / `Global` / `Tool` / `Redacted`) <!-- key:EnvCycleFilter --> |
 
 ### Panel `[4]` Config & Health
 
 | Key | Action |
 | --- | --- |
-| `Enter` / `e` | Edit selected config file in `$EDITOR` |
-| `t` | Trust / untrust selected config (`mise trust` / `--untrust`) |
-| `F` | Format `mise.toml` (`mise fmt`) |
-| `D` | Refresh `mise doctor --json` diagnostics |
-| `g` | Open Generate & Scaffold menu (`mise generate` + custom templates) |
-| `s` | Start / stop selected daemon (in `Daemons & Deps` sub-view) |
-| `S` | Sync project dependencies (`mise deps`) |
+| `Enter` / `e` | Edit selected config file in `$EDITOR` <!-- key:ConfigEditSelected --> |
+| `t` | Trust / untrust selected config (`mise trust` / `--untrust`) <!-- key:ConfigToggleTrust --> |
+| `F` | Format `mise.toml` (`mise fmt`) <!-- key:ConfigFormat --> |
+| `D` | Refresh `mise doctor --json` diagnostics <!-- key:ConfigRefreshDoctor --> |
+| `g` | Open Generate & Scaffold menu (`mise generate` + custom templates) <!-- key:ConfigOpenGenerate --> |
+| `s` | Start / stop selected daemon (in `Daemons & Deps` sub-view) <!-- key:DaemonToggleSelected --> |
+| `S` | Sync project dependencies (`mise deps`) <!-- key:DepsSync --> |
 
 *(Additional doctor & service actions such as `mise reshim`, `mise doctor project`, and daemon restart are available in the `x` Context Menu.)*
 
@@ -197,23 +198,25 @@ All keybindings are defined in a single registry ([`src/app/keymap.rs`](src/app/
 
 | Key | Action |
 | --- | --- |
-| `Enter` | Inspect selected job output in main pane |
-| `K` | Kill running background job process group |
-| `r` | Re-run selected command in background |
-| `y` | Copy exact CLI command to clipboard |
-| `c` | Clear completed entries from Command Log |
-| `i` | Toggle showing internal read/refresh `mise` commands |
-| `F` | Toggle auto-follow tailing in job output |
+| `Enter` | Inspect selected job output in main pane <!-- key:JobInspect --> |
+| `K` | Kill running background job process group <!-- key:JobKillSelected --> |
+| `r` | Re-run selected command in background <!-- key:JobRerunSelected --> |
+| `y` | Copy exact CLI command to clipboard <!-- key:JobCopyCommand --> |
+| `c` | Clear completed entries from Command Log <!-- key:JobClearFinished --> |
+| `i` | Toggle showing internal read/refresh `mise` commands <!-- key:ToggleInternalCommands --> |
+| `F` | Toggle auto-follow tailing in job output <!-- key:JobToggleAutoFollow --> |
 
 ## Development
 
-All repeatable workflows are exposed via [`mise.toml`](mise.toml):
+All repeatable workflows are exposed via [`mise.toml`](mise.toml). Development checks use the pinned Rust toolchain and Python 3 (standard library only):
 
 ```bash
 mise tasks        # List all project tasks
-mise run dev      # Run lazymise in debug mode (cargo run)
-mise run check    # Run workspace hygiene (including EN/ZH README sync check) + tests + clippy (-D warnings)
+mise run dev      # Run lazymise in debug mode (cargo run --locked)
+mise run check    # Full local/CI gate: tidy, formatting, tests, clippy, release build, size and PTY smoke
 mise run install  # Build release binary and install to ~/.cargo/bin
 ```
+
+CI runs the same gate on macOS arm64 and Linux x86_64. Release size budgets live in [`.mise/release-budgets.json`](.mise/release-budgets.json); an uncalibrated target prints its measured bytes and fails closed. Configure the two required merge checks on `main`: `check (aarch64-apple-darwin)` and `check (x86_64-unknown-linux-gnu)`.
 
 For interface conventions, color degradation, layout rules, guardrails, and concurrency architecture, see [`docs/design.md`](docs/design.md).

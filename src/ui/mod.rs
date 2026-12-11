@@ -756,7 +756,9 @@ mod tests {
         let backend = TestBackend::new(width, height);
         let mut terminal = Terminal::new(backend).unwrap();
         let mut layout = LayoutMap::default();
-        terminal.draw(|f| render(f, state, &mut layout)).unwrap();
+        crate::render_contract::assert_no_io(|| {
+            terminal.draw(|f| render(f, state, &mut layout)).unwrap();
+        });
         let buf = terminal.backend().buffer();
         let mut text = String::new();
         for y in 0..height {

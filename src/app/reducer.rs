@@ -1867,7 +1867,10 @@ fn copy_and_toast(state: &mut AppState, text: &str, label: &str, is_secret: bool
     }
 }
 
+#[allow(clippy::disallowed_methods)] // explicit I/O boundary
 fn open_url(url: &str) -> anyhow::Result<()> {
+    #[cfg(test)]
+    crate::render_contract::record_io();
     let program = if cfg!(target_os = "macos") {
         "open"
     } else {

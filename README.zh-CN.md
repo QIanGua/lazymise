@@ -63,7 +63,7 @@
 
 ## 核心特性
 
-- **零阻塞异步加载**：首帧立即渲染，不因外部子进程阻塞；高频核心域（`Tasks`、`Tools`、`Env`、`Config`、`Templates`）并行拉取，次级域（`Registry`、`Outdated`、`Doctor`、`Audit`、`Lock`、`Settings`、`Daemons`、`Deps`）后台或按需加载，配合基于 generation 的过期响应丢弃机制，空闲时 0% CPU 占用。
+- **零阻塞异步加载**：首帧立即渲染，不因外部子进程阻塞；高频核心域（`Tasks`、`Tools`、`Env`、`Config`、`Templates`）并行拉取，次级域（`Registry`、`Outdated`、`Doctor`、`Audit`、`Lock`、`Settings`、`Daemons`、`Deps`）后台或按需加载，配合基于 generation 的过期响应丢弃机制，空闲时阻塞等待事件。
 - **`MISE_ENV` 配置档切换（`E`）**：自动发现工作区中的 `mise.<env>.toml` 配置档（支持逗号组合如 `dev,local`），顶部实时展示 `ENV:[profile]` 徽章，并在所有查询与执行命令中一致注入 `-E <profile>`。
 - **内置工具注册表搜索与安装（`2` → `a`）**：在内存中模糊搜索 `mise` 1,079+ 官方工具，异步加载 `mise ls-remote` 版本列表，选择项目或全局作用域并在确认精确 `mise use` 命令后执行。
 - **供应链安全与锁文件治理**：集成 OSV.dev 漏洞审计（`mise audit --json`）、一键升级受影响工具（`mise upgrade --vulnerable`）、预览 `mise lock --dry-run` 差异并在确认后更新 `mise.lock`。
@@ -108,88 +108,89 @@ lazymise --tab jobs               # 启动后聚焦 Command Log & Jobs
 
 ## 快捷键说明
 
-所有快捷键均定义在单一注册表（[`src/app/keymap.rs`](src/app/keymap.rs)）中，统一驱动事件分发、动态底部提示、`?` 帮助、`x` 上下文菜单与 `:` 命令面板。
+普通模式的快捷键及别名均定义在单一 typed 注册表（[`src/app/keymap.rs`](src/app/keymap.rs)）中，统一驱动事件分发、动态底部提示、`?` 帮助、`x` 上下文菜单与 `:` 命令面板。
 
 ### 全局快捷键
 
 | 快捷键 | 操作 |
 | --- | --- |
-| `1` – `5` | 切换活动面板（`Tasks` / `Tools` / `Env` / `Config & Health` / `Jobs & Log`） |
-| `j` / `k`（或 `↓` / `↑`） | 移动光标或上下滚动详情区 |
-| `gg` / `G`（或 `Home` / `End`） | 跳到顶部 / 底部（Config 面板下 `g` 打开脚手架生成；`Home` 全局可用） |
-| `Ctrl-d` / `Ctrl-u`（或 `PgDn` / `PgUp`） | 向下 / 向上翻半页 |
-| `h` / `l`（或 `←` / `→`）、`Tab` / `Shift-Tab` | 在边栏、主详情区与底部日志抽屉间切换焦点（Tasks 中 `h`/`l` 亦可折叠/展开分组） |
-| `[` / `]` | 切换右侧详情区子视图 |
-| `+` / `_`（亦支持 `=` / `-`） | 放大 / 缩小当前视图（`Normal` ↔ `Half` ↔ `Full`） |
-| `@` | 循环切换底部日志抽屉状态（`Hidden` → `Compact` → `Expanded`） |
-| `/` | 对当前面板进行模糊筛选（`Enter` 应用，`Esc` 清除） |
-| `Esc` | 清除当前筛选或关闭弹窗 |
-| `x` | 打开当前选中项的上下文操作菜单 |
-| `:` 或 `Ctrl-p` | 打开全局命令面板 |
-| `E` | 切换当前 `MISE_ENV`（`-E`）配置档 |
-| `R` | 异步刷新全部 `mise` 状态 |
-| `r` | 重新运行上次任务（或在 Jobs 面板中重跑选中命令） |
-| `?` | 打开可搜索的快捷键帮助（按 `Enter` 直接执行高亮操作） |
-| `q` / `Ctrl-c` | 退出（有后台作业运行时 `q` 会二次确认；3 秒内连按两次 `Ctrl-c` 强制退出） |
+| `1` / `2` / `3` / `4` / `5` | 切换活动面板（`Tasks` / `Tools` / `Env` / `Config & Health` / `Jobs & Log`） <!-- key:FocusPanel(Tasks),FocusPanel(Tools),FocusPanel(Env),FocusPanel(Config),FocusPanel(Jobs) --> |
+| `j` / `k`（或 `↓` / `↑`） | 移动光标或上下滚动详情区 <!-- key:MoveDown,MoveUp --> |
+| `gg` / `G`（或 `Home` / `End`） | 跳到顶部 / 底部（Config 面板下 `g` 打开脚手架生成；`Home` 全局可用） <!-- key:MoveTop,MoveBottom --> |
+| `Ctrl-d` / `Ctrl-u`（或 `PgDn` / `PgUp`） | 向下 / 向上翻半页 <!-- key:HalfPageDown,HalfPageUp --> |
+| `h` / `l`（或 `←` / `→`）、`Tab` / `Shift-Tab` | 在边栏、主详情区与底部日志抽屉间切换焦点（Tasks 中 `h`/`l` 亦可折叠/展开分组） <!-- key:FocusLeft,FocusRight,CycleFocusNext,CycleFocusPrev --> |
+| `[` / `]` | 切换右侧详情区子视图 <!-- key:PrevSubView,NextSubView --> |
+| `+` / `_`（亦支持 `=` / `-`） | 放大 / 缩小当前视图（`Normal` ↔ `Half` ↔ `Full`） <!-- key:ZoomIn,ZoomOut --> |
+| `@` | 循环切换底部日志抽屉状态（`Hidden` → `Compact` → `Expanded`） <!-- key:ToggleLogPanel --> |
+| `/` | 对当前面板进行模糊筛选（`Enter` 应用，`Esc` 清除） <!-- key:OpenFilter --> |
+| `Esc` | 清除当前筛选或关闭弹窗 <!-- key:ClearFilter --> |
+| `x` | 打开当前选中项的上下文操作菜单 <!-- key:OpenContextMenu --> |
+| `:` 或 `Ctrl-p` | 打开全局命令面板 <!-- key:OpenCommandPalette --> |
+| `E` | 切换当前 `MISE_ENV`（`-E`）配置档 <!-- key:OpenProfileSwitcher --> |
+| `R` | 异步刷新全部 `mise` 状态 <!-- key:ReloadAll --> |
+| `r` | 重新运行上次任务（或在 Jobs 面板中重跑选中命令） <!-- key:RerunLastTask --> |
+| `?` | 打开可搜索的快捷键帮助（按 `Enter` 直接执行高亮操作） <!-- key:OpenHelp --> |
+| `q` / `Ctrl-c` | 退出（有后台作业运行时 `q` 会二次确认；3 秒内连按两次 `Ctrl-c` 强制退出） <!-- key:Quit,ForceQuit --> |
 
 ### 面板 `[1]` Tasks
 
 | 快捷键 | 操作 |
 | --- | --- |
-| `Enter` | 后台运行任务并实时查看 ANSI 输出与右上角状态（或在分组头上折叠/展开；存在必填参数时自动弹出表单） |
-| `T` | 在前台交互式 TTY 中运行任务 |
-| `A` | 带参数 / `#USAGE` 标志表单运行任务 |
-| `f` | 使用 `--force` 运行任务（跳过 `sources`/`outputs` 缓存） |
-| `w` | 通过 `mise watch -t <task>` 监听重跑 |
-| `Space` 或 `za` | 折叠 / 展开任务命名空间分组 |
-| `H` | 切换显示隐藏任务（`--hidden`） |
-| `M` | 切换显示 Monorepo 全部子包任务（`--all`） |
-| `v` | 校验任务定义（`mise tasks validate`） |
-| `e` | 在 `$EDITOR`（回退 `$VISUAL`，默认 `nvim`）中编辑任务源文件 |
-| `y` | 复制 `mise run <task>` 命令到剪贴板 |
-| `F` | 在 `Output` 视图切换自动滚底跟踪 |
+| `Enter` / `b` | 后台运行任务并实时查看 ANSI 输出与右上角状态；interactive/raw 任务在前台 TTY 运行（分组头折叠/展开；存在必填参数时自动弹出表单） <!-- key:TaskRunBackground --> |
+| `T` | 在前台交互式 TTY 中运行任务 <!-- key:TaskRunForeground --> |
+| `A` | 带参数 / `#USAGE` 标志表单运行任务 <!-- key:TaskRunWithArgs --> |
+| `f` | 使用 `--force` 运行任务（跳过 `sources`/`outputs` 缓存） <!-- key:TaskRunForce --> |
+| `w` | 通过 `mise watch -t <task>` 监听重跑 <!-- key:TaskWatch --> |
+| `Space` 或 `za` | 折叠 / 展开任务命名空间分组 <!-- key:TaskToggleFold --> |
+| `H` | 切换显示隐藏任务（`--hidden`） <!-- key:TaskToggleHidden --> |
+| `M` | 切换显示 Monorepo 全部子包任务（`--all`） <!-- key:TaskToggleMonorepoAll --> |
+| `v` | 校验任务定义（`mise tasks validate`） <!-- key:TaskValidate --> |
+| `e` | 在 `$EDITOR`（回退 `$VISUAL`，默认 `nvim`）中编辑任务源文件 <!-- key:TaskEditSource --> |
+| `y` | 复制 `mise run <task>` 命令到剪贴板 <!-- key:TaskCopyCommand --> |
+| `F` | 在 `Output` 视图切换自动滚底跟踪 <!-- key:TaskToggleAutoFollow --> |
+| `K` | 终止选中后台任务的进程组 <!-- key:JobKillSelected --> |
 
 ### 面板 `[2]` Tools
 
 | 快捷键 | 操作 |
 | --- | --- |
-| `a` | 搜索 `mise` 注册表并添加工具（`mise use`） |
-| `i` | 安装已配置工具（`mise install`） |
-| `u` | 升级选中工具（`mise upgrade <tool>`） |
-| `U` | 升级全部可更新工具（`mise upgrade`） |
-| `V` | 升级存在漏洞的工具（`mise upgrade --vulnerable`） |
-| `d` | 卸载选中的非激活/旧版本（`mise uninstall <tool>@<ver>`），或从配置移除活跃工具（`mise unuse <tool>`） |
-| `p` | 清理未使用的旧版本（`mise prune`） |
-| `L` | 预览 `mise lock --dry-run`（通过 `x` 菜单应用 `mise lock`） |
-| `A` | 运行 OSV.dev 安全审计（`mise audit --json`） |
-| `O` | 刷新可升级工具检查（`mise outdated --json`） |
-| `f` | 循环切换工具范围（`All` / `Active` / `Project` / `Missing` / `Prunable`） |
-| `o` | 在浏览器中打开工具主页或发布页链接 |
-| `e` | 编辑选中工具来源的 `mise.toml` |
+| `a` | 搜索 `mise` 注册表并添加工具（`mise use`） <!-- key:ToolOpenRegistry --> |
+| `i` | 安装已配置工具（`mise install`） <!-- key:ToolInstallAll --> |
+| `u` | 升级选中工具（`mise upgrade <tool>`） <!-- key:ToolUpgradeSelected --> |
+| `U` | 升级全部可更新工具（`mise upgrade`） <!-- key:ToolUpgradeAll --> |
+| `V` | 升级存在漏洞的工具（`mise upgrade --vulnerable`） <!-- key:ToolUpgradeVulnerable --> |
+| `d` | 卸载选中的非激活/旧版本（`mise uninstall <tool>@<ver>`），或从配置移除活跃工具（`mise unuse <tool>`） <!-- key:ToolRemoveSelected --> |
+| `p` | 清理未使用的旧版本（`mise prune`） <!-- key:ToolPrune --> |
+| `L` | 预览 `mise lock --dry-run`（通过 `x` 菜单应用 `mise lock`） <!-- key:ToolLockPreview --> |
+| `A` | 运行 OSV.dev 安全审计（`mise audit --json`） <!-- key:ToolRunAudit --> |
+| `O` | 刷新可升级工具检查（`mise outdated --json`） <!-- key:ToolRefreshOutdated --> |
+| `f` | 循环切换工具范围（`All` / `Active` / `Project` / `Missing` / `Prunable`） <!-- key:ToolCycleScope --> |
+| `o` | 在浏览器中打开工具主页或发布页链接 <!-- key:ToolOpenUrl --> |
+| `e` | 编辑选中工具来源的 `mise.toml` <!-- key:ToolEditSource --> |
 
 ### 面板 `[3]` Env
 
 | 快捷键 | 操作 |
 | --- | --- |
-| `a` | 新增环境变量（`mise set`） |
-| `e` | 编辑选中环境变量（`mise set`） |
-| `d` | 移除选中环境变量（`mise unset`） |
-| `S` | 切换明文显示敏感值（30 秒后自动重新脱敏） |
-| `y` | 复制环境变量值到剪贴板 |
-| `Y` | 复制 `KEY=VALUE` 键值对到剪贴板 |
-| `f` | 循环切换来源筛选（`All` / `Project` / `Local` / `Global` / `Tool` / `Redacted`） |
+| `a` | 新增环境变量（`mise set`） <!-- key:EnvAddNew --> |
+| `e` | 编辑选中环境变量（`mise set`） <!-- key:EnvAddOrEdit --> |
+| `d` | 移除选中环境变量（`mise unset`） <!-- key:EnvUnset --> |
+| `S` | 切换明文显示敏感值（30 秒后自动重新脱敏） <!-- key:EnvToggleReveal --> |
+| `y` | 复制环境变量值到剪贴板 <!-- key:EnvCopyValue --> |
+| `Y` | 复制 `KEY=VALUE` 键值对到剪贴板 <!-- key:EnvCopyPair --> |
+| `f` | 循环切换来源筛选（`All` / `Project` / `Local` / `Global` / `Tool` / `Redacted`） <!-- key:EnvCycleFilter --> |
 
 ### 面板 `[4]` Config & Health
 
 | 快捷键 | 操作 |
 | --- | --- |
-| `Enter` / `e` | 在 `$EDITOR` 中编辑选中配置文件 |
-| `t` | 信任 / 取消信任选中配置（`mise trust` / `--untrust`） |
-| `F` | 格式化 `mise.toml`（`mise fmt`） |
-| `D` | 刷新 `mise doctor --json` 诊断结果 |
-| `g` | 打开脚手架生成菜单（`mise generate` + 自定义模板） |
-| `s` | 启动 / 停止选中守护进程（位于 `Daemons & Deps` 子视图） |
-| `S` | 同步项目依赖（`mise deps`） |
+| `Enter` / `e` | 在 `$EDITOR` 中编辑选中配置文件 <!-- key:ConfigEditSelected --> |
+| `t` | 信任 / 取消信任选中配置（`mise trust` / `--untrust`） <!-- key:ConfigToggleTrust --> |
+| `F` | 格式化 `mise.toml`（`mise fmt`） <!-- key:ConfigFormat --> |
+| `D` | 刷新 `mise doctor --json` 诊断结果 <!-- key:ConfigRefreshDoctor --> |
+| `g` | 打开脚手架生成菜单（`mise generate` + 自定义模板） <!-- key:ConfigOpenGenerate --> |
+| `s` | 启动 / 停止选中守护进程（位于 `Daemons & Deps` 子视图） <!-- key:DaemonToggleSelected --> |
+| `S` | 同步项目依赖（`mise deps`） <!-- key:DepsSync --> |
 
 *（更多诊断与服务操作，如 `mise reshim`、`mise doctor project` 与守护进程重启，可在 `x` 上下文菜单中直接触发。）*
 
@@ -197,23 +198,25 @@ lazymise --tab jobs               # 启动后聚焦 Command Log & Jobs
 
 | 快捷键 | 操作 |
 | --- | --- |
-| `Enter` | 在主详情区查看选中作业的完整输出 |
-| `K` | 终止运行中的后台作业进程组 |
-| `r` | 在后台重新运行选中命令 |
-| `y` | 复制精确 CLI 命令到剪贴板 |
-| `c` | 清空已完成的命令日志条目 |
-| `i` | 切换显示内部只读/刷新类 `mise` 命令 |
-| `F` | 切换作业输出的自动滚底跟踪 |
+| `Enter` | 在主详情区查看选中作业的完整输出 <!-- key:JobInspect --> |
+| `K` | 终止运行中的后台作业进程组 <!-- key:JobKillSelected --> |
+| `r` | 在后台重新运行选中命令 <!-- key:JobRerunSelected --> |
+| `y` | 复制精确 CLI 命令到剪贴板 <!-- key:JobCopyCommand --> |
+| `c` | 清空已完成的命令日志条目 <!-- key:JobClearFinished --> |
+| `i` | 切换显示内部只读/刷新类 `mise` 命令 <!-- key:ToggleInternalCommands --> |
+| `F` | 切换作业输出的自动滚底跟踪 <!-- key:JobToggleAutoFollow --> |
 
 ## 开发与校验
 
-所有可复用工作流均通过 [`mise.toml`](mise.toml) 暴露：
+所有可复用工作流均通过 [`mise.toml`](mise.toml) 暴露。开发校验使用固定版本的 Rust 工具链和 Python 3（仅标准库）：
 
 ```bash
 mise tasks        # 查看项目全部任务
-mise run dev      # 调试模式运行 lazymise（cargo run）
-mise run check    # 运行工作区规范检查（含中英文 README 同步校验）+ 测试 + clippy（-D warnings）
+mise run dev      # 调试模式运行 lazymise（cargo run --locked）
+mise run check    # 本地/CI 总门禁：规范、格式、测试、clippy、release 构建、体积和 PTY smoke
 mise run install  # 编译 release 版本并安装到 ~/.cargo/bin
 ```
+
+CI 在 macOS arm64 和 Linux x86_64 上运行同一总门禁。Release 体积预算位于 [`.mise/release-budgets.json`](.mise/release-budgets.json)；未标定的目标平台输出实测字节数并判红。在 `main` 分支保护中配置两项必需检查： `check (aarch64-apple-darwin)` 和 `check (x86_64-unknown-linux-gnu)`。
 
 更多关于界面约定、色彩降级、布局规则、安全护栏与并发架构的详细设计，请参考 [`docs/design.md`](docs/design.md)。

@@ -104,7 +104,7 @@ Implementation: [`src/app/keymap.rs`](../src/app/keymap.rs), [`src/app/reducer.r
 
 ### Unified Keymap & Overlays
 
-- `keymap::all_bindings()` is the single source of truth for key resolution, contextual footer hints, searchable/executable `?` Help, contextual `x` Action Menu, and `:` / `Ctrl-p` Command Palette (with weighted fuzzy ranking across label, command preview, and description). Unit tests assert zero key conflicts within any panel scope.
+- `keymap::all_bindings()` is the single source of truth for key resolution, contextual footer hints, searchable/executable `?` Help, contextual `x` Action Menu, and `:` / `Ctrl-p` Command Palette (with weighted fuzzy ranking across label, command preview, and description). Typed aliases and chords drive dispatch, and unit tests enumerate reachable sequences in every panel/focus and reject conflicts. Overlay text editing retains its own input rules.
 - Ten modal overlays (`Help`, `Filter`, `ContextMenu`, `CommandPalette`, `ProfileSwitcher`, `Confirm`, `TaskArgsForm`, `RegistryPicker`, `EnvSetForm`, `GenerateMenu`) share a Unicode-safe `TextInput` supporting cursor navigation, `Ctrl-w` word delete, and `Ctrl-u` clear.
 
 ### Command Preview & Confirmation Guardrails
@@ -122,7 +122,7 @@ Every mutating or high-impact operation displays an explicit `Confirm` modal sho
 
 ### Process Isolation & Terminal Integrity
 
-- **Background jobs (`src/runner/jobs.rs`)**: Tracked by monotonic `JobId(u64)` so concurrent runs never interleave. On Unix, each job starts in its own process group (`process_group(0)`); killing (`K`) sends `SIGTERM` to `-pgid`, escalating to `SIGKILL` after a 400ms grace period. `BackgroundRunner::drop` reaps all remaining jobs automatically.
+- **Background jobs (`src/runner/jobs.rs`)**: Tracked by monotonic `JobId(u64)` so concurrent runs never interleave. On Unix, each job starts in its own session and process group (`setsid()`); killing (`K`) sends `SIGTERM` to `-pgid`, escalating to `SIGKILL` after a 400ms grace period. `BackgroundRunner::drop` reaps all remaining jobs automatically.
 - **Quit guard**: Pressing `q` with active background jobs opens a confirmation modal; double `Ctrl-c` within 3 seconds (`FORCE_QUIT_WINDOW`) terminates all jobs and exits cleanly.
 - **Foreground TTY handoff (`src/runner/foreground.rs`, `src/main.rs`)**: Before suspending the TUI for interactive tasks, `mise watch`, or `$EDITOR`, the crossterm input thread is paused via `Mutex + Condvar` (eliminating stdin races), `$EDITOR` is parsed via POSIX `split_shell_words` (supporting `EDITOR="code --wait"`), and a `TerminalGuard` RAII + panic hook guarantee raw mode, mouse capture, and alternate screen are always restored.
 - **ANSI & Byte-Safe Output (`src/runner/ansi.rs`)**: Reads raw bytes with UTF-8 lossy decoding, supports `\r` progress-bar line overwrite, caps each job buffer at 4,000 lines, and renders 16/256/TrueColor ANSI SGR sequences with zero external dependencies.
@@ -151,7 +151,7 @@ BackgroundRunner (Job Started/Output/Exit)    ──┘              │
   - **Tier-2 Background Warmup & On-Demand Lazy Fetches** (`SLOW_TIMEOUT = 20s`): Background warmup for `Registry`, `Outdated`, and `Doctor`; on-demand fetches for `Audit`, `LockDryRun`, `TaskInfo`, `TaskDeps`, `TaskHistory`, `ToolDetail`, `ToolVersions` (`ls-remote`), `ConfigExplain`, `Settings`, `Daemons`, and `Deps`.
 - **Generation Cancellation & Subprocess Timeouts**: Every full reload or `MISE_ENV` switch increments `generation: u64`; stale worker responses are discarded before mutating state. Every subprocess runs in its own Unix process group with concurrent stdout/stderr draining and strict timeout termination.
 - **Non-Zero JSON Resilience**: `MiseClient::run_json_allowing_nonzero` parses valid JSON from `mise doctor --json` and `mise audit --json` even when findings cause exit code `1`.
-- **Zero-I/O Render & 0% Idle CPU**: File scripts and config previews are preloaded into `ScriptCache` during selection/reducer transitions — `ui::render` performs zero disk or subprocess I/O. The main loop uses `rx.recv()` (0% CPU) when idle and switches to a 100ms tick only while spinners, toasts, or secret-reveal timers are active.
+- **Zero-I/O Render & Blocking Idle Event Loop**: File scripts and config previews are preloaded into `ScriptCache`, and path-derived config stats/diagnostics are cached during updates. `ui::render` consumes these in-memory snapshots; Clippy and instrumented render tests guard common I/O boundaries. The main loop uses `rx.recv()` when idle and switches to a 100ms tick only while spinners, toasts, or secret-reveal timers are active.
 - **Transparent Command Log**: A 200-entry ring buffer (`CommandLog`) records both `User` and `Internal` `mise` invocations with timestamps, durations, exit codes, and summaries so users always see and can learn/copy the exact CLI commands behind every UI action.
 
 ---

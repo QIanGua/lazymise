@@ -149,7 +149,10 @@ pub fn discover_templates() -> Vec<WorkspaceTemplate> {
 }
 
 /// Discover custom workspace templates inside an explicit directory.
+#[allow(clippy::disallowed_methods)] // explicit I/O boundary
 pub fn discover_templates_in(base: &Path) -> Vec<WorkspaceTemplate> {
+    #[cfg(test)]
+    crate::render_contract::record_io();
     let Ok(entries) = fs::read_dir(base) else {
         return Vec::new();
     };
@@ -184,7 +187,10 @@ pub fn discover_templates_in(base: &Path) -> Vec<WorkspaceTemplate> {
     templates
 }
 
+#[allow(clippy::disallowed_methods)] // explicit I/O boundary
 fn read_preview_bounded(path: &Path) -> Option<String> {
+    #[cfg(test)]
+    crate::render_contract::record_io();
     let file = File::open(path).ok()?;
     let mut buf = Vec::new();
     file.take(TEMPLATE_PREVIEW_MAX_BYTES as u64)
@@ -193,7 +199,10 @@ fn read_preview_bounded(path: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
+#[allow(clippy::disallowed_methods)] // explicit I/O boundary
 fn collect_rel_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
+    #[cfg(test)]
+    crate::render_contract::record_io();
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -212,6 +221,7 @@ fn collect_rel_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)] // isolated filesystem fixtures
 mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 

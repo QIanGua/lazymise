@@ -105,6 +105,7 @@ impl BackgroundRunner {
     }
 
     /// Spawn a command bound to a pre-allocated `JobId`.
+    #[allow(clippy::disallowed_methods)] // explicit I/O boundary
     pub fn spawn_command_with_id(
         &self,
         job_id: JobId,
@@ -113,6 +114,8 @@ impl BackgroundRunner {
         args: Vec<String>,
         envs: Vec<(String, String)>,
     ) {
+        #[cfg(test)]
+        crate::render_contract::record_io();
         let killed = Arc::new(AtomicBool::new(false));
         if let Ok(mut map) = self.active_jobs.lock() {
             map.insert(
@@ -145,7 +148,6 @@ impl BackgroundRunner {
             let mut cmd = Command::new(&program);
             cmd.args(&args)
                 .current_dir(&workdir)
-                .env("LAZYMISE_NESTED", "1")
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -153,6 +155,9 @@ impl BackgroundRunner {
             for (k, v) in envs {
                 cmd.env(k, v);
             }
+
+            // Keep the marker authoritative even if a caller supplies an env override.
+            cmd.env("LAZYMISE_NESTED", "1");
 
             #[cfg(unix)]
             // Create a new session via `setsid()` so the child both becomes its own process-group
@@ -693,6 +698,40 @@ mod tests {
             .map(|l| l.text.as_str())
             .collect();
         assert_eq!(lines, vec!["100%", "line-crlf", "final"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_marker_cannot_be_overridden_by_extra_env() {
+        let (tx, rx) = mpsc::channel();
+        let runner = BackgroundRunner::new(tx);
+        let id = runner.spawn_command(
+            std::env::temp_dir(),
+            "sh".into(),
+            vec![
+                "-c".into(),
+                "test \"$LAZYMISE_NESTED\" = 1 && printf nested-ok".into(),
+            ],
+            vec![("LAZYMISE_NESTED".into(), "0".into())],
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut marker_seen = false;
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(AppEvent::Runner(RunnerEvent::Output { job_id, line, .. })) if job_id == id => {
+                    marker_seen |= line.text == "nested-ok";
+                }
+                Ok(AppEvent::Runner(RunnerEvent::Finished {
+                    job_id, exit_code, ..
+                })) if job_id == id => {
+                    assert_eq!(exit_code, 0);
+                    assert!(marker_seen);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        panic!("child did not finish");
     }
 
     #[cfg(unix)]

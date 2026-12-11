@@ -262,7 +262,10 @@ impl EnvViewModel {
 
 /// Split `mise env --paths` or fallback `PATH` env string using `std::env::split_paths`
 /// and annotate existence, directory status, and duplicate entries.
+#[allow(clippy::disallowed_methods)] // explicit I/O boundary
 pub fn build_path_entries(raw_paths: &[String], fallback_path_env: Option<&str>) -> Vec<PathEntry> {
+    #[cfg(test)]
+    crate::render_contract::record_io();
     let mut candidate_paths: Vec<PathBuf> = Vec::new();
 
     if !raw_paths.is_empty() {
@@ -346,6 +349,7 @@ fn normalize_macos_private(path: &Path) -> std::borrow::Cow<'_, Path> {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)] // isolated filesystem fixtures
 mod tests {
     use std::collections::BTreeMap;
     use std::fs;

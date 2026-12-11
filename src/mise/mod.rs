@@ -666,12 +666,15 @@ impl MiseClient {
 
 /// Spawn an external command with concurrent stdout/stderr draining and strict timeout enforcement.
 /// On Unix, places the child into its own process group so timeout kills the entire subtree cleanly.
+#[allow(clippy::disallowed_methods)] // explicit I/O boundary
 pub fn run_command_with_timeout(
     program: &str,
     args: &[String],
     workdir: &Path,
     timeout: Duration,
 ) -> Result<MiseExecOutput> {
+    #[cfg(test)]
+    crate::render_contract::record_io();
     let command_display = if args.is_empty() {
         program.to_string()
     } else {
@@ -779,7 +782,10 @@ pub fn discover_profiles_in(dir: &Path) -> Vec<String> {
     profiles.into_iter().collect()
 }
 
+#[allow(clippy::disallowed_methods)] // explicit I/O boundary
 fn scan_profile_dir(dir: &Path, prefixes: &[&str], out: &mut BTreeSet<String>) {
+    #[cfg(test)]
+    crate::render_contract::record_io();
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -820,6 +826,7 @@ fn extract_profile_from_filename(fname: &str, prefixes: &[&str]) -> Option<Strin
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)] // isolated filesystem fixtures
 mod tests {
     use std::fs;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};

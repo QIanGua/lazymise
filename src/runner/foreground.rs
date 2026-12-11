@@ -173,7 +173,10 @@ pub fn command_exists(cmd: &str) -> bool {
     false
 }
 
+#[allow(clippy::disallowed_methods)] // explicit I/O boundary
 fn is_executable_file(path: &Path) -> bool {
+    #[cfg(test)]
+    crate::render_contract::record_io();
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
@@ -202,6 +205,7 @@ pub fn format_exit_banner(code: i32, duration_ms: u128) -> String {
 
 /// Suspend TUI safely via `TerminalGuard`, execute foreground command with full TTY access,
 /// pause on request or non-zero exit, and restore TUI unconditionally.
+#[allow(clippy::disallowed_methods)] // explicit I/O boundary
 pub fn run_foreground(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     workdir: &Path,
@@ -210,6 +214,8 @@ pub fn run_foreground(
     wait_for_enter: bool,
     mouse_enabled: bool,
 ) -> Result<(i32, u128)> {
+    #[cfg(test)]
+    crate::render_contract::record_io();
     let _guard = TerminalGuard::suspend(terminal, mouse_enabled)?;
 
     let display_args: Vec<String> = args

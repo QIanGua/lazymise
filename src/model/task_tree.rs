@@ -143,7 +143,10 @@ impl ScriptCache {
 
     /// Explicitly load (or reload if file mtime changed) a file path into the cache.
     /// Call on selection change / data reload, NEVER inside `ui::render`.
+    #[allow(clippy::disallowed_methods)] // explicit I/O boundary
     pub fn preload(&mut self, path: PathBuf) -> Option<&str> {
+        #[cfg(test)]
+        crate::render_contract::record_io();
         let meta = match fs::metadata(&path) {
             Ok(m) => m,
             Err(_) => {
@@ -207,7 +210,10 @@ impl ScriptCache {
     }
 }
 
+#[allow(clippy::disallowed_methods)] // explicit I/O boundary
 fn read_bounded_utf8(path: &Path, max_bytes: usize) -> std::io::Result<(String, bool)> {
+    #[cfg(test)]
+    crate::render_contract::record_io();
     let file = File::open(path)?;
     let mut buf = Vec::with_capacity(max_bytes.min(8192));
     file.take((max_bytes as u64).saturating_add(1))
@@ -426,6 +432,7 @@ fn group_rank(key: &str) -> u8 {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)] // isolated filesystem fixtures
 mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 

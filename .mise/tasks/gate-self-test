@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+#MISE description="Negative controls for release size and workspace hygiene gates"
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import tempfile
+
+if not __debug__:
+    raise RuntimeError("gate must run with Python assertions enabled")
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def expect_error(action, message):
+    try:
+        action()
+    except ValueError as exc:
+        assert message in str(exc), str(exc)
+    else:
+        raise AssertionError(f"gate did not reject {message}")
+
+
+with tempfile.TemporaryDirectory(prefix="lazymise-gates-") as temp:
+    tmp = Path(temp)
+    size_check = runpy.run_path(str(ROOT / ".mise/tasks/release-size"))["check_size"]
+    binary = tmp / "fixture"
+    budgets = {"fixture-target": 32, "pending-target": None}
+    binary.write_bytes(b"x" * 32)
+    size_check(binary, "fixture-target", budgets)
+    binary.write_bytes(b"x" * 33)
+    expect_error(lambda: size_check(binary, "fixture-target", budgets), "exceeds budget")
+    expect_error(lambda: size_check(binary, "unknown-target", budgets), "unknown release target")
+    expect_error(lambda: size_check(binary, "pending-target", budgets), "PENDING native calibration")
+    binary.unlink()
+    expect_error(lambda: size_check(binary, "fixture-target", budgets), "missing release binary")
+
+    # Execute the real tidy entrypoint against isolated missing-document fixtures.
+    def tidy():
+        return subprocess.run([str(ROOT / ".mise/tasks/tidy")], env={**os.environ, "MISE_PROJECT_ROOT": temp}, text=True, capture_output=True, timeout=10)
+
+    for present in ((), ("README.md",), ("README.zh-CN.md",)):
+        for name in present:
+            (tmp / name).write_text("fixture\n")
+        result = tidy()
+        assert result.returncode != 0 and "both README.md and README.zh-CN.md must exist" in result.stdout, result
+        for name in present:
+            (tmp / name).unlink()
+
+print("gate-self-test: release budget and both/one missing README negative controls passed")
