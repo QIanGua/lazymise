@@ -28,8 +28,8 @@ On wide terminals (`>= 96` columns), `lazymise` renders a 5-panel workbench with
 ┌─ lazymise │ ~/workspace/repo │ ENV:[default] │ [⠋ outdated] ─────── [+:zoom ?:help] ─┐
 │┌─[1] TASKS (12 • 1 running)────┐┌─[Spec]  Output   Deps   History ─── [ ] switch ───┐│
 ││ ▾ [root] (4)                  ││ NAME     check                                    ││
-││   ● check   [1.2s]            ││ TAGS     #ci    CACHE: ⚡ on                      ││
-││   ✓ test    [0.8s • 14 runs]  ││ DEPENDS  tidy, test, lint                         ││
+││   ● check   [1.2s]            ││ SCOPE    workspace   CACHE: off                   ││
+││   ✓ test    [0.8s • 14 runs]  ││ SOURCE   mise.toml                                ││
 ││   ✓ build   [2.1s]            ││ ───────────────────────────────────────────────── ││
 ││ ▸ exp (5)                     ││ SCRIPT / COMMAND (cached, zero render I/O)        ││
 ││ ▸ [global] (3)                ││ ...                                               ││
@@ -77,7 +77,7 @@ On wide terminals (`>= 96` columns), `lazymise` renders a 5-panel workbench with
 
 ## Installation & Quick Start
 
-Requires Rust `1.88+` and `mise` installed on `PATH`.
+Building from source requires Rust `1.88+`. Start lazymise directly in an interactive terminal with `mise` on `PATH`. Tasks launched from lazymise inherit `LAZYMISE_NESTED=1`, which prevents them from opening another lazymise session.
 
 ```bash
 # Install from source via mise

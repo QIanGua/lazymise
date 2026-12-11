@@ -12,9 +12,7 @@ struct PaletteEntry {
     command_preview: Option<&'static str>,
 }
 
-/// Single-source-of-truth keybinding specification.
-/// Footer hints, searchable `?` Help modal, Context Menu, Command Palette, and key dispatch
-/// all derive from this registry.
+/// A normal-mode action with its key sequences and display metadata.
 #[derive(Debug, Clone)]
 pub struct KeyBinding {
     pub key_display: String,
@@ -1794,7 +1792,7 @@ fn panel_items(state: &AppState, panel: Panel) -> Vec<MenuItem> {
     }
 }
 
-/// Global Command Palette items (all actions across panels + quick task jumps), fuzzy-filtered.
+/// Return command palette entries ranked by the search query.
 pub fn palette_items(state: &AppState, query: &str) -> Vec<MenuItem> {
     let panel = KeyContext::from_state(state).effective_panel();
     let mut curated: Vec<_> = all_bindings()

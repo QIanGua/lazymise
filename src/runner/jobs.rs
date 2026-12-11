@@ -370,7 +370,7 @@ fn send_process_group_signal(pid: u32, kind: SignalKind) {
         SignalKind::Term => libc::SIGTERM,
         SignalKind::Kill => libc::SIGKILL,
     };
-    // SAFETY: sending a signal to the dedicated process group `-raw_pid` created via `process_group(0)`.
+    // SAFETY: sending a signal to the dedicated process group `-raw_pid` created by the child's `setsid()`.
     unsafe {
         let rc = libc::kill(-raw_pid, sig);
         if rc != 0 {

@@ -28,8 +28,8 @@
 ┌─ lazymise │ ~/workspace/repo │ ENV:[default] │ [⠋ outdated] ─────── [+:zoom ?:help] ─┐
 │┌─[1] TASKS (12 • 1 running)────┐┌─[Spec]  Output   Deps   History ─── [ ] switch ───┐│
 ││ ▾ [root] (4)                  ││ NAME     check                                    ││
-││   ● check   [1.2s]            ││ TAGS     #ci    CACHE: ⚡ on                      ││
-││   ✓ test    [0.8s • 14 runs]  ││ DEPENDS  tidy, test, lint                         ││
+││   ● check   [1.2s]            ││ SCOPE    workspace   CACHE: off                   ││
+││   ✓ test    [0.8s • 14 runs]  ││ SOURCE   mise.toml                                ││
 ││   ✓ build   [2.1s]            ││ ───────────────────────────────────────────────── ││
 ││ ▸ exp (5)                     ││ SCRIPT / COMMAND (cached, zero render I/O)        ││
 ││ ▸ [global] (3)                ││ ...                                               ││
@@ -77,7 +77,7 @@
 
 ## 安装与快速开始
 
-需要 Rust `1.88+` 且 `PATH` 中已安装 `mise`。
+从源码构建需要 Rust `1.88+`。请在交互式终端中直接启动 lazymise，并确保 `PATH` 中可找到 `mise`。从 lazymise 启动的任务会继承 `LAZYMISE_NESTED=1`，以防止打开嵌套会话。
 
 ```bash
 # 通过 mise 从源码编译并全局安装

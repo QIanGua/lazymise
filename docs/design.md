@@ -93,7 +93,7 @@ Below `NARROW_WIDTH_THRESHOLD` (96 columns):
 
 During `ui::render`, every interactive region registers its exact `Rect` into `LayoutMap` (`HeaderProfile`, `HeaderPanel`, `SidebarPanel` outer + inner list excluding filter/scope headers, `MainSubTab`, `MainBody`, `LogDrawer`, `Overlay`):
 - **Single click**: Focuses panel, selects row, switches sub-view tab, or opens Profile Switcher; clicking outside a modal overlay dismisses it.
-- **Double click (400ms window)**: Triggers the panel's primary action (Tasks: run foreground; Tools: upgrade; Env: toggle reveal; Config: edit; Jobs: inspect).
+- **Double click (400ms window)**: Triggers the panel's primary action (Tasks: same action as `Enter`; Tools: upgrade; Env: toggle reveal; Config: edit; Jobs: inspect).
 - **Hover wheel scroll**: Scrolls the region directly under the cursor without stealing keyboard focus.
 
 ---
@@ -104,7 +104,7 @@ Implementation: [`src/app/keymap.rs`](../src/app/keymap.rs), [`src/app/reducer.r
 
 ### Unified Keymap & Overlays
 
-- `keymap::all_bindings()` is the single source of truth for key resolution, contextual footer hints, searchable/executable `?` Help, contextual `x` Action Menu, and `:` / `Ctrl-p` Command Palette (with weighted fuzzy ranking across label, command preview, and description). Typed aliases and chords drive dispatch, and unit tests enumerate reachable sequences in every panel/focus and reject conflicts. Overlay text editing retains its own input rules.
+- `all_bindings()` exposes the normal-mode bindings used for dispatch, footer hints, and searchable, executable Help. The `x` menu inherits applicable shortcuts and adds menu-only keys from the same registry. The command palette combines curated registry entries, actions for the focused panel, and task jumps. It ranks matches by label, command preview, and description. Unit tests check reachability and conflicts across panels and focus areas. Overlay text editing retains its own input rules.
 - Ten modal overlays (`Help`, `Filter`, `ContextMenu`, `CommandPalette`, `ProfileSwitcher`, `Confirm`, `TaskArgsForm`, `RegistryPicker`, `EnvSetForm`, `GenerateMenu`) share a Unicode-safe `TextInput` supporting cursor navigation, `Ctrl-w` word delete, and `Ctrl-u` clear.
 
 ### Command Preview & Confirmation Guardrails
@@ -124,7 +124,7 @@ Every mutating or high-impact operation displays an explicit `Confirm` modal sho
 
 - **Background jobs (`src/runner/jobs.rs`)**: Tracked by monotonic `JobId(u64)` so concurrent runs never interleave. On Unix, each job starts in its own session and process group (`setsid()`); killing (`K`) sends `SIGTERM` to `-pgid`, escalating to `SIGKILL` after a 400ms grace period. `BackgroundRunner::drop` reaps all remaining jobs automatically.
 - **Quit guard**: Pressing `q` with active background jobs opens a confirmation modal; double `Ctrl-c` within 3 seconds (`FORCE_QUIT_WINDOW`) terminates all jobs and exits cleanly.
-- **Foreground TTY handoff (`src/runner/foreground.rs`, `src/main.rs`)**: Before suspending the TUI for interactive tasks, `mise watch`, or `$EDITOR`, the crossterm input thread is paused via `Mutex + Condvar` (eliminating stdin races), `$EDITOR` is parsed via POSIX `split_shell_words` (supporting `EDITOR="code --wait"`), and a `TerminalGuard` RAII + panic hook guarantee raw mode, mouse capture, and alternate screen are always restored.
+- **Foreground TTY handoff (`src/runner/foreground.rs`, `src/main.rs`)**: Before suspending the TUI for foreground tasks or `$EDITOR`, the crossterm input thread is paused via `Mutex + Condvar` (eliminating stdin races), `$EDITOR` is parsed via POSIX `split_shell_words` (supporting `EDITOR="code --wait"`), and a `TerminalGuard` RAII + panic hook guarantee raw mode, mouse capture, and alternate screen are always restored.
 - **ANSI & Byte-Safe Output (`src/runner/ansi.rs`)**: Reads raw bytes with UTF-8 lossy decoding, supports `\r` progress-bar line overwrite, caps each job buffer at 4,000 lines, and renders 16/256/TrueColor ANSI SGR sequences with zero external dependencies.
 
 ---
