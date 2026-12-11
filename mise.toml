@@ -24,7 +24,7 @@ run = "cargo clippy --locked --all-targets -- -D warnings"
 
 [tasks.build]
 description = "Build release binary"
-run = "python3 .mise/native_release.py"
+run = "cargo build --release --locked"
 
 [tasks.install]
 description = "Install lazymise to ~/.cargo/bin"
@@ -38,7 +38,7 @@ run = [
     "cargo fmt --all --check",
     "mise run test",
     "mise run lint",
-    "mise run build",
+    "python3 .mise/native_release.py",
     "mise run gate-self-test",
     "mise run behavior-smoke",
     "mise run release-size",

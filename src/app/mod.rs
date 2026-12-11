@@ -147,6 +147,71 @@ mod tests {
     }
 
     #[test]
+    fn menu_space_confirms_lock_and_reshim_only_in_their_panels() {
+        for (panel, action, command) in [
+            (Panel::Tools, Action::ToolLockApply, "lock"),
+            (Panel::Config, Action::ConfigDoctorReshim, "reshim"),
+        ] {
+            let (mut app, _rx) = test_app();
+            app.state.active_panel = panel;
+            app.handle_event(key(KeyCode::Char(' ')));
+            assert!(matches!(app.state.overlay, Overlay::None));
+            app.handle_event(key(KeyCode::Char('x')));
+            let Overlay::ContextMenu { items, .. } = &app.state.overlay else {
+                panic!("expected menu");
+            };
+            assert_eq!(
+                items
+                    .iter()
+                    .find(|item| item.action == action)
+                    .unwrap()
+                    .key_hint,
+                "Space"
+            );
+            app.handle_event(key(KeyCode::Char(' ')));
+            let Overlay::Confirm {
+                action: state::ConfirmAction::MiseCommand { args, .. },
+                ..
+            } = &app.state.overlay
+            else {
+                panic!("expected confirmation");
+            };
+            assert_eq!(args.as_slice(), &[command]);
+            app.handle_event(key(KeyCode::Esc));
+
+            app.state.focus = FocusArea::Log;
+            app.handle_event(key(KeyCode::Char('x')));
+            app.handle_event(key(KeyCode::Char(' ')));
+            assert!(matches!(app.state.overlay, Overlay::ContextMenu { .. }));
+        }
+    }
+
+    #[test]
+    fn help_runs_last_task_action_when_jobs_owns_its_key() {
+        for (panel, focus) in [
+            (Panel::Jobs, FocusArea::Main),
+            (Panel::Tasks, FocusArea::Log),
+        ] {
+            let (mut app, _rx) = test_app();
+            app.state.active_panel = panel;
+            app.state.focus = focus;
+            let query = "re-run last executed task";
+            app.handle_event(key(KeyCode::Char('?')));
+            for ch in query.chars() {
+                app.handle_event(key(KeyCode::Char(ch)));
+            }
+            let entries = keymap::help_entries(&app.state, query);
+            assert_eq!(entries[0].action, Action::RerunLastTask);
+            assert!(entries[0].key_display.is_empty());
+            app.handle_event(key(KeyCode::Enter));
+            assert_eq!(
+                app.state.active_toast().unwrap().message,
+                "No previous task to re-run"
+            );
+        }
+    }
+
+    #[test]
     fn jobs_menu_shortcuts_work_with_another_row_selected() {
         let (mut app, _rx) = test_app();
         app.state.active_panel = Panel::Jobs;

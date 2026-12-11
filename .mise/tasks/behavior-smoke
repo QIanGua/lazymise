@@ -28,7 +28,7 @@ LEAVE_ALT = b"\x1b[?1049l"
 
 # No real mise or inherited user config/credentials can be used by the fixture.
 FAKE = r'''
-import json, os, pathlib, subprocess, sys, termios, time
+import errno, json, os, pathlib, subprocess, sys, termios, time
 root = pathlib.Path(os.environ["HOME"])
 args = sys.argv[1:]
 assert args[:4] == ["-C", str(root), "-E", "smoke"], args
@@ -43,9 +43,19 @@ elif args[:2] == ["tasks", "history"]:
 elif args[0] == "run":
     name = args[-1]
     tty = [os.isatty(fd) for fd in (0, 1, 2)]
+    try:
+        fd = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+    except OSError as exc:
+        if exc.errno != errno.ENXIO:
+            raise
+        controlling_tty = False
+    else:
+        os.close(fd)
+        controlling_tty = True
     marker = os.environ.get("LAZYMISE_NESTED")
     with (root / "calls.jsonl").open("a") as log:
-        log.write(json.dumps({"name": name, "args": args, "tty": tty, "nested": marker, "pid": os.getpid()}) + "\n")
+        log.write(json.dumps({"name": name, "args": args, "tty": tty, "controlling_tty": controlling_tty, "nested": marker, "pid": os.getpid()}) + "\n")
+    assert controlling_tty == (name == "smoke-fg"), (name, controlling_tty)
     if marker != "1":
         sys.exit(91)
     result = subprocess.run([os.environ["SMOKE_BIN"]], capture_output=True, timeout=3)
@@ -206,7 +216,11 @@ with tempfile.TemporaryDirectory(prefix="lazymise-pty-") as temp:
         assert tui.wait_exit() == 0
         tui.restored()
         calls = [json.loads(line) for line in (home / "calls.jsonl").read_text().splitlines()]
-        assert [(c["name"], c["tty"], c["nested"]) for c in calls] == [("smoke-bg", [False] * 3, "1"), ("smoke-fg", [True] * 3, "1"), ("smoke-hold", [False] * 3, "1")], calls
+        assert [(c["name"], c["tty"], c["controlling_tty"], c["nested"]) for c in calls] == [
+            ("smoke-bg", [False] * 3, False, "1"),
+            ("smoke-fg", [True] * 3, True, "1"),
+            ("smoke-hold", [False] * 3, False, "1"),
+        ], calls
         assert all(c["args"] == ["run", c["name"]] for c in calls), calls
         try:
             os.kill(calls[-1]["pid"], 0)

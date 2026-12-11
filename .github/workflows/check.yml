@@ -27,6 +27,6 @@ jobs:
         with:
           version: "2026.12.5"
       - name: Install formatter and linter for pinned Rust
-        run: mise exec -- rustup component add rustfmt clippy --toolchain 1.100.1
+        run: mise exec -- rustup component add rustfmt clippy
       - name: Full release gate
         run: mise run check

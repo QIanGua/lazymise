@@ -130,6 +130,17 @@ impl KeySequence {
     fn available(self, panel: Panel) -> bool {
         self.except_panel != Some(panel)
     }
+
+    fn menu_stroke(self, panel: Panel) -> Option<KeyStroke> {
+        let KeyCode::Char(c) = self.first.code else {
+            return None;
+        };
+        (self.available(panel)
+            && self.second.is_none()
+            && !self.first.control
+            && !matches!(c, 'j' | 'k' | 'q' | 'x'))
+        .then_some(self.first)
+    }
 }
 
 fn stroke(code: KeyCode) -> KeyStroke {
@@ -228,27 +239,18 @@ impl KeyBinding {
     fn primary_hint(&self) -> &str {
         &self.primary_display
     }
-    fn menu_hint(&self, panel: Panel) -> String {
-        // Enter selects the current menu row; prefer a dispatchable character alias.
-        self.keys
-            .iter()
-            .find(|seq| {
-                seq.available(panel)
-                    && seq.second.is_none()
-                    && !seq.first.control
-                    && matches!(seq.first.code, KeyCode::Char(c) if !matches!(c, 'j' | 'k' | 'q' | 'x'))
-            })
-            .map(|seq| seq.display())
-            .unwrap_or_default()
-    }
 }
 
-/// The registry is the only definition of normal-mode key sequences and aliases.
-pub fn all_bindings() -> &'static [KeyBinding] {
-    static REGISTRY: std::sync::LazyLock<Vec<KeyBinding>> = std::sync::LazyLock::new(|| {
+struct KeyRegistry {
+    normal: Vec<KeyBinding>,
+    menu_only: [(Panel, KeyStroke, Action); 2],
+}
+
+fn key_registry() -> &'static KeyRegistry {
+    static REGISTRY: std::sync::LazyLock<KeyRegistry> = std::sync::LazyLock::new(|| {
         use KeyCode::*;
         use KeyScope::{Global, Panel as Scoped};
-        vec![
+        let normal = vec![
             binding(
                 Global,
                 Action::FocusPanel(Panel::Tasks),
@@ -964,9 +966,47 @@ pub fn all_bindings() -> &'static [KeyBinding] {
                 "Re-run selected command",
                 false,
             ),
-        ]
+        ];
+        KeyRegistry {
+            normal,
+            menu_only: [
+                (Panel::Tools, stroke(Char(' ')), Action::ToolLockApply),
+                (Panel::Config, stroke(Char(' ')), Action::ConfigDoctorReshim),
+            ],
+        }
     });
     &REGISTRY
+}
+
+pub fn all_bindings() -> &'static [KeyBinding] {
+    &key_registry().normal
+}
+
+fn menu_shortcuts(panel: Panel) -> impl Iterator<Item = (KeyStroke, &'static Action)> {
+    let registry = key_registry();
+    let inherited = registry
+        .normal
+        .iter()
+        .filter(move |b| b.applies(panel))
+        .flat_map(move |binding| {
+            binding
+                .keys
+                .iter()
+                .filter_map(move |seq| seq.menu_stroke(panel).map(|key| (key, &binding.action)))
+        });
+    registry
+        .menu_only
+        .iter()
+        .filter(move |(scope, _, _)| *scope == panel)
+        .map(|(_, key, action)| (*key, action))
+        .chain(inherited)
+}
+
+pub(super) fn resolve_menu_key(key: KeyEvent, ctx: KeyContext) -> Option<Action> {
+    let pressed = KeyStroke::from_event(key)?;
+    menu_shortcuts(ctx.effective_panel())
+        .find(|(key, _)| *key == pressed)
+        .map(|(_, action)| action.clone())
 }
 
 /// Footer key hints dynamically derived from `all_bindings()` for the active panel/focus.
@@ -1281,7 +1321,6 @@ pub fn help_entries(state: &AppState, query: &str) -> Vec<KeyBinding> {
                 .join("/");
         }
     }
-    all.retain(|binding| !binding.keys.is_empty());
     all.sort_by_key(|b| match b.scope {
         KeyScope::Panel(p) if p == eff => 0u8,
         KeyScope::Global => 1u8,
@@ -1313,11 +1352,8 @@ pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
     let panel = KeyContext::from_state(state).effective_panel();
     let mut items = panel_items(state, panel);
     for item in &mut items {
-        if let Some(binding) = all_bindings()
-            .iter()
-            .find(|b| b.applies(panel) && b.action == item.action)
-        {
-            item.key_hint = binding.menu_hint(panel);
+        if let Some((key, _)) = menu_shortcuts(panel).find(|(_, action)| **action == item.action) {
+            item.key_hint = key.display();
         }
     }
     items
@@ -2003,18 +2039,27 @@ mod tests {
             for focus in [FocusArea::Sidebar, FocusArea::Main, FocusArea::Log] {
                 state.focus = focus;
                 let ctx = KeyContext::from_state(&state);
-                let dispatch = |hint: &str| {
-                    let code = match hint {
+                let hint_key = |hint: &str| {
+                    key(match hint {
                         "Enter" => KeyCode::Enter,
                         "Space" => KeyCode::Char(' '),
                         _ => KeyCode::Char(hint.parse::<char>().expect("single-key hint")),
-                    };
-                    resolve_key(key(code), ctx, &mut PendingChord::None)
+                    })
                 };
+                let dispatch =
+                    |hint: &str| resolve_key(hint_key(hint), ctx, &mut PendingChord::None);
                 let palette = palette_items(&state, "");
-                for item in context_menu_items(&state).iter().chain(&palette) {
+                for item in &palette {
                     if !item.key_hint.is_empty() {
                         assert_eq!(dispatch(&item.key_hint), Some(item.action.clone()));
+                    }
+                }
+                for item in context_menu_items(&state) {
+                    if !item.key_hint.is_empty() {
+                        assert_eq!(
+                            resolve_menu_key(hint_key(&item.key_hint), ctx),
+                            Some(item.action)
+                        );
                     }
                 }
                 let audit = palette

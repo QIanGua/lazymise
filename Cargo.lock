@@ -678,6 +678,7 @@ dependencies = [
  "ratatui",
  "serde",
  "serde_json",
+ "shlex",
  "unicode-width",
 ]
 

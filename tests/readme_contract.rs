@@ -20,20 +20,38 @@ fn cli_rows(readme: &str) -> Vec<&str> {
         .collect()
 }
 
-fn shell_commands(readme: &str) -> Vec<&str> {
-    let mut shell = false;
-    let mut commands = Vec::new();
-    for line in readme.lines() {
-        if line.starts_with("```") {
-            shell = line == "```bash";
-        } else if shell {
-            let command = line.split('#').next().unwrap().trim();
-            if !command.is_empty() {
-                commands.push(command);
+fn check_cli_examples(readme: &str, program: &str) -> Result<(), String> {
+    let mut section = readme
+        .lines()
+        .skip_while(|line| !matches!(*line, "### CLI Usage" | "### 命令行用法"))
+        .skip(1);
+    let mut count = 0;
+    while let Some(line) = section.next() {
+        if line.starts_with('#') {
+            break;
+        }
+        if line != "```bash" {
+            continue;
+        }
+        for example in section.by_ref().take_while(|line| *line != "```") {
+            let args =
+                shlex::split(example).ok_or_else(|| format!("invalid shell quoting: {example}"))?;
+            let Some(name) = args.first() else { continue };
+            if name != program {
+                return Err(format!("expected {program} in CLI example: {example}"));
             }
+            if let Err(err) = Cli::try_parse_from(args)
+                && err.exit_code() != 0
+            {
+                return Err(format!("invalid CLI example {example}: {err}"));
+            }
+            count += 1;
         }
     }
-    commands
+    if count == 0 {
+        return Err("missing CLI usage examples".into());
+    }
+    Ok(())
 }
 
 fn check_cli(readme: &str) -> Result<(), String> {
@@ -100,14 +118,7 @@ fn check_cli(readme: &str) -> Result<(), String> {
     {
         return Err("CLI tab contract differs".into());
     }
-    for example in shell_commands(readme)
-        .into_iter()
-        .filter(|cmd| cmd.starts_with("lazymise"))
-    {
-        Cli::try_parse_from(example.split_whitespace())
-            .map_err(|err| format!("invalid CLI example {example}: {err}"))?;
-    }
-    Ok(())
+    check_cli_examples(readme, command.get_name())
 }
 
 fn check_keys(readme: &str) -> Result<(), String> {
@@ -189,6 +200,34 @@ fn bilingual_readmes_match_cli_and_key_registry() {
 }
 
 #[test]
+fn cli_examples_check_the_program_and_shell_arguments() {
+    for readme in [EN, ZH] {
+        let heading = readme
+            .lines()
+            .find(|line| matches!(*line, "### CLI Usage" | "### 命令行用法"))
+            .unwrap();
+        let with_example = |example: &str| {
+            readme.replace(heading, &format!("{heading}\n\n```bash\n{example}\n```"))
+        };
+        for example in [
+            "lazymisex --tab jobs",
+            "other --tab jobs",
+            "lazymise --tab bogus",
+            "lazymise -C 'unclosed",
+        ] {
+            assert!(check_cli(&with_example(example)).is_err(), "{example}");
+        }
+        for example in [
+            "lazymise --help",
+            "lazymise --version",
+            r#"lazymise -C 'two # words' -E dev\ profile # explanation"#,
+        ] {
+            check_cli(&with_example(example)).unwrap();
+        }
+    }
+}
+
+#[test]
 fn checker_rejects_semantic_drift_even_with_unchanged_table_counts() {
     for readme in [EN, ZH] {
         assert!(check_cli(&readme.replace("--dir <DIR>", "--wrong <DIR>")).is_err());
@@ -202,7 +241,7 @@ fn checker_rejects_semantic_drift_even_with_unchanged_table_counts() {
             .find(|row| row.contains("`--help`"))
             .unwrap();
         assert!(check_cli(&readme.replace(help, &format!("{help}\n{help}"))).is_err());
-        assert!(check_cli(&format!("{readme}\n```bash\nlazymise --tab bogus\n```")).is_err());
+
         assert!(
             check_keys(&readme.replace("`j` (`↓`) / `k` (`↑`)", "`k` (`↓`) / `j` (`↑`)")).is_err()
         );

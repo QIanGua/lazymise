@@ -1,7 +1,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::action::{Domain, ToastLevel};
-use crate::app::keymap::{PendingChord, help_entries, palette_items, resolve};
+use crate::app::keymap::{KeyContext, help_entries, palette_items, resolve_menu_key};
 use crate::app::reducer::{
     apply_action, execute_confirmed, jump_to_task, launch_task_execution, trigger_hot_reload,
 };
@@ -127,7 +127,7 @@ pub fn handle_overlay_key(
                 }
             }
             KeyCode::Char(_) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                let action = resolve(key, state, &mut PendingChord::None);
+                let action = resolve_menu_key(key, KeyContext::from_state(state));
                 if let Some(item) = items.iter().find(|i| Some(&i.action) == action.as_ref()) {
                     let action = item.action.clone();
                     apply_action(state, action, loader, runner);

@@ -19,6 +19,7 @@ libc = "0.2"
 
 [dev-dependencies]
 pretty_assertions = "1.4"
+shlex = "2"
 
 [profile.release]
 lto = "thin"
