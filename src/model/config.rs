@@ -72,7 +72,6 @@ pub struct ConfigViewModel {
     pub filtered_settings: Vec<SettingEntry>,
     // File-derived presentation snapshot, rebuilt before the next frame.
     file_stats: ConfigStats,
-    file_explain: HashMap<String, Vec<ConfigExplainItem>>,
     file_diagnostics: HashMap<String, Vec<ConfigExplainItem>>,
 }
 
@@ -88,7 +87,6 @@ impl ConfigViewModel {
             total_files: self.raw_files.len(),
             ..Default::default()
         };
-        let mut explanations = HashMap::new();
         let mut diagnostics = HashMap::new();
         let mut scored_rows: Vec<(ConfigFileRow, i32)> = Vec::new();
         for entry in &self.raw_files {
@@ -99,15 +97,9 @@ impl ConfigViewModel {
                 None => {}
             }
             let items = self.explain_items_for_internal(&entry.path, primary_path_norm.as_deref());
-            let mut diags: Vec<_> = items
-                .iter()
-                .filter(|item| item.deprecated || !item.known)
-                .cloned()
-                .collect();
-            diags.sort_by_key(|item| item.line);
+            let diags: Vec<_> = sorted_diagnostics(items).into_iter().cloned().collect();
             let explain_warnings = diags.len();
             stats.explain_warnings += explain_warnings;
-            explanations.insert(entry.path.clone(), items.to_vec());
             diagnostics.insert(entry.path.clone(), diags);
 
             let (match_indices, score) = if needle.is_empty() {
@@ -131,7 +123,6 @@ impl ConfigViewModel {
             ));
         }
         self.file_stats = stats;
-        self.file_explain = explanations;
         self.file_diagnostics = diagnostics;
 
         if !needle.is_empty() {
@@ -153,16 +144,19 @@ impl ConfigViewModel {
         self.explain_by_file.insert(norm, items);
     }
 
-    /// Explain items for a loaded config file, keyed by its original path. No filesystem access.
     pub fn explain_items_for(&self, path: &str) -> &[ConfigExplainItem] {
-        self.file_explain
-            .get(path)
-            .map(Vec::as_slice)
-            .unwrap_or_default()
+        let primary = self
+            .raw_files
+            .first()
+            .map(|f| normalize_path(Path::new(&f.path)));
+        self.explain_items_for_internal(path, primary.as_deref())
     }
 
-    /// Cached diagnostics for a loaded config file, sorted by line number during rebuild.
-    pub fn diagnostics_for(&self, path: &str) -> &[ConfigExplainItem] {
+    pub fn diagnostics_for(&self, path: &str) -> Vec<&ConfigExplainItem> {
+        sorted_diagnostics(self.explain_items_for(path))
+    }
+
+    pub(crate) fn cached_diagnostics_for(&self, path: &str) -> &[ConfigExplainItem] {
         self.file_diagnostics
             .get(path)
             .map(Vec::as_slice)
@@ -358,6 +352,15 @@ impl ConfigViewModel {
     }
 }
 
+fn sorted_diagnostics(items: &[ConfigExplainItem]) -> Vec<&ConfigExplainItem> {
+    let mut diagnostics: Vec<_> = items
+        .iter()
+        .filter(|item| item.deprecated || !item.known)
+        .collect();
+    diagnostics.sort_by_key(|item| item.line);
+    diagnostics
+}
+
 /// Returns `true` if `norm_path` resides in mise's implicitly-trusted global config locations.
 pub fn is_global_mise_config_path(norm_path: &Path) -> bool {
     if let Ok(global_file) = std::env::var("MISE_GLOBAL_CONFIG_FILE")
@@ -391,7 +394,7 @@ pub fn is_global_mise_config_path(norm_path: &Path) -> bool {
 }
 
 /// Expand leading `~`, canonicalize when path exists, and lexically normalize components.
-#[allow(clippy::disallowed_methods)] // filesystem boundary; never called by read-only getters
+#[allow(clippy::disallowed_methods)]
 pub fn normalize_path(path: &Path) -> PathBuf {
     #[cfg(test)]
     crate::render_contract::record_io();
@@ -486,8 +489,11 @@ mod tests {
             assert_eq!(vm.stats().total_files, 1);
             assert_eq!(vm.stats().trusted_files, 1);
             assert_eq!(vm.stats().explain_warnings, 1);
-            assert_eq!(vm.diagnostics_for("/tmp/project/mise.toml")[0].line, 7);
-            assert!(vm.diagnostics_for("/missing").is_empty());
+            assert_eq!(
+                vm.cached_diagnostics_for("/tmp/project/mise.toml")[0].line,
+                7
+            );
+            assert!(vm.cached_diagnostics_for("/missing").is_empty());
         });
         vm.trust_entries.clear();
         vm.explain_items.clear();
@@ -495,7 +501,10 @@ mod tests {
         crate::render_contract::assert_no_io(|| {
             assert_eq!(vm.stats().trusted_files, 0);
             assert_eq!(vm.stats().explain_warnings, 0);
-            assert!(vm.diagnostics_for("/tmp/project/mise.toml").is_empty());
+            assert!(
+                vm.cached_diagnostics_for("/tmp/project/mise.toml")
+                    .is_empty()
+            );
         });
     }
 
@@ -606,6 +615,11 @@ mod tests {
             }],
         );
 
+        assert_eq!(
+            vm.explain_items_for("/global/./config.toml")[0].key,
+            "unknown_global"
+        );
+        assert_eq!(vm.diagnostics_for("/proj/./mise.toml")[0].line, 5);
         vm.rebuild("");
         assert_eq!(vm.rows[0].explain_warnings, 2);
         assert_eq!(vm.rows[1].explain_warnings, 1);

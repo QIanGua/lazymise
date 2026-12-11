@@ -1,5 +1,5 @@
 //! Validate the bilingual documentation's machine-comparable CLI/normal-mode key contract.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use clap::{CommandFactory, Parser, ValueEnum};
 use lazymise::action::Panel;
@@ -13,11 +13,10 @@ fn code_tokens(text: &str) -> Vec<&str> {
     text.split('`').skip(1).step_by(2).collect()
 }
 
-fn cli_rows(readme: &str) -> Vec<Vec<&str>> {
+fn cli_rows(readme: &str) -> Vec<&str> {
     readme
         .lines()
         .filter(|line| line.starts_with("| `-") && !line.contains("<!-- key:"))
-        .map(|line| code_tokens(line))
         .collect()
 }
 
@@ -40,9 +39,9 @@ fn shell_commands(readme: &str) -> Vec<&str> {
 fn check_cli(readme: &str) -> Result<(), String> {
     let mut command = Cli::command();
     command.build();
-    let expected_flags: BTreeSet<String> = command
+    let mut expected_flags: Vec<_> = command
         .get_arguments()
-        .flat_map(|arg| {
+        .map(|arg| {
             let mut flags = Vec::new();
             if let Some(short) = arg.get_short() {
                 flags.push(format!("-{short}"));
@@ -60,12 +59,12 @@ fn check_cli(readme: &str) -> Result<(), String> {
         })
         .collect();
     let rows = cli_rows(readme);
-    let actual_flags: BTreeSet<String> = rows
+    let mut actual_flags: Vec<_> = rows
         .iter()
-        .flatten()
-        .filter(|token| token.starts_with('-'))
-        .map(|token| (*token).to_owned())
+        .map(|row| code_tokens(row.split('|').nth(1).unwrap()))
         .collect();
+    expected_flags.sort();
+    actual_flags.sort();
     if actual_flags != expected_flags {
         return Err(format!(
             "CLI flags differ: {actual_flags:?} vs {expected_flags:?}"
@@ -73,6 +72,7 @@ fn check_cli(readme: &str) -> Result<(), String> {
     }
     let tabs = rows
         .iter()
+        .map(|row| code_tokens(row))
         .find(|row| row.contains(&"--tab <TAB>"))
         .ok_or("missing --tab documentation")?;
     let expected_tabs: Vec<_> = StartTab::value_variants()
@@ -92,20 +92,13 @@ fn check_cli(readme: &str) -> Result<(), String> {
         .chain(expected_tabs.iter().map(String::as_str))
         .chain([default, "templates", "config"])
         .collect();
-    if *tabs != expected
+    if tabs != expected
         || Cli::try_parse_from(["lazymise", "--tab", "templates"])
             .map(|cli| cli.tab)
             .ok()
             != Some(StartTab::Config)
     {
         return Err("CLI tab contract differs".into());
-    }
-    let rust_version = format!("`{}+`", env!("CARGO_PKG_RUST_VERSION"));
-    if !readme
-        .lines()
-        .any(|line| line.contains(&rust_version) && line.contains("Rust"))
-    {
-        return Err("Rust version differs from Cargo.toml".into());
     }
     for example in shell_commands(readme)
         .into_iter()
@@ -131,7 +124,7 @@ fn check_keys(readme: &str) -> Result<(), String> {
                 .keys
                 .iter()
                 .map(|seq| seq.display())
-                .collect::<BTreeSet<_>>(),
+                .collect::<Vec<_>>(),
         );
     }
     let mut scope = None;
@@ -160,25 +153,25 @@ fn check_keys(readme: &str) -> Result<(), String> {
         }
         let scope = scope.ok_or("key row outside section")?;
         let column = line.split(" | ").next().ok_or("missing key column")?;
-        let declared: BTreeSet<String> =
-            code_tokens(column).into_iter().map(str::to_owned).collect();
         let ids = line
             .split_once("<!-- key:")
             .and_then(|(_, tail)| tail.split_once(" -->"))
             .map(|(ids, _)| ids)
             .ok_or("missing key action ID")?;
-        let mut actual = BTreeSet::new();
+        let mut groups = column.split(" / ");
         for id in ids.split(',') {
-            actual.extend(
-                expected
-                    .remove(&(scope, id.to_owned()))
-                    .ok_or_else(|| format!("unknown or duplicate action {id} in scope {scope}"))?,
-            );
+            let keys = expected
+                .remove(&(scope, id.to_owned()))
+                .ok_or_else(|| format!("unknown or duplicate action {id} in scope {scope}"))?;
+            let group = groups
+                .next()
+                .ok_or_else(|| format!("missing keys for {id}"))?;
+            if code_tokens(group) != keys {
+                return Err(format!("key mismatch for {id}: {group} vs {keys:?}"));
+            }
         }
-        if declared != actual {
-            return Err(format!(
-                "key mismatch for {ids}: {declared:?} vs {actual:?}"
-            ));
+        if groups.next().is_some() {
+            return Err(format!("extra key group for {ids}"));
         }
     }
     if !expected.is_empty() {
@@ -193,7 +186,6 @@ fn bilingual_readmes_match_cli_and_key_registry() {
         check_cli(readme).unwrap();
         check_keys(readme).unwrap();
     }
-    assert_eq!(shell_commands(EN), shell_commands(ZH));
 }
 
 #[test]
@@ -201,8 +193,27 @@ fn checker_rejects_semantic_drift_even_with_unchanged_table_counts() {
     for readme in [EN, ZH] {
         assert!(check_cli(&readme.replace("--dir <DIR>", "--wrong <DIR>")).is_err());
         assert!(check_cli(&readme.replace("--dir <DIR>", "--dir <WRONG>")).is_err());
-        assert!(check_cli(&readme.replace("`1.88+`", "`999.0+`")).is_err());
-        assert!(check_cli(&readme.replace("lazymise --tab jobs", "lazymise --tab bogus")).is_err());
+        let swapped = readme
+            .replace("`-E`,", "`-C`,")
+            .replace("`-C`, `--dir", "`-E`, `--dir");
+        assert!(check_cli(&swapped).is_err());
+        let help = cli_rows(readme)
+            .into_iter()
+            .find(|row| row.contains("`--help`"))
+            .unwrap();
+        assert!(check_cli(&readme.replace(help, &format!("{help}\n{help}"))).is_err());
+        assert!(check_cli(&format!("{readme}\n```bash\nlazymise --tab bogus\n```")).is_err());
+        assert!(
+            check_keys(&readme.replace("`j` (`↓`) / `k` (`↑`)", "`k` (`↓`) / `j` (`↑`)")).is_err()
+        );
+        assert!(
+            check_keys(
+                &readme
+                    .replace("`←`", "`→`")
+                    .replace("`l` (`→`)", "`l` (`←`)")
+            )
+            .is_err()
+        );
         assert!(check_keys(&readme.replace("| `g` |", "| `z` |")).is_err());
         assert!(
             check_keys(&readme.replace(

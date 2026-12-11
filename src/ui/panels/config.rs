@@ -382,7 +382,7 @@ fn build_file_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
         ));
     }
 
-    let diags = state.config_vm.diagnostics_for(&row.entry.path);
+    let diags = state.config_vm.cached_diagnostics_for(&row.entry.path);
     let mut diags_by_line: HashMap<u32, Vec<&ConfigExplainItem>> = HashMap::new();
     for d in diags {
         diags_by_line.entry(d.line).or_default().push(d);

@@ -115,12 +115,12 @@ lazymise --tab jobs               # 启动后聚焦 Command Log & Jobs
 | 快捷键 | 操作 |
 | --- | --- |
 | `1` / `2` / `3` / `4` / `5` | 切换活动面板（`Tasks` / `Tools` / `Env` / `Config & Health` / `Jobs & Log`） <!-- key:FocusPanel(Tasks),FocusPanel(Tools),FocusPanel(Env),FocusPanel(Config),FocusPanel(Jobs) --> |
-| `j` / `k`（或 `↓` / `↑`） | 移动光标或上下滚动详情区 <!-- key:MoveDown,MoveUp --> |
-| `gg` / `G`（或 `Home` / `End`） | 跳到顶部 / 底部（Config 面板下 `g` 打开脚手架生成；`Home` 全局可用） <!-- key:MoveTop,MoveBottom --> |
-| `Ctrl-d` / `Ctrl-u`（或 `PgDn` / `PgUp`） | 向下 / 向上翻半页 <!-- key:HalfPageDown,HalfPageUp --> |
-| `h` / `l`（或 `←` / `→`）、`Tab` / `Shift-Tab` | 在边栏、主详情区与底部日志抽屉间切换焦点（Tasks 中 `h`/`l` 亦可折叠/展开分组） <!-- key:FocusLeft,FocusRight,CycleFocusNext,CycleFocusPrev --> |
+| `j` (`↓`) / `k` (`↑`) | 向下 / 向上移动光标或滚动详情区 <!-- key:MoveDown,MoveUp --> |
+| `gg` (`Home`) / `G` (`End`) | 跳到顶部 / 底部（Config 面板下 `g` 打开脚手架生成；`Home` 全局可用） <!-- key:MoveTop,MoveBottom --> |
+| `Ctrl-d` (`PgDn`) / `Ctrl-u` (`PgUp`) | 向下 / 向上翻半页 <!-- key:HalfPageDown,HalfPageUp --> |
+| `h` (`←`) / `l` (`→`) / `Tab` / `Shift-Tab` | 在边栏、主详情区与底部日志抽屉间切换焦点（Tasks 中 `h`/`l` 亦可折叠/展开分组） <!-- key:FocusLeft,FocusRight,CycleFocusNext,CycleFocusPrev --> |
 | `[` / `]` | 切换右侧详情区子视图 <!-- key:PrevSubView,NextSubView --> |
-| `+` / `_`（亦支持 `=` / `-`） | 放大 / 缩小当前视图（`Normal` ↔ `Half` ↔ `Full`） <!-- key:ZoomIn,ZoomOut --> |
+| `+` (`=`) / `_` (`-`) | 放大 / 缩小当前视图（`Normal` ↔ `Half` ↔ `Full`） <!-- key:ZoomIn,ZoomOut --> |
 | `@` | 循环切换底部日志抽屉状态（`Hidden` → `Compact` → `Expanded`） <!-- key:ToggleLogPanel --> |
 | `/` | 对当前面板进行模糊筛选（`Enter` 应用，`Esc` 清除） <!-- key:OpenFilter --> |
 | `Esc` | 清除当前筛选或关闭弹窗 <!-- key:ClearFilter --> |
@@ -136,7 +136,7 @@ lazymise --tab jobs               # 启动后聚焦 Command Log & Jobs
 
 | 快捷键 | 操作 |
 | --- | --- |
-| `Enter` / `b` | 后台运行任务并实时查看 ANSI 输出与右上角状态；interactive/raw 任务在前台 TTY 运行（分组头折叠/展开；存在必填参数时自动弹出表单） <!-- key:TaskRunBackground --> |
+| `Enter`, `b` | 后台运行任务并实时查看 ANSI 输出与右上角状态；interactive/raw 任务在前台 TTY 运行（分组头折叠/展开；存在必填参数时自动弹出表单） <!-- key:TaskRunBackground --> |
 | `T` | 在前台交互式 TTY 中运行任务 <!-- key:TaskRunForeground --> |
 | `A` | 带参数 / `#USAGE` 标志表单运行任务 <!-- key:TaskRunWithArgs --> |
 | `f` | 使用 `--force` 运行任务（跳过 `sources`/`outputs` 缓存） <!-- key:TaskRunForce --> |
@@ -148,7 +148,7 @@ lazymise --tab jobs               # 启动后聚焦 Command Log & Jobs
 | `e` | 在 `$EDITOR`（回退 `$VISUAL`，默认 `nvim`）中编辑任务源文件 <!-- key:TaskEditSource --> |
 | `y` | 复制 `mise run <task>` 命令到剪贴板 <!-- key:TaskCopyCommand --> |
 | `F` | 在 `Output` 视图切换自动滚底跟踪 <!-- key:TaskToggleAutoFollow --> |
-| `K` | 终止选中后台任务的进程组 <!-- key:JobKillSelected --> |
+| `K` | 优先终止选中任务最近一次作业的进程组（若仍在运行）。否则依次取选中日志条目的作业、先前选中的作业、最近仍在运行的作业；仅当目标仍在运行时发送信号 <!-- key:JobKillSelected --> |
 
 ### 面板 `[2]` Tools
 
@@ -184,7 +184,7 @@ lazymise --tab jobs               # 启动后聚焦 Command Log & Jobs
 
 | 快捷键 | 操作 |
 | --- | --- |
-| `Enter` / `e` | 在 `$EDITOR` 中编辑选中配置文件 <!-- key:ConfigEditSelected --> |
+| `Enter`, `e` | 在 `$EDITOR` 中编辑选中配置文件 <!-- key:ConfigEditSelected --> |
 | `t` | 信任 / 取消信任选中配置（`mise trust` / `--untrust`） <!-- key:ConfigToggleTrust --> |
 | `F` | 格式化 `mise.toml`（`mise fmt`） <!-- key:ConfigFormat --> |
 | `D` | 刷新 `mise doctor --json` 诊断结果 <!-- key:ConfigRefreshDoctor --> |
@@ -199,7 +199,7 @@ lazymise --tab jobs               # 启动后聚焦 Command Log & Jobs
 | 快捷键 | 操作 |
 | --- | --- |
 | `Enter` | 在主详情区查看选中作业的完整输出 <!-- key:JobInspect --> |
-| `K` | 终止运行中的后台作业进程组 <!-- key:JobKillSelected --> |
+| `K` | 依次取选中日志条目的作业、先前选中的作业、最近仍在运行的作业；仅当目标仍在运行时终止其进程组 <!-- key:JobKillSelected --> |
 | `r` | 在后台重新运行选中命令 <!-- key:JobRerunSelected --> |
 | `y` | 复制精确 CLI 命令到剪贴板 <!-- key:JobCopyCommand --> |
 | `c` | 清空已完成的命令日志条目 <!-- key:JobClearFinished --> |

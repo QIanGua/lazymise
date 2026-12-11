@@ -17,8 +17,10 @@ import time
 if not __debug__:
     raise RuntimeError("gate must run with Python assertions enabled")
 
-ROOT = Path(__file__).resolve().parents[2]
-BIN = ROOT / "target/release/lazymise"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from native_release import host_target, release_binary
+
+BIN = release_binary(host_target())
 NESTED = b"nested lazymise sessions are disabled"
 NON_TTY = b"requires an interactive terminal (TTY)"
 ENTER_ALT = b"\x1b[?1049h"
@@ -40,7 +42,7 @@ elif args[:2] == ["tasks", "history"]:
     print("[]")
 elif args[0] == "run":
     name = args[-1]
-    tty = os.isatty(0) and os.isatty(1)
+    tty = [os.isatty(fd) for fd in (0, 1, 2)]
     marker = os.environ.get("LAZYMISE_NESTED")
     with (root / "calls.jsonl").open("a") as log:
         log.write(json.dumps({"name": name, "args": args, "tty": tty, "nested": marker, "pid": os.getpid()}) + "\n")
@@ -50,17 +52,17 @@ elif args[0] == "run":
     if result.returncode == 0 or b"nested lazymise sessions are disabled" not in result.stderr:
         sys.exit(92)
     if name == "smoke-bg":
-        assert not tty
+        assert tty == [False, False, False], tty
         print("SMOKE_BG_OUTPUT", flush=True)
     elif name == "smoke-fg":
-        assert tty
+        assert tty == [True, True, True], tty
         assert termios.tcgetattr(0)[3] & termios.ICANON
         print("SMOKE_FG_READY", flush=True)
         assert input() == "foreground-input"
         print("SMOKE_FG_INPUT_OK", flush=True)
         sys.exit(7)
     elif name == "smoke-hold":
-        assert not tty
+        assert tty == [False, False, False], tty
         print("SMOKE_HOLD_RUNNING", flush=True)
         time.sleep(30)
     else:
@@ -204,7 +206,7 @@ with tempfile.TemporaryDirectory(prefix="lazymise-pty-") as temp:
         assert tui.wait_exit() == 0
         tui.restored()
         calls = [json.loads(line) for line in (home / "calls.jsonl").read_text().splitlines()]
-        assert [(c["name"], c["tty"], c["nested"]) for c in calls] == [("smoke-bg", False, "1"), ("smoke-fg", True, "1"), ("smoke-hold", False, "1")], calls
+        assert [(c["name"], c["tty"], c["nested"]) for c in calls] == [("smoke-bg", [False] * 3, "1"), ("smoke-fg", [True] * 3, "1"), ("smoke-hold", [False] * 3, "1")], calls
         assert all(c["args"] == ["run", c["name"]] for c in calls), calls
         try:
             os.kill(calls[-1]["pid"], 0)

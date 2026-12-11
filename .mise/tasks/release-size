@@ -7,6 +7,10 @@ import subprocess
 import sys
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from native_release import ROOT, host_target, release_binary
+
+
 def check_size(binary: Path, target: str, budgets: dict) -> None:
     if not binary.is_file():
         raise ValueError(f"missing release binary: {binary}")
@@ -24,17 +28,16 @@ def check_size(binary: Path, target: str, budgets: dict) -> None:
 
 
 def main() -> None:
-    root = Path(__file__).resolve().parents[2]
-    host = next(line.split(": ", 1)[1] for line in subprocess.check_output(["rustc", "-Vv"], text=True).splitlines() if line.startswith("host: "))
+    host = host_target()
     if expected := os.environ.get("LAZYMISE_EXPECT_TARGET"):
         if host != expected:
             raise ValueError(f"expected native target {expected}, got {host}")
-    budgets = json.loads((root / ".mise/release-budgets.json").read_text())
-    check_size(root / "target/release/lazymise", host, budgets)
+    budgets = json.loads((ROOT / ".mise/release-budgets.json").read_text())
+    check_size(release_binary(host), host, budgets)
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, StopIteration, subprocess.CalledProcessError) as exc:
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         sys.exit(f"release-size: {exc}")

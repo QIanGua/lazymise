@@ -147,6 +147,43 @@ mod tests {
     }
 
     #[test]
+    fn jobs_menu_shortcuts_work_with_another_row_selected() {
+        let (mut app, _rx) = test_app();
+        app.state.active_panel = Panel::Jobs;
+        app.handle_event(key(KeyCode::Char('x')));
+        app.handle_event(key(KeyCode::Down));
+        let Overlay::ContextMenu {
+            items, selected, ..
+        } = &app.state.overlay
+        else {
+            panic!("expected Jobs menu");
+        };
+        assert_eq!(items[*selected].action, Action::JobKillSelected);
+        let hint = |action| {
+            &items
+                .iter()
+                .find(|item| item.action == action)
+                .unwrap()
+                .key_hint
+        };
+        assert!(hint(Action::JobInspect).is_empty());
+        let toggle_key = hint(Action::ToggleInternalCommands)
+            .parse::<char>()
+            .unwrap();
+        let was_visible = app.state.show_internal_commands;
+        app.handle_event(key(KeyCode::Char(toggle_key)));
+        assert_eq!(app.state.show_internal_commands, !was_visible);
+
+        app.handle_event(key(KeyCode::Char('x')));
+        app.handle_event(key(KeyCode::Down));
+        app.handle_event(key(KeyCode::Enter));
+        assert_eq!(
+            app.state.active_toast().unwrap().message,
+            "No running background job to kill"
+        );
+    }
+
+    #[test]
     fn panel_switching_zoom_and_per_panel_filter_isolation() {
         let (mut app, _rx) = test_app();
 

@@ -115,12 +115,12 @@ Normal-mode keybindings and aliases are defined in a single typed registry ([`sr
 | Key | Action |
 | --- | --- |
 | `1` / `2` / `3` / `4` / `5` | Switch active panel (`Tasks` / `Tools` / `Env` / `Config & Health` / `Jobs & Log`) <!-- key:FocusPanel(Tasks),FocusPanel(Tools),FocusPanel(Env),FocusPanel(Config),FocusPanel(Jobs) --> |
-| `j` / `k` (or `↓` / `↑`) | Move cursor or scroll detail down / up <!-- key:MoveDown,MoveUp --> |
-| `gg` / `G` (or `Home` / `End`) | Jump to top / bottom (`g` opens Generate on Config; `Home` works everywhere) <!-- key:MoveTop,MoveBottom --> |
-| `Ctrl-d` / `Ctrl-u` (or `PgDn` / `PgUp`) | Scroll half-page down / up <!-- key:HalfPageDown,HalfPageUp --> |
-| `h` / `l` (or `←` / `→`), `Tab` / `Shift-Tab` | Switch focus between Sidebar, Main detail, and Log drawer (`h`/`l` also fold/unfold Tasks groups) <!-- key:FocusLeft,FocusRight,CycleFocusNext,CycleFocusPrev --> |
+| `j` (`↓`) / `k` (`↑`) | Move cursor or scroll detail down / up <!-- key:MoveDown,MoveUp --> |
+| `gg` (`Home`) / `G` (`End`) | Jump to top / bottom (`g` opens Generate on Config; `Home` works everywhere) <!-- key:MoveTop,MoveBottom --> |
+| `Ctrl-d` (`PgDn`) / `Ctrl-u` (`PgUp`) | Scroll half-page down / up <!-- key:HalfPageDown,HalfPageUp --> |
+| `h` (`←`) / `l` (`→`) / `Tab` / `Shift-Tab` | Switch focus between Sidebar, Main detail, and Log drawer (`h`/`l` also fold/unfold Tasks groups) <!-- key:FocusLeft,FocusRight,CycleFocusNext,CycleFocusPrev --> |
 | `[` / `]` | Switch right pane sub-view <!-- key:PrevSubView,NextSubView --> |
-| `+` / `_` (also `=` / `-`) | Zoom screen in / out (`Normal` ↔ `Half` ↔ `Full`) <!-- key:ZoomIn,ZoomOut --> |
+| `+` (`=`) / `_` (`-`) | Zoom screen in / out (`Normal` ↔ `Half` ↔ `Full`) <!-- key:ZoomIn,ZoomOut --> |
 | `@` | Cycle Command Log & Jobs drawer (`Hidden` → `Compact` → `Expanded`) <!-- key:ToggleLogPanel --> |
 | `/` | Fuzzy filter current panel (`Enter` apply, `Esc` clear) <!-- key:OpenFilter --> |
 | `Esc` | Clear active filter or close overlay <!-- key:ClearFilter --> |
@@ -136,7 +136,7 @@ Normal-mode keybindings and aliases are defined in a single typed registry ([`sr
 
 | Key | Action |
 | --- | --- |
-| `Enter` / `b` | Run task in background with live ANSI output & top-right status; interactive/raw tasks run in foreground TTY (or fold group; auto-opens args form if required) <!-- key:TaskRunBackground --> |
+| `Enter`, `b` | Run task in background with live ANSI output & top-right status; interactive/raw tasks run in foreground TTY (or fold group; auto-opens args form if required) <!-- key:TaskRunBackground --> |
 | `T` | Run task in foreground interactive TTY <!-- key:TaskRunForeground --> |
 | `A` | Run task with arguments / `#USAGE` flags form <!-- key:TaskRunWithArgs --> |
 | `f` | Run task with `--force` (bypass `sources`/`outputs` cache) <!-- key:TaskRunForce --> |
@@ -148,7 +148,7 @@ Normal-mode keybindings and aliases are defined in a single typed registry ([`sr
 | `e` | Edit task source file in `$EDITOR` (fallback `$VISUAL`, default `nvim`) <!-- key:TaskEditSource --> |
 | `y` | Copy `mise run <task>` command to clipboard <!-- key:TaskCopyCommand --> |
 | `F` | Toggle auto-follow tailing in `Output` view <!-- key:TaskToggleAutoFollow --> |
-| `K` | Kill selected running background task process group <!-- key:JobKillSelected --> |
+| `K` | Terminate the selected task’s latest job if running. Otherwise target the selected log entry’s job, the previously selected job, or the newest running job, in that order. Signal the target’s process group only if running <!-- key:JobKillSelected --> |
 
 ### Panel `[2]` Tools
 
@@ -184,7 +184,7 @@ Normal-mode keybindings and aliases are defined in a single typed registry ([`sr
 
 | Key | Action |
 | --- | --- |
-| `Enter` / `e` | Edit selected config file in `$EDITOR` <!-- key:ConfigEditSelected --> |
+| `Enter`, `e` | Edit selected config file in `$EDITOR` <!-- key:ConfigEditSelected --> |
 | `t` | Trust / untrust selected config (`mise trust` / `--untrust`) <!-- key:ConfigToggleTrust --> |
 | `F` | Format `mise.toml` (`mise fmt`) <!-- key:ConfigFormat --> |
 | `D` | Refresh `mise doctor --json` diagnostics <!-- key:ConfigRefreshDoctor --> |
@@ -199,7 +199,7 @@ Normal-mode keybindings and aliases are defined in a single typed registry ([`sr
 | Key | Action |
 | --- | --- |
 | `Enter` | Inspect selected job output in main pane <!-- key:JobInspect --> |
-| `K` | Kill running background job process group <!-- key:JobKillSelected --> |
+| `K` | Target the selected log entry’s job, the previously selected job, or the newest running job, in that order. Signal the target’s process group only if running <!-- key:JobKillSelected --> |
 | `r` | Re-run selected command in background <!-- key:JobRerunSelected --> |
 | `y` | Copy exact CLI command to clipboard <!-- key:JobCopyCommand --> |
 | `c` | Clear completed entries from Command Log <!-- key:JobClearFinished --> |

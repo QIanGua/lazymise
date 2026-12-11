@@ -2,8 +2,6 @@ name: Check
 
 on:
   pull_request:
-  push:
-    branches: [main]
 
 permissions:
   contents: read
@@ -32,9 +30,3 @@ jobs:
         run: mise exec -- rustup component add rustfmt clippy --toolchain 1.100.1
       - name: Full release gate
         run: mise run check
-      - name: Upload checked release
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: lazymise-${{ matrix.target }}
-          path: target/release/lazymise
-          if-no-files-found: error

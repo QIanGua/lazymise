@@ -11,6 +11,7 @@
 
 # Rust build artifacts
 /target/
+/.mise/__pycache__/
 
 # Generated outputs & logs (keep directory placeholders)
 outputs/*

@@ -228,10 +228,18 @@ impl KeyBinding {
     fn primary_hint(&self) -> &str {
         &self.primary_display
     }
-    fn menu_hint(&self) -> String {
+    fn menu_hint(&self, panel: Panel) -> String {
         // Enter selects the current menu row; prefer a dispatchable character alias.
-        self.keys.iter().find(|seq| seq.second.is_none() && !seq.first.control && matches!(seq.first.code, KeyCode::Char(c) if !matches!(c, ' ' | 'j' | 'k' | 'q' | 'x')))
-            .map(|seq| seq.display()).unwrap_or_else(|| self.primary_hint().to_owned())
+        self.keys
+            .iter()
+            .find(|seq| {
+                seq.available(panel)
+                    && seq.second.is_none()
+                    && !seq.first.control
+                    && matches!(seq.first.code, KeyCode::Char(c) if !matches!(c, 'j' | 'k' | 'q' | 'x'))
+            })
+            .map(|seq| seq.display())
+            .unwrap_or_default()
     }
 }
 
@@ -1302,8 +1310,21 @@ pub fn help_entries(state: &AppState, query: &str) -> Vec<KeyBinding> {
 
 /// Contextual action menu items for the `x` modal based on the currently focused panel & selection.
 pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
-    let eff = KeyContext::from_state(state).effective_panel();
-    let mut items = match eff {
+    let panel = KeyContext::from_state(state).effective_panel();
+    let mut items = panel_items(state, panel);
+    for item in &mut items {
+        if let Some(binding) = all_bindings()
+            .iter()
+            .find(|b| b.applies(panel) && b.action == item.action)
+        {
+            item.key_hint = binding.menu_hint(panel);
+        }
+    }
+    items
+}
+
+fn panel_items(state: &AppState, panel: Panel) -> Vec<MenuItem> {
+    match panel {
         Panel::Tasks => {
             let task_name = state
                 .selected_task()
@@ -1734,21 +1755,12 @@ pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
                 command_preview: None,
             },
         ],
-    };
-    for item in &mut items {
-        item.key_hint = all_bindings()
-            .iter()
-            .find(|b| {
-                b.action == item.action && b.applies(eff) && b.keys.iter().any(|k| k.available(eff))
-            })
-            .map(KeyBinding::menu_hint)
-            .unwrap_or_default();
     }
-    items
 }
 
 /// Global Command Palette items (all actions across panels + quick task jumps), fuzzy-filtered.
 pub fn palette_items(state: &AppState, query: &str) -> Vec<MenuItem> {
+    let panel = KeyContext::from_state(state).effective_panel();
     let mut curated: Vec<_> = all_bindings()
         .iter()
         .filter_map(|binding| {
@@ -1756,7 +1768,7 @@ pub fn palette_items(state: &AppState, query: &str) -> Vec<MenuItem> {
             Some((
                 entry.order,
                 MenuItem {
-                    key_hint: binding.menu_hint(),
+                    key_hint: String::new(),
                     label: entry.label.into(),
                     description: entry.description.into(),
                     action: binding.action.clone(),
@@ -1769,16 +1781,26 @@ pub fn palette_items(state: &AppState, query: &str) -> Vec<MenuItem> {
     let mut items: Vec<MenuItem> = curated.into_iter().map(|(_, item)| item).collect();
 
     // Append current panel's contextual items that aren't duplicated by action
-    for item in context_menu_items(state) {
+    for item in panel_items(state, panel) {
         if !items.iter().any(|existing| existing.action == item.action) {
             items.push(item);
+        }
+    }
+
+    for item in &mut items {
+        if let Some(seq) = all_bindings()
+            .iter()
+            .find(|b| b.applies(panel) && b.action == item.action)
+            .and_then(|b| b.keys.iter().find(|seq| seq.available(panel)))
+        {
+            item.key_hint = seq.display();
         }
     }
 
     // Append quick-jump entries for all loaded mise tasks
     for task in &state.tasks {
         items.push(MenuItem {
-            key_hint: "Task".into(),
+            key_hint: String::new(),
             label: format!("Task: {}", task.name),
             description: if task.description.is_empty() {
                 format!("Jump to task `{}`", task.name)
@@ -1977,54 +1999,78 @@ mod tests {
     #[test]
     fn menu_palette_and_footer_hints_are_reachable() {
         for panel in Panel::ALL {
-            let state = AppState::new(PathBuf::from("/tmp/repo"), None, panel);
-            let ctx = KeyContext::from_state(&state);
-            for item in context_menu_items(&state) {
-                if item.key_hint.is_empty() {
-                    assert!(
-                        !all_bindings()
-                            .iter()
-                            .any(|b| b.action == item.action && b.applies(ctx.effective_panel()))
-                    );
-                } else {
-                    let binding = all_bindings()
-                        .iter()
-                        .find(|b| b.action == item.action && b.applies(ctx.effective_panel()))
-                        .unwrap();
-                    assert!(binding.keys.iter().any(
-                        |s| s.display() == item.key_hint && s.available(ctx.effective_panel())
-                    ));
+            let mut state = AppState::new(PathBuf::from("/tmp/repo"), None, panel);
+            for focus in [FocusArea::Sidebar, FocusArea::Main, FocusArea::Log] {
+                state.focus = focus;
+                let ctx = KeyContext::from_state(&state);
+                let dispatch = |hint: &str| {
+                    let code = match hint {
+                        "Enter" => KeyCode::Enter,
+                        "Space" => KeyCode::Char(' '),
+                        _ => KeyCode::Char(hint.parse::<char>().expect("single-key hint")),
+                    };
+                    resolve_key(key(code), ctx, &mut PendingChord::None)
+                };
+                let palette = palette_items(&state, "");
+                for item in context_menu_items(&state).iter().chain(&palette) {
+                    if !item.key_hint.is_empty() {
+                        assert_eq!(dispatch(&item.key_hint), Some(item.action.clone()));
+                    }
                 }
-            }
-            for item in palette_items(&state, "") {
-                if !item.key_hint.is_empty() {
-                    assert!(
-                        all_bindings().iter().any(|b| b.action == item.action
-                            && b.keys.iter().any(|s| s.display() == item.key_hint)),
-                        "{item:?}"
-                    );
-                }
-            }
-            for binding in help_entries(&state, "") {
-                if binding.scope == KeyScope::Global {
-                    assert!(
-                        binding
-                            .keys
-                            .iter()
-                            .all(|s| s.available(ctx.effective_panel()))
-                    );
-                }
-            }
-            for (hint, _) in footer_hints_for_state(&state) {
-                assert!(
-                    all_bindings().iter().any(|b| {
-                        b.applies(ctx.effective_panel())
-                            && b.keys
-                                .iter()
-                                .any(|s| s.display() == hint && s.available(ctx.effective_panel()))
-                    }),
-                    "unreachable footer {hint}"
+                let audit = palette
+                    .iter()
+                    .find(|item| item.action == Action::ToolRunAudit)
+                    .unwrap();
+                assert_eq!(
+                    audit.key_hint.as_str(),
+                    if ctx.effective_panel() == Panel::Tools {
+                        "A"
+                    } else {
+                        ""
+                    }
                 );
+                if ctx.effective_panel() == Panel::Jobs {
+                    assert_eq!(
+                        palette
+                            .iter()
+                            .find(|item| item.action == Action::JobInspect)
+                            .unwrap()
+                            .key_hint,
+                        "Enter"
+                    );
+                }
+                let (local, global) = footer_hint_groups_for_state(&state);
+                for (scope, hints) in [
+                    (KeyScope::Panel(ctx.effective_panel()), local),
+                    (KeyScope::Global, global),
+                ] {
+                    for (hint, label) in hints {
+                        let binding = all_bindings()
+                            .iter()
+                            .find(|b| {
+                                b.scope == scope
+                                    && if scope == KeyScope::Global {
+                                        b.show_in_footer && b.label == label
+                                    } else if matches!(label, "unuse" | "uninstall") {
+                                        b.action == Action::ToolRemoveSelected
+                                    } else {
+                                        b.label == label
+                                    }
+                            })
+                            .unwrap();
+                        assert_eq!(dispatch(hint), Some(binding.action.clone()));
+                    }
+                }
+                for binding in help_entries(&state, "") {
+                    if binding.scope == KeyScope::Global {
+                        assert!(
+                            binding
+                                .keys
+                                .iter()
+                                .all(|s| s.available(ctx.effective_panel()))
+                        );
+                    }
+                }
             }
         }
     }
