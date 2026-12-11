@@ -97,7 +97,10 @@ pub fn render_summary_card(
             }
             spans.push(Span::styled(format!("{glyph} "), gstyle));
             spans.push(Span::styled(
-                format!("{}  ", truncate_display(task_leaf_name(task), max_w.saturating_sub(used + 3))),
+                format!(
+                    "{}  ",
+                    truncate_display(task_leaf_name(task), max_w.saturating_sub(used + 3))
+                ),
                 theme::primary(),
             ));
             used += pw;
@@ -113,12 +116,7 @@ pub fn render_summary_card(
 }
 
 /// Render the expanded `[1] TASKS` accordion sidebar with collapsible tree and status badges.
-pub fn render_sidebar(
-    frame: &mut Frame,
-    state: &mut AppState,
-    area: Rect,
-    layout: &mut LayoutMap,
-) {
+pub fn render_sidebar(frame: &mut Frame, state: &mut AppState, area: Rect, layout: &mut LayoutMap) {
     if area.height == 0 || area.width == 0 {
         return;
     }
@@ -183,8 +181,7 @@ pub fn render_sidebar(
             "No mise tasks found in this workspace.".to_string()
         };
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(msg, theme::muted())))
-                .wrap(Wrap { trim: true }),
+            Paragraph::new(Line::from(Span::styled(msg, theme::muted()))).wrap(Wrap { trim: true }),
             inner,
         );
         return;
@@ -215,7 +212,8 @@ pub fn render_sidebar(
                     theme::section_header()
                 };
                 let count_str = format!(" ({count})");
-                let name_budget = inner_w.saturating_sub(UnicodeWidthStr::width(count_str.as_str()) + 3);
+                let name_budget =
+                    inner_w.saturating_sub(UnicodeWidthStr::width(count_str.as_str()) + 3);
                 ListItem::new(Line::from(vec![
                     Span::styled(format!("{arrow} "), theme::muted()),
                     Span::styled(truncate_display(key, name_budget), key_style),
@@ -296,12 +294,7 @@ pub fn render_sidebar(
 }
 
 /// Render the right multi-subview main pane for `[1] TASKS` (`Spec | Output | Deps | History`).
-pub fn render_main(
-    frame: &mut Frame,
-    state: &mut AppState,
-    area: Rect,
-    layout: &mut LayoutMap,
-) {
+pub fn render_main(frame: &mut Frame, state: &mut AppState, area: Rect, layout: &mut LayoutMap) {
     if area.height == 0 || area.width == 0 {
         return;
     }
@@ -386,7 +379,9 @@ fn build_spec_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
         return empty_state_lines(
             "No Task Selected",
             "Select a task from the left sidebar to inspect its specification and script.",
-            Some("Press Enter to run foreground, b for background, A for arguments, or x for menu."),
+            Some(
+                "Press Enter to run foreground, b for background, A for arguments, or x for menu.",
+            ),
         );
     };
 
@@ -408,7 +403,10 @@ fn build_spec_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
     }
 
     let mut meta_spans = vec![
-        Span::styled(format!("{:<10} ", "SCOPE"), theme::muted().add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format!("{:<10} ", "SCOPE"),
+            theme::muted().add_modifier(Modifier::BOLD),
+        ),
         Span::styled(scope, theme::accent()),
     ];
     if !task.tags.is_empty() {
@@ -417,16 +415,26 @@ fn build_spec_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
     }
     meta_spans.push(Span::styled("   CACHE: ", theme::muted()));
     if task.cache_enabled() {
-        meta_spans.push(Span::styled(format!("{} hash", glyphs::CACHE), theme::success()));
+        meta_spans.push(Span::styled(
+            format!("{} hash", glyphs::CACHE),
+            theme::success(),
+        ));
     } else if task.has_mtime_cache() {
-        meta_spans.push(Span::styled(format!("{} mtime", glyphs::CACHE), theme::accent()));
+        meta_spans.push(Span::styled(
+            format!("{} mtime", glyphs::CACHE),
+            theme::accent(),
+        ));
     } else {
         meta_spans.push(Span::styled("off", theme::muted()));
     }
     lines.push(Line::from(meta_spans));
 
     if !task.aliases.is_empty() {
-        lines.push(kv_line("ALIASES", task.aliases.join(", "), theme::primary()));
+        lines.push(kv_line(
+            "ALIASES",
+            task.aliases.join(", "),
+            theme::primary(),
+        ));
     }
     if let Some(path) = task.editable_path() {
         lines.push(kv_line(
@@ -566,7 +574,9 @@ fn build_output_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
         return empty_state_lines(
             &format!("No Background Output for `{}`", task.name),
             "This task has not been run in the background during this session.",
-            Some("Press `Enter` to run in background (live ANSI stream), or `T` for foreground TTY."),
+            Some(
+                "Press `Enter` to run in background (live ANSI stream), or `T` for foreground TTY.",
+            ),
         );
     };
 
@@ -659,7 +669,11 @@ fn build_deps_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
         && !state.task_deps_cache.contains_key(&task.name)
     {
         lines.push(Line::from(Span::styled(
-            format!("  {} Loading `mise tasks deps {}`…", state.spinner_char(), task.name),
+            format!(
+                "  {} Loading `mise tasks deps {}`…",
+                state.spinner_char(),
+                task.name
+            ),
             theme::accent(),
         )));
         return lines;
@@ -674,7 +688,8 @@ fn build_deps_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
             let mut rest = String::new();
             let mut seen_text = false;
             for ch in raw.chars() {
-                if !seen_text && matches!(ch, ' ' | '│' | '├' | '└' | '─' | '|' | '+' | '-') {
+                if !seen_text && matches!(ch, ' ' | '│' | '├' | '└' | '─' | '|' | '+' | '-')
+                {
                     prefix.push(ch);
                 } else {
                     seen_text = true;
@@ -780,9 +795,18 @@ fn build_history_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
     }
 
     lines.push(Line::from(vec![
-        Span::styled(format!("  {:<8} ", "STATUS"), theme::muted().add_modifier(Modifier::BOLD)),
-        Span::styled(format!("{:<20} ", "STARTED"), theme::muted().add_modifier(Modifier::BOLD)),
-        Span::styled(format!("{:<10} ", "DURATION"), theme::muted().add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format!("  {:<8} ", "STATUS"),
+            theme::muted().add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("{:<20} ", "STARTED"),
+            theme::muted().add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("{:<10} ", "DURATION"),
+            theme::muted().add_modifier(Modifier::BOLD),
+        ),
         Span::styled("ARGS", theme::muted().add_modifier(Modifier::BOLD)),
     ]));
 

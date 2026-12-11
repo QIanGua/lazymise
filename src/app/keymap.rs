@@ -1,8 +1,6 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::action::{
-    Action, ConfigSubView, FocusArea, Panel, TaskSubView, ToolScope, ToolSubView,
-};
+use crate::action::{Action, ConfigSubView, FocusArea, Panel, TaskSubView, ToolScope, ToolSubView};
 use crate::app::state::{AppState, MenuItem};
 use crate::model::fuzzy::fuzzy_match;
 
@@ -918,7 +916,8 @@ pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
                 MenuItem {
                     key_hint: "Enter".into(),
                     label: "Run task (background)".into(),
-                    description: "Run in background with live ANSI output & top-right status".into(),
+                    description: "Run in background with live ANSI output & top-right status"
+                        .into(),
                     action: Action::TaskRunBackground,
                     command_preview: Some(
                         state.format_mise_command(&["run".into(), task_name.clone()]),
@@ -990,9 +989,7 @@ pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
                     label: "Copy run command".into(),
                     description: "Copy exact `mise run` CLI command".into(),
                     action: Action::TaskCopyCommand,
-                    command_preview: Some(
-                        state.format_mise_command(&["run".into(), task_name]),
-                    ),
+                    command_preview: Some(state.format_mise_command(&["run".into(), task_name])),
                 },
                 MenuItem {
                     key_hint: "H".into(),
@@ -1155,7 +1152,9 @@ pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
                     label: "Add env variable".into(),
                     description: "Set a new key=value in mise config".into(),
                     action: Action::EnvAddNew,
-                    command_preview: Some(state.format_mise_command(&["set".into(), "KEY=VAL".into()])),
+                    command_preview: Some(
+                        state.format_mise_command(&["set".into(), "KEY=VAL".into()]),
+                    ),
                 },
                 MenuItem {
                     key_hint: "e".into(),
@@ -1221,9 +1220,7 @@ pub fn context_menu_items(state: &AppState) -> Vec<MenuItem> {
                     label: "Toggle trust".into(),
                     description: "Trust or untrust selected config".into(),
                     action: Action::ConfigToggleTrust,
-                    command_preview: Some(
-                        state.format_mise_command(&["trust".into(), cfg_path]),
-                    ),
+                    command_preview: Some(state.format_mise_command(&["trust".into(), cfg_path])),
                 },
                 MenuItem {
                     key_hint: "F".into(),
@@ -1717,7 +1714,10 @@ mod tests {
             focus: FocusArea::Sidebar,
         };
         // `gg` chord -> MoveTop
-        assert_eq!(resolve_key(key(KeyCode::Char('g')), ctx_tasks, &mut chord), None);
+        assert_eq!(
+            resolve_key(key(KeyCode::Char('g')), ctx_tasks, &mut chord),
+            None
+        );
         assert_eq!(chord, PendingChord::G);
         assert_eq!(
             resolve_key(key(KeyCode::Char('g')), ctx_tasks, &mut chord),
@@ -1726,7 +1726,10 @@ mod tests {
         assert_eq!(chord, PendingChord::None);
 
         // `za` chord -> TaskToggleFold
-        assert_eq!(resolve_key(key(KeyCode::Char('z')), ctx_tasks, &mut chord), None);
+        assert_eq!(
+            resolve_key(key(KeyCode::Char('z')), ctx_tasks, &mut chord),
+            None
+        );
         assert_eq!(
             resolve_key(key(KeyCode::Char('a')), ctx_tasks, &mut chord),
             Some(Action::TaskToggleFold)
@@ -1769,7 +1772,11 @@ mod tests {
         assert!(filtered.iter().any(|b| b.action == Action::ToolRunAudit));
 
         let palette = palette_items(&state, "doctor");
-        assert!(palette.iter().any(|m| m.action == Action::ConfigRefreshDoctor));
+        assert!(
+            palette
+                .iter()
+                .any(|m| m.action == Action::ConfigRefreshDoctor)
+        );
     }
 
     #[test]

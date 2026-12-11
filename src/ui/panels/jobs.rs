@@ -20,12 +20,7 @@ pub fn visible_entries(state: &AppState) -> Vec<&CommandLogEntry> {
 }
 
 /// Render `[5] COMMAND LOG & JOBS` as a full sidebar (used on narrow screens or Full zoom).
-pub fn render_sidebar(
-    frame: &mut Frame,
-    state: &mut AppState,
-    area: Rect,
-    layout: &mut LayoutMap,
-) {
+pub fn render_sidebar(frame: &mut Frame, state: &mut AppState, area: Rect, layout: &mut LayoutMap) {
     let focused = state.active_panel == Panel::Jobs
         && (state.focus == FocusArea::Sidebar || state.focus == FocusArea::Log);
     let inner = render_jobs_list(frame, state, area, focused, false);
@@ -45,29 +40,25 @@ pub fn render_log_drawer(
 }
 
 /// Render the right main pane when `[5] JOBS & LOG` is active: full ANSI output or command metadata.
-pub fn render_main(
-    frame: &mut Frame,
-    state: &mut AppState,
-    area: Rect,
-    layout: &mut LayoutMap,
-) {
+pub fn render_main(frame: &mut Frame, state: &mut AppState, area: Rect, layout: &mut LayoutMap) {
     if area.height == 0 || area.width == 0 {
         return;
     }
 
     let focused = state.active_panel == Panel::Jobs && state.focus == FocusArea::Main;
-    let right_hint = Some(Line::from(vec![
-        Span::styled(
-            if state.auto_follow {
-                " FOLLOW:ON "
-            } else {
-                " FOLLOW:OFF "
-            },
-            theme::muted(),
-        ),
-    ]));
+    let right_hint = Some(Line::from(vec![Span::styled(
+        if state.auto_follow {
+            " FOLLOW:ON "
+        } else {
+            " FOLLOW:OFF "
+        },
+        theme::muted(),
+    )]));
     let block = panel_block(
-        Line::from(vec![Span::styled(" JOB OUTPUT & COMMAND DETAIL ", theme::panel_title(focused))]),
+        Line::from(vec![Span::styled(
+            " JOB OUTPUT & COMMAND DETAIL ",
+            theme::panel_title(focused),
+        )]),
         right_hint,
         focused,
     );
@@ -161,7 +152,11 @@ fn render_jobs_list(
         right_spans.push(Span::raw(" "));
     }
 
-    let block = panel_block(Line::from(title_spans), Some(Line::from(right_spans)), focused);
+    let block = panel_block(
+        Line::from(title_spans),
+        Some(Line::from(right_spans)),
+        focused,
+    );
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -178,11 +173,11 @@ fn render_jobs_list(
                 state.command_log.len()
             )
         } else {
-            "Command log ready — executed mise commands and background jobs appear here.".to_string()
+            "Command log ready — executed mise commands and background jobs appear here."
+                .to_string()
         };
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(msg, theme::muted())))
-                .wrap(Wrap { trim: true }),
+            Paragraph::new(Line::from(Span::styled(msg, theme::muted()))).wrap(Wrap { trim: true }),
             inner,
         );
         return inner;
@@ -270,10 +265,21 @@ fn build_job_detail_lines(state: &AppState, width: usize) -> Vec<Line<'static>> 
             ),
         };
 
-        lines.push(kv_line("JOB", format!("#{} — {}", job.id.0, job.label), theme::label()));
-        lines.push(kv_line("COMMAND", job.command_display.clone(), theme::primary()));
+        lines.push(kv_line(
+            "JOB",
+            format!("#{} — {}", job.id.0, job.label),
+            theme::label(),
+        ));
+        lines.push(kv_line(
+            "COMMAND",
+            job.command_display.clone(),
+            theme::primary(),
+        ));
         let mut status_spans = vec![
-            Span::styled(format!("{:<10} ", "STATUS"), theme::muted().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!("{:<10} ", "STATUS"),
+                theme::muted().add_modifier(Modifier::BOLD),
+            ),
             Span::styled(st_label, st_style),
             Span::styled(format!("   DURATION: {dur}"), theme::muted()),
         ];
@@ -330,7 +336,10 @@ fn build_job_detail_lines(state: &AppState, width: usize) -> Vec<Line<'static>> 
         lines.push(Line::from(""));
         lines.push(Line::from(vec![
             Span::styled("  Actions: ", theme::label()),
-            Span::styled("y: copy command   r: rerun   c: clear finished   i: toggle internal", theme::muted()),
+            Span::styled(
+                "y: copy command   r: rerun   c: clear finished   i: toggle internal",
+                theme::muted(),
+            ),
         ]));
         return lines;
     }

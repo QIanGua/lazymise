@@ -15,14 +15,14 @@ use serde::de::DeserializeOwned;
 use crate::action::ProfileSpec;
 use crate::events::{CommandLogEntry, CommandSource, JobStatus};
 
-pub use self::schema::{
-    flatten_settings, parse_daemons_json, parse_deps_list, parse_env_paths,
-    parse_settings_extended_json, parse_task_deps, parse_tracked_configs, parse_trust_show,
-};
 use self::schema::{
     AuditReport, ConfigExplainItem, ConfigFileEntry, DaemonEntry, DepEntry, DoctorReport,
     MiseEnvExtendedMap, MiseTask, MiseToolsMap, MiseVarsMap, OutdatedMap, RegistryEntry,
     SettingEntry, TaskHistoryEntry, ToolDetail, TrustEntry,
+};
+pub use self::schema::{
+    flatten_settings, parse_daemons_json, parse_deps_list, parse_env_paths,
+    parse_settings_extended_json, parse_task_deps, parse_tracked_configs, parse_trust_show,
 };
 
 pub const HOT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -254,7 +254,8 @@ impl MiseClient {
         if out.stdout.trim().is_empty() {
             return Ok((MiseToolsMap::new(), out));
         }
-        let tools = serde_json::from_str(&out.stdout).context("failed to parse `mise ls --json`")?;
+        let tools =
+            serde_json::from_str(&out.stdout).context("failed to parse `mise ls --json`")?;
         Ok((tools, out))
     }
 
@@ -469,7 +470,8 @@ impl MiseClient {
         if out.exit_code != 0 || out.stdout.trim().is_empty() {
             return Ok((MiseVarsMap::new(), out));
         }
-        let map = serde_json::from_str(&out.stdout).context("failed to parse `mise vars --json`")?;
+        let map =
+            serde_json::from_str(&out.stdout).context("failed to parse `mise vars --json`")?;
         Ok((map, out))
     }
 
@@ -619,8 +621,8 @@ impl MiseClient {
                 out.stderr.trim()
             );
         }
-        let parsed =
-            serde_json::from_str(&out.stdout).with_context(|| format!("failed to parse `{label}`"))?;
+        let parsed = serde_json::from_str(&out.stdout)
+            .with_context(|| format!("failed to parse `{label}`"))?;
         Ok((parsed, out))
     }
 
@@ -730,7 +732,9 @@ pub fn run_command_with_timeout(
             }
             Err(err) => {
                 kill_child_tree(&mut child, child_pid);
-                break Err(anyhow::anyhow!("failed waiting for `{command_display}`: {err}"));
+                break Err(anyhow::anyhow!(
+                    "failed waiting for `{command_display}`: {err}"
+                ));
             }
         }
     };
@@ -834,7 +838,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("lazymise-{prefix}-{}-{nanos}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("lazymise-{prefix}-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -940,7 +945,10 @@ mod tests {
         assert_eq!(build.tools["node"], "20, 22");
         assert_eq!(build.run, vec!["cargo build --release", "task: post-check"]);
         assert_eq!(build.history.as_ref().unwrap().runs, 3);
-        assert_eq!(build.editable_path(), Some("/Users/qlong/MyCli/lazymise/mise.toml"));
+        assert_eq!(
+            build.editable_path(),
+            Some("/Users/qlong/MyCli/lazymise/mise.toml")
+        );
 
         let web = &tasks[1];
         assert_eq!(web.group_key(), "//apps/web");
@@ -1192,7 +1200,10 @@ mod tests {
             keys,
             vec!["auto_install", "python.uv_venv_auto", "self_update.auto"]
         );
-        assert_eq!(entries[1].value, serde_json::Value::String("source".to_string()));
+        assert_eq!(
+            entries[1].value,
+            serde_json::Value::String("source".to_string())
+        );
         assert_eq!(entries[1].kind, "boolean | string");
     }
 
@@ -1239,8 +1250,9 @@ mod tests {
         assert_eq!(deps[1].name, "npm");
         assert_eq!(deps[1].status, "stale");
 
-        let daemons_map =
-            parse_daemons_json(r#"{"postgres":{"status":"running","pid":4242,"url":"postgres://localhost:5432"}}"#);
+        let daemons_map = parse_daemons_json(
+            r#"{"postgres":{"status":"running","pid":4242,"url":"postgres://localhost:5432"}}"#,
+        );
         assert_eq!(daemons_map.len(), 1);
         assert_eq!(daemons_map[0].name, "postgres");
         assert_eq!(daemons_map[0].pid, Some(4242));

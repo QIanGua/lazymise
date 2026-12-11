@@ -424,11 +424,21 @@ mod tests {
     #[test]
     fn detects_no_color_and_terminal_color_depths() {
         assert_eq!(
-            detect_color_capability_from(Some("1"), None, Some("truecolor"), Some("xterm-256color")),
+            detect_color_capability_from(
+                Some("1"),
+                None,
+                Some("truecolor"),
+                Some("xterm-256color")
+            ),
             ColorCapability::NoColor
         );
         assert_eq!(
-            detect_color_capability_from(Some(""), Some("0"), Some("truecolor"), Some("xterm-256color")),
+            detect_color_capability_from(
+                Some(""),
+                Some("0"),
+                Some("truecolor"),
+                Some("xterm-256color")
+            ),
             ColorCapability::NoColor
         );
         assert_eq!(

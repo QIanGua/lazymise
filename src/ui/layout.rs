@@ -315,7 +315,12 @@ mod tests {
     #[test]
     fn computes_wide_narrow_half_and_full_layouts() {
         let wide = Rect::new(0, 0, 140, 40);
-        let normal = compute_layout(wide, FocusArea::Sidebar, ScreenMode::Normal, LogPanelMode::Compact);
+        let normal = compute_layout(
+            wide,
+            FocusArea::Sidebar,
+            ScreenMode::Normal,
+            LogPanelMode::Compact,
+        );
         assert!(!normal.is_narrow);
         assert_eq!(normal.header.height, 1);
         assert_eq!(normal.footer.height, 1);
@@ -324,16 +329,31 @@ mod tests {
         assert!(normal.main.is_some());
         assert!(normal.sidebar.unwrap().width < normal.main.unwrap().width);
 
-        let half_sidebar = compute_layout(wide, FocusArea::Sidebar, ScreenMode::Half, LogPanelMode::Compact);
+        let half_sidebar = compute_layout(
+            wide,
+            FocusArea::Sidebar,
+            ScreenMode::Half,
+            LogPanelMode::Compact,
+        );
         assert!(half_sidebar.sidebar.unwrap().width > half_sidebar.main.unwrap().width);
 
-        let full_main = compute_layout(wide, FocusArea::Main, ScreenMode::Full, LogPanelMode::Compact);
+        let full_main = compute_layout(
+            wide,
+            FocusArea::Main,
+            ScreenMode::Full,
+            LogPanelMode::Compact,
+        );
         assert!(full_main.sidebar.is_none());
         assert!(full_main.log.is_none());
         assert_eq!(full_main.main.unwrap().width, 140);
 
         let narrow = Rect::new(0, 0, 80, 24);
-        let narrow_side = compute_layout(narrow, FocusArea::Sidebar, ScreenMode::Normal, LogPanelMode::Hidden);
+        let narrow_side = compute_layout(
+            narrow,
+            FocusArea::Sidebar,
+            ScreenMode::Normal,
+            LogPanelMode::Hidden,
+        );
         assert!(narrow_side.is_narrow);
         assert!(narrow_side.sidebar.is_some());
         assert!(narrow_side.main.is_none());
@@ -359,7 +379,11 @@ mod tests {
             ..Default::default()
         };
         map.main_subtabs.push((1, Rect::new(60, 1, 8, 1)));
-        map.register_sidebar_panel(Panel::Tasks, Rect::new(0, 1, 40, 20), Rect::new(1, 2, 38, 18));
+        map.register_sidebar_panel(
+            Panel::Tasks,
+            Rect::new(0, 1, 40, 20),
+            Rect::new(1, 2, 38, 18),
+        );
 
         assert_eq!(map.hit_test(22, 0, 0), Some(HitTarget::HeaderProfile));
         assert_eq!(map.hit_test(62, 1, 0), Some(HitTarget::MainSubTab(1)));

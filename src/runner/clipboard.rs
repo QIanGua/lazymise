@@ -38,7 +38,11 @@ pub fn copy_to_clipboard_detailed(text: &str) -> Result<ClipboardMethod> {
     } else {
         &[
             ("wl-copy", &[], ClipboardMethod::WlCopy),
-            ("xclip", &["-selection", "clipboard"], ClipboardMethod::Xclip),
+            (
+                "xclip",
+                &["-selection", "clipboard"],
+                ClipboardMethod::Xclip,
+            ),
             ("xsel", &["--clipboard", "--input"], ClipboardMethod::Xsel),
         ]
     };

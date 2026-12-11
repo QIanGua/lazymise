@@ -304,7 +304,9 @@ mod tests {
     fn checks_command_existence() {
         assert!(command_exists("sh"));
         assert!(!command_exists(""));
-        assert!(!command_exists("definitely_nonexistent_binary_lazymise_xyz"));
+        assert!(!command_exists(
+            "definitely_nonexistent_binary_lazymise_xyz"
+        ));
     }
 
     #[test]

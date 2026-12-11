@@ -54,8 +54,16 @@ mod tests {
 
     #[test]
     fn parses_env_dir_and_legacy_templates_tab_alias() {
-        let cli = Cli::try_parse_from(["lazymise", "-C", "/tmp/demo", "-E", "dev", "--tab", "templates"])
-            .unwrap();
+        let cli = Cli::try_parse_from([
+            "lazymise",
+            "-C",
+            "/tmp/demo",
+            "-E",
+            "dev",
+            "--tab",
+            "templates",
+        ])
+        .unwrap();
         assert_eq!(cli.dir, Some(PathBuf::from("/tmp/demo")));
         assert_eq!(cli.env.as_deref(), Some("dev"));
         assert_eq!(Panel::from(cli.tab), Panel::Config);

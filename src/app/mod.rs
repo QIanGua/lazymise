@@ -126,11 +126,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let loader = MiseLoader::new(PathBuf::from("/tmp/lazymise-unit-test"), tx.clone());
         let runner = BackgroundRunner::new(tx);
-        let mut state = AppState::new(
-            PathBuf::from("/tmp/lazymise-unit-test"),
-            None,
-            Panel::Tasks,
-        );
+        let mut state = AppState::new(PathBuf::from("/tmp/lazymise-unit-test"), None, Panel::Tasks);
         state.generation = loader.next_generation();
         let app = App {
             state,
@@ -402,10 +398,8 @@ mod tests {
         app.state.detail_scroll.content_len = 50;
         app.state.detail_scroll.viewport_height = 10;
         app.layout_map.main_area = Rect::new(40, 2, 60, 20);
-        app.layout_map.main_subtabs = vec![
-            (0, Rect::new(41, 2, 8, 1)),
-            (1, Rect::new(50, 2, 8, 1)),
-        ];
+        app.layout_map.main_subtabs =
+            vec![(0, Rect::new(41, 2, 8, 1)), (1, Rect::new(50, 2, 8, 1))];
 
         // Hover scroll over Main scrolls detail_scroll even while Sidebar is focused!
         assert_eq!(app.state.focus, FocusArea::Sidebar);
@@ -429,7 +423,12 @@ mod tests {
         assert_eq!(app.state.focus, FocusArea::Main);
 
         // Verify ToolScope cycling via direct action
-        reducer::apply_action(&mut app.state, Action::ToolCycleScope, &app.loader, &app.runner);
+        reducer::apply_action(
+            &mut app.state,
+            Action::ToolCycleScope,
+            &app.loader,
+            &app.runner,
+        );
         assert_eq!(app.state.tool_scope, ToolScope::Active);
     }
 
@@ -453,7 +452,10 @@ mod tests {
         }
         app.handle_event(key(KeyCode::Enter));
         assert!(matches!(app.state.overlay, Overlay::None));
-        assert_eq!(app.state.config_subview, crate::action::ConfigSubView::Doctor);
+        assert_eq!(
+            app.state.config_subview,
+            crate::action::ConfigSubView::Doctor
+        );
 
         // EnvSetForm (`3` -> `a` -> type key, Tab, type val, Enter -> Confirm `mise set FOO=bar`)
         app.handle_event(key(KeyCode::Char('3')));

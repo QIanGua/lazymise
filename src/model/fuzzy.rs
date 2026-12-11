@@ -84,8 +84,8 @@ pub fn fuzzy_match(query: &str, text: &str) -> Option<FuzzyMatch> {
     };
 
     let mut score = raw_score;
-    let is_prefix = matched_indices.first() == Some(&0)
-        && matched_indices.windows(2).all(|w| w[1] == w[0] + 1);
+    let is_prefix =
+        matched_indices.first() == Some(&0) && matched_indices.windows(2).all(|w| w[1] == w[0] + 1);
     if is_prefix {
         score += EXACT_PREFIX_BONUS;
     }

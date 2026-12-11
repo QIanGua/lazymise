@@ -313,10 +313,7 @@ pub fn classify_source(workdir: &Path, source: Option<&str>, tool: Option<&str>)
     };
 
     let src_path = Path::new(src);
-    let file_name = src_path
-        .file_name()
-        .and_then(|f| f.to_str())
-        .unwrap_or(src);
+    let file_name = src_path.file_name().and_then(|f| f.to_str()).unwrap_or(src);
 
     if is_local_source_name(file_name) {
         return EnvSourceKind::Local;
@@ -422,7 +419,10 @@ mod tests {
         redacted_keys.insert("CUSTOM_OFFICIAL_SECRET".to_string());
 
         let mut vars = BTreeMap::new();
-        vars.insert("app_name".to_string(), Value::String("lazymise".to_string()));
+        vars.insert(
+            "app_name".to_string(),
+            Value::String("lazymise".to_string()),
+        );
 
         EnvViewModel {
             raw_extended,
@@ -485,7 +485,10 @@ mod tests {
         }
         // Standard non-secret keys must not be falsely redacted
         for safe in ["PWD", "OLDPWD", "RUST_LOG", "OUT_DIR", "PATH", "EDITOR"] {
-            assert!(!EnvRow::is_sensitive_key(safe), "unexpected sensitive: {safe}");
+            assert!(
+                !EnvRow::is_sensitive_key(safe),
+                "unexpected sensitive: {safe}"
+            );
         }
 
         let mut vm = sample_env_vm();
@@ -513,10 +516,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let existing_dir = std::env::temp_dir().join(format!(
-            "lazymise-env-path-{}-{nanos}",
-            std::process::id()
-        ));
+        let existing_dir =
+            std::env::temp_dir().join(format!("lazymise-env-path-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&existing_dir).unwrap();
         let missing_dir = existing_dir.join("does-not-exist");
 

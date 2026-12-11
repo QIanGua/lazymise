@@ -572,17 +572,11 @@ impl MiseLoader {
 
         match ext_res {
             Ok((extended, out)) => {
-                let redacted_keys: BTreeSet<String> = redacted_res
-                    .ok()
-                    .and_then(Result::ok)
-                    .unwrap_or_default();
+                let redacted_keys: BTreeSet<String> =
+                    redacted_res.ok().and_then(Result::ok).unwrap_or_default();
                 let paths = paths_res.ok().and_then(Result::ok).unwrap_or_default();
                 let vars = vars_res.ok().and_then(Result::ok).unwrap_or_default();
-                let summary = Some(format!(
-                    "{} vars, {} paths",
-                    extended.len(),
-                    paths.len()
-                ));
+                let summary = Some(format!("{} vars, {} paths", extended.len(), paths.len()));
                 let log = out.to_log_entry_with_summary(
                     self.next_log_id(),
                     CommandSource::Internal,

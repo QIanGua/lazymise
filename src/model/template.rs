@@ -112,7 +112,11 @@ pub fn build_scaffold_catalog(custom_templates: &[WorkspaceTemplate]) -> Vec<Sca
             command_preview: target.command_preview.to_string(),
             kind: ScaffoldKind::MiseGenerate {
                 subcommand: target.subcommand.to_string(),
-                args: target.default_args.iter().map(|s| (*s).to_string()).collect(),
+                args: target
+                    .default_args
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
             },
         });
     }
@@ -241,10 +245,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let base = std::env::temp_dir().join(format!(
-            "lazymise-templates-{}-{nanos}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("lazymise-templates-{}-{nanos}", std::process::id()));
         let rust_tpl = base.join("rust-cli");
         let ignored_hidden = base.join(".git");
         let ignored_underscore = base.join("_shared");
@@ -260,7 +262,11 @@ mod tests {
         assert_eq!(discovered.len(), 1);
         assert_eq!(discovered[0].name, "rust-cli");
         assert_eq!(discovered[0].files, vec!["mise.toml", "src/main.rs"]);
-        assert!(discovered[0].mise_toml_preview.contains("rust = \"stable\""));
+        assert!(
+            discovered[0]
+                .mise_toml_preview
+                .contains("rust = \"stable\"")
+        );
 
         let catalog = build_scaffold_catalog(&discovered);
         assert_eq!(catalog.len(), OFFICIAL_GENERATE_TARGETS.len() + 1);

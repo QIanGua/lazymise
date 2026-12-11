@@ -417,10 +417,7 @@ mod tests {
                 .add_modifier(Modifier::ITALIC | Modifier::UNDERLINED)
         );
         assert_eq!(line.spans[3].content, " end");
-        assert_eq!(
-            line.spans[3].style,
-            base.add_modifier(Modifier::UNDERLINED)
-        );
+        assert_eq!(line.spans[3].style, base.add_modifier(Modifier::UNDERLINED));
     }
 
     #[test]
@@ -449,7 +446,8 @@ mod tests {
 
     #[test]
     fn strips_non_sgr_csi_osc_and_truncated_sequences() {
-        let input = "\x1b[2K\x1b[?25l\x1b]8;;https://mise.jdx.dev\x07mise\x1b]8;;\x07 ok\x1b[38;2;10";
+        let input =
+            "\x1b[2K\x1b[?25l\x1b]8;;https://mise.jdx.dev\x07mise\x1b]8;;\x07 ok\x1b[38;2;10";
         assert_eq!(strip_ansi(input), "mise ok");
         let line = parse_ansi_line(input, Style::default());
         let joined: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
@@ -458,10 +456,7 @@ mod tests {
 
     #[test]
     fn handles_carriage_return_overwrite_and_trailing_cr() {
-        let line = parse_ansi_line(
-            "\x1b[33m10%\r\x1b[32m100% done\x1b[0m\r",
-            Style::default(),
-        );
+        let line = parse_ansi_line("\x1b[33m10%\r\x1b[32m100% done\x1b[0m\r", Style::default());
         assert_eq!(line.spans.len(), 1);
         assert_eq!(line.spans[0].content, "100% done");
         assert_eq!(line.spans[0].style.fg, Some(Color::Green));

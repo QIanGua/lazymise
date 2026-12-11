@@ -316,7 +316,13 @@ pub fn build_task_rows(
     filter: &str,
     show_hidden: bool,
 ) -> Vec<TaskRow> {
-    build_task_rows_impl(tasks, |key| collapsed.contains(key), filter, show_hidden, true)
+    build_task_rows_impl(
+        tasks,
+        |key| collapsed.contains(key),
+        filter,
+        show_hidden,
+        true,
+    )
 }
 
 fn build_task_rows_impl<F>(
@@ -463,7 +469,13 @@ mod tests {
         let group_keys: Vec<&str> = rows.iter().filter_map(TaskRow::group_key).collect();
         assert_eq!(
             group_keys,
-            vec!["[root]", "ci", "//packages/api", "//packages/web", "[global]"]
+            vec![
+                "[root]",
+                "ci",
+                "//packages/api",
+                "//packages/web",
+                "[global]"
+            ]
         );
 
         let monorepo_flags: Vec<bool> = rows

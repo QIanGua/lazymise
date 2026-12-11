@@ -2,7 +2,9 @@ use std::time::Instant;
 
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
-use crate::action::{Action, ConfigSubView, EnvSubView, FocusArea, Panel, TaskSubView, ToolSubView};
+use crate::action::{
+    Action, ConfigSubView, EnvSubView, FocusArea, Panel, TaskSubView, ToolSubView,
+};
 use crate::app::reducer::apply_action;
 use crate::app::state::{AppState, DOUBLE_CLICK_WINDOW, Overlay};
 use crate::mise::loader::MiseLoader;

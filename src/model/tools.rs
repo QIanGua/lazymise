@@ -538,7 +538,10 @@ mod tests {
 
         // Match by alias/bin "rg"
         let by_alias = vm.filter_registry("rg");
-        assert_eq!(by_alias.first().map(|m| m.entry.short.as_str()), Some("ripgrep"));
+        assert_eq!(
+            by_alias.first().map(|m| m.entry.short.as_str()),
+            Some("ripgrep")
+        );
 
         // Match by description "JSON"
         let by_desc = vm.filter_registry("json");

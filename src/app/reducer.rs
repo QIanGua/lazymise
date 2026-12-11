@@ -8,8 +8,8 @@ use crate::action::{
 };
 use crate::app::keymap::context_menu_items;
 use crate::app::state::{
-    AppState, ArgField, ConfirmAction, FORCE_QUIT_WINDOW, ForegroundRequest, Overlay,
-    RegistryStep, SECRET_REVEAL_TTL, TextInput,
+    AppState, ArgField, ConfirmAction, FORCE_QUIT_WINDOW, ForegroundRequest, Overlay, RegistryStep,
+    SECRET_REVEAL_TTL, TextInput,
 };
 use crate::events::{
     CommandSource, JobId, JobOutputLine, JobRecord, JobStatus, MiseDataEvent, MisePayload,
@@ -110,12 +110,7 @@ pub fn ensure_active_data_loaded(state: &mut AppState, loader: &MiseLoader) {
                 && !state.tools_vm.details_cache.contains_key(&tool.name)
             {
                 state.loading_domains.insert(Domain::ToolDetail);
-                loader.request_domain(
-                    gen_id,
-                    profile.clone(),
-                    Domain::ToolDetail,
-                    Some(tool.name),
-                );
+                loader.request_domain(gen_id, profile.clone(), Domain::ToolDetail, Some(tool.name));
             }
             if !state.requested_domains.contains(&Domain::Outdated) {
                 state.requested_domains.insert(Domain::Outdated);
@@ -260,8 +255,11 @@ pub fn apply_action(
         Action::FocusLeft => {
             if state.focus == FocusArea::Sidebar
                 && state.active_panel == Panel::Tasks
-                && let Some(TaskRow::Group { key, collapsed, .. }) =
-                    state.list_states.tasks.selected().and_then(|i| state.task_rows.get(i))
+                && let Some(TaskRow::Group { key, collapsed, .. }) = state
+                    .list_states
+                    .tasks
+                    .selected()
+                    .and_then(|i| state.task_rows.get(i))
                 && !collapsed
             {
                 let k = key.clone();
@@ -275,8 +273,11 @@ pub fn apply_action(
         Action::FocusRight => {
             if state.focus == FocusArea::Sidebar
                 && state.active_panel == Panel::Tasks
-                && let Some(TaskRow::Group { key, collapsed, .. }) =
-                    state.list_states.tasks.selected().and_then(|i| state.task_rows.get(i))
+                && let Some(TaskRow::Group { key, collapsed, .. }) = state
+                    .list_states
+                    .tasks
+                    .selected()
+                    .and_then(|i| state.task_rows.get(i))
                 && *collapsed
             {
                 let k = key.clone();
@@ -389,10 +390,7 @@ pub fn apply_action(
         Action::OpenProfileSwitcher => {
             let candidates = state.discover_profile_candidates();
             let active = state.profile.as_deref().unwrap_or("default");
-            let selected = candidates
-                .iter()
-                .position(|c| c == active)
-                .unwrap_or(0);
+            let selected = candidates.iter().position(|c| c == active).unwrap_or(0);
             state.overlay = Overlay::ProfileSwitcher {
                 candidates,
                 input: TextInput::default(),
@@ -583,7 +581,12 @@ pub fn apply_action(
         Action::ToolOpenRegistry => {
             if state.registry.is_empty() && state.tools_vm.registry.is_empty() {
                 state.loading_domains.insert(Domain::Registry);
-                loader.request_domain(state.generation, state.profile.clone(), Domain::Registry, None);
+                loader.request_domain(
+                    state.generation,
+                    state.profile.clone(),
+                    Domain::Registry,
+                    None,
+                );
             }
             state.overlay = Overlay::RegistryPicker {
                 query: TextInput::default(),
@@ -596,7 +599,10 @@ pub fn apply_action(
             let preview = state.format_mise_command(&args);
             state.overlay = Overlay::Confirm {
                 title: "Install configured mise tools".into(),
-                detail: format!("{} missing tool(s) detected.", state.tools_vm.missing_count()),
+                detail: format!(
+                    "{} missing tool(s) detected.",
+                    state.tools_vm.missing_count()
+                ),
                 command_preview: preview,
                 action: ConfirmAction::MiseCommand {
                     args,
@@ -808,7 +814,10 @@ pub fn apply_action(
                     Err(e) => state.push_toast(ToastLevel::Error, format!("Open URL failed: {e}")),
                 }
             } else {
-                state.push_toast(ToastLevel::Warning, "No homepage or release URL for this tool");
+                state.push_toast(
+                    ToastLevel::Warning,
+                    "No homepage or release URL for this tool",
+                );
             }
         }
         Action::ToolEditSource => {
@@ -943,7 +952,10 @@ pub fn apply_action(
                 let path = cfg.entry.path.clone();
                 let is_trusted = cfg.trusted == Some(true);
                 let (args, verb) = if is_trusted {
-                    (vec!["trust".into(), "--untrust".into(), path.clone()], "Untrust")
+                    (
+                        vec!["trust".into(), "--untrust".into(), path.clone()],
+                        "Untrust",
+                    )
                 } else {
                     (vec!["trust".into(), path.clone()], "Trust")
                 };
@@ -981,7 +993,12 @@ pub fn apply_action(
             state.config_subview = ConfigSubView::Doctor;
             state.loading_domains.insert(Domain::Doctor);
             state.requested_domains.insert(Domain::Doctor);
-            loader.request_domain(state.generation, state.profile.clone(), Domain::Doctor, None);
+            loader.request_domain(
+                state.generation,
+                state.profile.clone(),
+                Domain::Doctor,
+                None,
+            );
             state.push_toast(ToastLevel::Info, "Running `mise doctor --json`...");
         }
         Action::ConfigDoctorReshim => {
@@ -1083,16 +1100,15 @@ pub fn apply_action(
             }
         }
         Action::JobKillSelected => {
-            let task_running_id = if state.active_panel == Panel::Tasks
-                && state.focus != FocusArea::Log
-            {
-                state
-                    .selected_task_job()
-                    .filter(|j| j.status.is_running())
-                    .map(|j| j.id)
-            } else {
-                None
-            };
+            let task_running_id =
+                if state.active_panel == Panel::Tasks && state.focus != FocusArea::Log {
+                    state
+                        .selected_task_job()
+                        .filter(|j| j.status.is_running())
+                        .map(|j| j.id)
+                } else {
+                    None
+                };
             let target_id = task_running_id
                 .or_else(|| state.selected_command_log_entry().and_then(|e| e.job_id))
                 .or(state.selected_job_id)
@@ -1133,13 +1149,7 @@ pub fn apply_action(
                 && words.len() > 1
             {
                 let cleaned = strip_leading_dir_and_env(&words[1..]);
-                spawn_user_mise_job(
-                    state,
-                    runner,
-                    cleaned,
-                    "rerun".into(),
-                    None,
-                );
+                spawn_user_mise_job(state, runner, cleaned, "rerun".into(), None);
             } else {
                 state.push_toast(ToastLevel::Warning, "Cannot re-run this log entry");
             }
@@ -1200,7 +1210,10 @@ pub fn execute_confirmed(
                 });
             } else {
                 spawn_user_mise_job(state, runner, args, label.clone(), None);
-                state.push_toast(ToastLevel::Info, format!("Running `{label}` in background..."));
+                state.push_toast(
+                    ToastLevel::Info,
+                    format!("Running `{label}` in background..."),
+                );
             }
         }
         ConfirmAction::ScaffoldTemplate { template, name } => {

@@ -285,7 +285,10 @@ pub fn main_subtab_block(
                     .main_subtabs
                     .push((idx, Rect::new(cursor_x, area.y, clamped_w, 1)));
             }
-            title_spans.push(Span::styled(text, theme::subtab(idx == active_idx, focused)));
+            title_spans.push(Span::styled(
+                text,
+                theme::subtab(idx == active_idx, focused),
+            ));
             cursor_x = cursor_x.saturating_add(w);
         }
     }
@@ -360,7 +363,9 @@ pub fn render_toast_overlay(frame: &mut Frame, full_area: Rect, state: &AppState
         ToastLevel::Error => (glyphs::FAIL, "ERR"),
     };
 
-    let max_card_w = (full_area.width / 2).clamp(24, 56).min(full_area.width.saturating_sub(2));
+    let max_card_w = (full_area.width / 2)
+        .clamp(24, 56)
+        .min(full_area.width.saturating_sub(2));
     let content_w = max_card_w.saturating_sub(4) as usize;
     let msg_text = format!("{icon} {}", toast.message);
     let msg_width = UnicodeWidthStr::width(msg_text.as_str());
@@ -373,7 +378,9 @@ pub fn render_toast_overlay(frame: &mut Frame, full_area: Rect, state: &AppState
         .clamp(18, max_card_w)
         .min(full_area.width.saturating_sub(2));
     let card_h = (wrapped_lines as u16 + 2).min(full_area.height.saturating_sub(3));
-    let x = full_area.x.saturating_add(full_area.width.saturating_sub(card_w + 1));
+    let x = full_area
+        .x
+        .saturating_add(full_area.width.saturating_sub(card_w + 1));
     // Place at `y + 2` so neither the header (row 0) nor clickable main sub-tabs (row 1) are covered.
     let y = full_area.y.saturating_add(2);
     let rect = Rect::new(x, y, card_w, card_h);
@@ -493,10 +500,7 @@ pub fn text_input_spans(
     if input.value.is_empty() {
         return if focused {
             vec![
-                Span::styled(
-                    " ",
-                    theme::primary().add_modifier(Modifier::REVERSED),
-                ),
+                Span::styled(" ", theme::primary().add_modifier(Modifier::REVERSED)),
                 Span::styled(
                     truncate_display(placeholder, max_width.saturating_sub(1)),
                     theme::muted(),
@@ -597,10 +601,7 @@ pub fn highlight_toml_line(line: &str) -> Line<'static> {
         let val_style = if rhs_trim.starts_with('"') || rhs_trim.starts_with('\'') {
             theme::success()
         } else if matches!(rhs_trim, "true" | "false")
-            || rhs_trim
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_digit())
+            || rhs_trim.chars().next().is_some_and(|c| c.is_ascii_digit())
         {
             theme::warning()
         } else {
@@ -754,7 +755,10 @@ mod tests {
     fn truncates_cjk_and_emoji_by_display_width() {
         assert_eq!(truncate_display_width("hello", 10), "hello");
         assert_eq!(truncate_display_width("你好世界测试", 7), "你好世…");
-        assert_eq!(UnicodeWidthStr::width(truncate_display_width("你好世界测试", 7).as_str()), 7);
+        assert_eq!(
+            UnicodeWidthStr::width(truncate_display_width("你好世界测试", 7).as_str()),
+            7
+        );
         assert_eq!(truncate_display_width("🚀部署完成", 5), "🚀部…");
         assert_eq!(truncate_display_width("abcdef", 1), "…");
         assert_eq!(truncate_display_width("abcdef", 0), "");

@@ -86,11 +86,7 @@ impl ConfigViewModel {
                 (Vec::new(), 0)
             } else if let Some(m) = fuzzy_match(needle, &entry.path) {
                 (m.matched_indices, m.score + 20)
-            } else if entry
-                .tools
-                .iter()
-                .any(|t| fuzzy_match(needle, t).is_some())
-            {
+            } else if entry.tools.iter().any(|t| fuzzy_match(needle, t).is_some()) {
                 (Vec::new(), 10)
             } else {
                 continue;
@@ -128,11 +124,7 @@ impl ConfigViewModel {
     }
 
     /// Store `mise config explain --json` items scoped to a specific config file path.
-    pub fn set_explain_for_file(
-        &mut self,
-        path: impl AsRef<Path>,
-        items: Vec<ConfigExplainItem>,
-    ) {
+    pub fn set_explain_for_file(&mut self, path: impl AsRef<Path>, items: Vec<ConfigExplainItem>) {
         let norm = normalize_path(path.as_ref());
         self.explain_by_file.insert(norm, items);
     }
