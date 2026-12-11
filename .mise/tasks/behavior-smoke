@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import select
 import signal
 import struct
@@ -25,6 +26,10 @@ NESTED = b"nested lazymise sessions are disabled"
 NON_TTY = b"requires an interactive terminal (TTY)"
 ENTER_ALT = b"\x1b[?1049h"
 LEAVE_ALT = b"\x1b[?1049l"
+CURSOR_VISIBLE = 25
+ALT_SCREEN = 1049
+MOUSE_TRACKING = {9, 1000, 1001, 1002, 1003}
+SCREEN_MODES = MOUSE_TRACKING | {1005, 1006, 1015, 1016, CURSOR_VISIBLE, ALT_SCREEN}
 
 # No real mise or inherited user config/credentials can be used by the fixture.
 FAKE = r'''
@@ -111,10 +116,13 @@ class Terminal:
     def read(self, timeout):
         if select.select([self.master], [], [], timeout)[0]:
             try:
-                self.output.extend(os.read(self.master, 65536))
+                chunk = os.read(self.master, 65536)
+                self.output.extend(chunk)
+                return bool(chunk)
             except OSError as exc:
                 if exc.errno != errno.EIO:
                     raise
+        return False
 
     def wait(self, needle, timeout=10):
         deadline = time.monotonic() + timeout
@@ -142,9 +150,22 @@ class Terminal:
         result = os.read(self.status_read, 32)
         assert result, "PTY wrapper exited without a lazymise exit code"
         self.exited = True
+        while self.read(0):
+            pass
         return int(result)
 
+    def screen_modes(self):
+        active = {CURSOR_VISIBLE}
+        for modes, operation in re.findall(rb"\x1b\[\?([0-9;]+)([hl])", self.output):
+            changed = {int(mode) for mode in modes.split(b";") if mode}
+            if operation == b"h":
+                active.update(changed)
+            else:
+                active.difference_update(changed)
+        return active & SCREEN_MODES
+
     def restored(self):
+        assert self.screen_modes() == {CURSOR_VISIBLE}, self.screen_modes()
         assert termios.tcgetattr(self.slave) == self.original, "terminal attributes not restored"
 
     def close(self):
@@ -192,13 +213,16 @@ with tempfile.TemporaryDirectory(prefix="lazymise-pty-") as temp:
     try:
         tui.wait(ENTER_ALT)
         tui.wait(b"smoke-bg")
+        initial_modes = tui.screen_modes()
+        assert initial_modes & MOUSE_TRACKING and ALT_SCREEN in initial_modes, initial_modes
+        assert CURSOR_VISIBLE not in initial_modes, initial_modes
         assert not termios.tcgetattr(tui.slave)[3] & termios.ICANON
         tui.choose_task("smoke-bg")
         tui.wait(b"SMOKE_BG_OUTPUT")
         tui.choose_task("smoke-fg")
         tui.wait(LEAVE_ALT)
         tui.wait(b"SMOKE_FG_READY")
-        assert termios.tcgetattr(tui.slave)[3] & termios.ICANON
+        tui.restored()
         tui.send(b"foreground-input\n")
         tui.wait(b"SMOKE_FG_INPUT_OK")
         tui.wait(b"failed: exit 7")
@@ -207,6 +231,7 @@ with tempfile.TemporaryDirectory(prefix="lazymise-pty-") as temp:
         # The guard re-enters alt screen before the app resumes input and drains
         # stale events. Wait for the first actual post-handoff frame.
         tui.wait(b"ran in foreground TTY")
+        assert tui.screen_modes() == initial_modes, tui.screen_modes()
         assert not termios.tcgetattr(tui.slave)[3] & termios.ICANON
         tui.choose_task("smoke-hold")
         tui.wait(b"SMOKE_HOLD_RUNNING")
