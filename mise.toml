@@ -7,7 +7,6 @@ rust = "1.100.1"
 [env]
 OUT_DIR = "{{config_root}}/outputs"
 TIDY_ROOT_ALLOW = "target STRATEGY.md README.zh-CN.md clippy.toml"
-CARGO_TARGET_DIR = "{{config_root}}/target"
 
 [tasks.dev]
 description = "Run lazymise in debug mode"
