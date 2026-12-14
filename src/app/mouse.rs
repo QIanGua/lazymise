@@ -124,17 +124,13 @@ fn handle_left_click(
     runner: &BackgroundRunner,
 ) {
     let previous = state.last_click.take();
-    let double_click = |state: &mut AppState, panel: Panel, index: usize| {
-        let Some(target) = row_target(state, panel, index) else {
-            return false;
+    let matching_row_target =
+        |state: &AppState, panel: Panel, index: usize| -> Option<PanelTarget> {
+            let target = row_target(state, panel, index)?;
+            let drawn = layout.drawn_row_target(col, row)?;
+            (*drawn == target).then_some(target)
         };
-        if !layout
-            .list_rows
-            .iter()
-            .any(|(area, drawn)| LayoutMap::contains(*area, col, row) && *drawn == target)
-        {
-            return false;
-        }
+    let double_click = |state: &mut AppState, target: PanelTarget| {
         let now = Instant::now();
         let matched = previous.is_some_and(|click| {
             click.position == (col, row)
@@ -177,50 +173,55 @@ fn handle_left_click(
             state.dirty = true;
         }
         HitTarget::SidebarPanel { panel, row_index } => {
-            if state.active_panel != panel || state.focus != FocusArea::Sidebar {
-                apply_action(state, Action::FocusPanel(panel), loader, runner);
-            }
             if let Some(idx) = row_index {
-                let len = state.current_list_len(panel);
-                if idx < len {
-                    state.focus = FocusArea::Sidebar;
-                    state.list_states.get_mut(panel).select(Some(idx));
-                    if panel == Panel::Jobs {
-                        state.selected_job_id = state
-                            .selected_command_log_entry()
-                            .and_then(|entry| entry.job_id);
-                    }
-                    state.detail_scroll.scroll_top();
-                    state.preload_selected_content();
-                    crate::app::reducer::ensure_active_data_loaded(state, loader);
-                    if double_click(state, panel, idx) {
-                        let dbl_action = match panel {
-                            Panel::Tasks => Action::TaskRunBackground,
-                            Panel::Tools => Action::ToolUpgradeSelected,
-                            Panel::Env => Action::EnvToggleReveal,
-                            Panel::Config => Action::ConfigEditSelected,
-                            Panel::Jobs => Action::JobInspect,
-                        };
-                        apply_action(state, dbl_action, loader, runner);
-                    }
+                let Some(target) = matching_row_target(state, panel, idx) else {
+                    return;
+                };
+                if state.active_panel != panel || state.focus != FocusArea::Sidebar {
+                    apply_action(state, Action::FocusPanel(panel), loader, runner);
                 }
+                state.focus = FocusArea::Sidebar;
+                state.list_states.get_mut(panel).select(Some(idx));
+                if panel == Panel::Jobs {
+                    state.selected_job_id = state
+                        .selected_command_log_entry()
+                        .and_then(|entry| entry.job_id);
+                }
+                state.detail_scroll.scroll_top();
+                state.preload_selected_content();
+                crate::app::reducer::ensure_active_data_loaded(state, loader);
+                if double_click(state, target) {
+                    let dbl_action = match panel {
+                        Panel::Tasks => Action::TaskRunBackground,
+                        Panel::Tools => Action::ToolUpgradeSelected,
+                        Panel::Env => Action::EnvToggleReveal,
+                        Panel::Config => Action::ConfigEditSelected,
+                        Panel::Jobs => Action::JobInspect,
+                    };
+                    apply_action(state, dbl_action, loader, runner);
+                }
+            } else if state.active_panel != panel || state.focus != FocusArea::Sidebar {
+                apply_action(state, Action::FocusPanel(panel), loader, runner);
             }
             state.dirty = true;
         }
         HitTarget::LogDrawer { row_index } => {
-            state.focus = FocusArea::Log;
             if let Some(idx) = row_index {
                 let offset = state.list_states.jobs.offset();
-                let target = offset + idx;
-                if target < state.current_list_len(Panel::Jobs) {
-                    state.list_states.jobs.select(Some(target));
-                    if let Some(entry) = state.selected_command_log_entry() {
-                        state.selected_job_id = entry.job_id;
-                    }
-                    if double_click(state, Panel::Jobs, target) {
-                        apply_action(state, Action::JobInspect, loader, runner);
-                    }
+                let target_idx = offset + idx;
+                let Some(target) = matching_row_target(state, Panel::Jobs, target_idx) else {
+                    return;
+                };
+                state.focus = FocusArea::Log;
+                state.list_states.jobs.select(Some(target_idx));
+                if let Some(entry) = state.selected_command_log_entry() {
+                    state.selected_job_id = entry.job_id;
                 }
+                if double_click(state, target) {
+                    apply_action(state, Action::JobInspect, loader, runner);
+                }
+            } else {
+                state.focus = FocusArea::Log;
             }
             state.dirty = true;
         }

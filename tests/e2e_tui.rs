@@ -46,9 +46,12 @@ fn run_isolated() -> bool {
         );
         return false;
     }
+    static NEXT_DIR_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seq = NEXT_DIR_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "lm-{}-{}",
+        "lm-{}-{}-{}",
         std::process::id(),
+        seq,
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -3613,10 +3616,11 @@ fn review_double_click_needs_two_hits_on_the_same_object() {
     assert_eq!(app.state.selected_task().unwrap().name, "alpha");
     *app.state.list_states.tasks.offset_mut() = 1;
     app.handle_event(click(tasks.x, tasks.y + 1));
-    assert_eq!(app.state.selected_task().unwrap().name, "ship");
+    assert_eq!(app.state.selected_task().unwrap().name, "alpha");
     assert!(app.state.pending_foreground().is_none());
     render_frame(&mut app, 140, 40);
     app.handle_event(click(tasks.x, tasks.y + 1));
+    assert_eq!(app.state.selected_task().unwrap().name, "ship");
     assert!(app.state.pending_foreground().is_none());
     app.handle_event(click(tasks.x, tasks.y + 1));
     assert!(
@@ -3660,6 +3664,10 @@ fn review_task_refresh_preserves_identity_and_breaks_double_clicks() {
     app.handle_event(click(inner.x, inner.y + 1));
     app.handle_event(update(vec![other.clone(), task.clone()]));
     assert_eq!(app.state.selected_task().unwrap().name, "ship");
+    app.handle_event(click(inner.x, inner.y + 1));
+    assert_eq!(app.state.selected_task().unwrap().name, "ship");
+    assert!(app.state.pending_foreground().is_none());
+    render_frame(&mut app, 140, 40);
     app.handle_event(click(inner.x, inner.y + 1));
     assert_eq!(app.state.selected_task().unwrap().name, "alpha");
     assert!(app.state.pending_foreground().is_none());
@@ -3830,4 +3838,191 @@ fn review_env_empty_results_require_a_successful_query() {
             EnvSubView::Detail => "No variables in filter",
         }));
     }
+}
+
+#[test]
+fn review_editor_command_redacts_secrets_and_parse_errors() {
+    if run_isolated() {
+        return;
+    }
+    let (mut app, _rx) = make_offline_app(Panel::Config);
+    seed_full_workspace(&mut app);
+    app.state.list_states.config.select(Some(0));
+    let cfg_path = app.state.config_vm.rows[0].entry.path.clone();
+
+    let prev_editor = std::env::var_os("EDITOR");
+    unsafe {
+        std::env::set_var("EDITOR", "env API_TOKEN=fixture-secret code --wait");
+    }
+    app.handle_event(key(KeyCode::Char('e')));
+    let req = app.state.take_foreground_request().unwrap();
+    match &req {
+        ForegroundRequest::EditFile {
+            argv, display_argv, ..
+        } => {
+            assert_eq!(argv[0], "env");
+            assert!(argv.iter().any(|a| a == "API_TOKEN=fixture-secret"));
+            assert!(!display_argv.iter().any(|a| a.contains("fixture-secret")));
+            assert!(display_argv.iter().any(|a| a == "API_TOKEN=••••••••"));
+            assert!(display_argv.iter().any(|a| a == "--wait"));
+            assert!(display_argv.iter().any(|a| a == &cfg_path));
+        }
+        other => panic!("expected EditFile, got {other:?}"),
+    }
+    app.record_foreground_result(&req, 0, 12, false);
+    assert!(
+        !app.state
+            .filtered_command_log()
+            .iter()
+            .any(|e| e.command.contains("fixture-secret"))
+    );
+    assert!(
+        !app.state
+            .jobs
+            .values()
+            .any(|j| j.command_display.contains("fixture-secret")
+                || j.lines.iter().any(|l| l.text.contains("fixture-secret")))
+    );
+    app.handle_event(key(KeyCode::Char('5')));
+    app.state.list_states.jobs.select(Some(0));
+    assert!(!render_frame(&mut app, 140, 40).contains("fixture-secret"));
+
+    app.handle_event(key(KeyCode::Char('4')));
+    unsafe {
+        std::env::set_var("EDITOR", "env API_TOKEN=fixture-secret \"unterminated");
+    }
+    app.handle_event(key(KeyCode::Char('e')));
+    assert!(app.state.pending_foreground().is_none());
+    let toast = app.state.active_toast().unwrap();
+    assert!(!toast.message.contains("fixture-secret"));
+
+    match prev_editor {
+        Some(v) => unsafe { std::env::set_var("EDITOR", v) },
+        None => unsafe { std::env::remove_var("EDITOR") },
+    }
+}
+
+#[test]
+fn review_jump_hints_reject_stale_row_and_block_kill() {
+    if run_isolated() {
+        return;
+    }
+    let (mut app, _rx) = make_offline_app(Panel::Jobs);
+    app.state.show_internal_commands = true;
+    app.state.active_panel = Panel::Jobs;
+    app.state.focus = FocusArea::Log;
+    app.state.log_mode = LogPanelMode::Expanded;
+
+    let job_a = JobId(1);
+    let job_b = JobId(2);
+    for (id, name) in [(job_a, "task:a"), (job_b, "task:b")] {
+        app.state.jobs.insert(
+            id,
+            JobRecord {
+                id,
+                label: name.into(),
+                task_name: Some(name.into()),
+                command_display: format!("mise run {name}"),
+                pid: Some(999_999),
+                started_at: Instant::now(),
+                status: JobStatus::Running,
+                lines: vec![],
+            },
+        );
+        app.state.command_log.record(
+            CommandSource::User,
+            format!("mise run {name}"),
+            Some(id),
+            JobStatus::Running,
+            None,
+        );
+    }
+    // Most recent first: row 0 = job_b, row 1 = job_a
+    app.state.list_states.jobs.select(Some(0));
+    app.state.selected_job_id = Some(job_b);
+    render_frame(&mut app, 140, 40);
+    app.handle_event(key(KeyCode::Char(';')));
+    render_frame(&mut app, 140, 40);
+
+    // Internal query result arrives in the same batch as `h` (row 1 = job_a) and `K` (kill)
+    let (tx, rx) = mpsc::channel();
+    tx.send(key(KeyCode::Char('h'))).unwrap();
+    tx.send(key(KeyCode::Char('K'))).unwrap();
+    let generation = app.state.generation;
+    app.handle_batch(
+        AppEvent::MiseData(MiseDataEvent {
+            generation,
+            domain: Domain::Tasks,
+            payload: MisePayload::Tasks(vec![]),
+            log_entry: Some(CommandLogEntry {
+                id: 0,
+                timestamp: std::time::SystemTime::now(),
+                source: CommandSource::Internal,
+                command: "mise tasks ls --json".into(),
+                job_id: None,
+                status: JobStatus::Success { duration_ms: 1 },
+                summary: None,
+            }),
+        }),
+        &rx,
+    );
+
+    assert!(matches!(app.state.overlay, Overlay::Invalidated(_)));
+    assert!(matches!(
+        app.state.jobs.get(&job_b).unwrap().status,
+        JobStatus::Running
+    ));
+    assert!(matches!(
+        app.state.jobs.get(&job_a).unwrap().status,
+        JobStatus::Running
+    ));
+}
+
+#[test]
+fn review_floating_toast_blocks_click_through_to_list() {
+    if run_isolated() {
+        return;
+    }
+    let (mut app, _rx) = make_offline_app(Panel::Tasks);
+    let generation = app.state.generation;
+    app.handle_event(AppEvent::MiseData(MiseDataEvent {
+        generation,
+        domain: Domain::Tasks,
+        payload: MisePayload::Tasks(
+            ["t1", "t2", "t3", "t4", "t5"]
+                .into_iter()
+                .map(|name| MiseTask {
+                    name: name.into(),
+                    interactive: true,
+                    ..Default::default()
+                })
+                .collect(),
+        ),
+        log_entry: None,
+    }));
+    app.state.list_states.tasks.select(Some(1));
+    assert_eq!(app.state.selected_task().unwrap().name, "t1");
+    render_frame(&mut app, 40, 16);
+    app.handle_event(key(KeyCode::Char('F')));
+    render_frame(&mut app, 40, 16);
+    let toast = app
+        .layout_map
+        .toast_area
+        .expect("floating toast card should be rendered at 40x16");
+    let tasks = app
+        .layout_map
+        .sidebar_panels
+        .iter()
+        .find(|(p, _, _)| *p == Panel::Tasks)
+        .unwrap()
+        .2;
+    // Find a coordinate covered by both the toast card and a different task row (not t1 at tasks.y + 1)
+    let covered_row = (tasks.y + 2..tasks.y + tasks.height)
+        .find(|&row| row >= toast.y && row < toast.y + toast.height)
+        .expect("toast should overlap a task row at 40x16");
+    let covered_col = toast.x.max(tasks.x);
+    app.handle_event(click(covered_col, covered_row));
+    app.handle_event(click(covered_col, covered_row));
+    assert_eq!(app.state.selected_task().unwrap().name, "t1");
+    assert!(app.state.pending_foreground().is_none());
 }

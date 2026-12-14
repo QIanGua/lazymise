@@ -365,12 +365,14 @@ fn handle_foreground(
             run_foreground(terminal, &workdir, "mise", &full, &full, true, true)
                 .map(|(code, ms)| (code, ms, false))
         }
-        ForegroundRequest::EditFile { argv, .. } => run_foreground(
+        ForegroundRequest::EditFile {
+            argv, display_argv, ..
+        } => run_foreground(
             terminal,
             &workdir,
             &argv[0],
             &argv[1..],
-            &argv[1..],
+            &display_argv[1..],
             false,
             true,
         )

@@ -42,6 +42,7 @@ pub struct LayoutMap {
     pub(crate) list_rows: Vec<(Rect, PanelTarget)>,
     pub footer: Rect,
     pub overlay_area: Option<Rect>,
+    pub toast_area: Option<Rect>,
     pub confirmation_visible: bool,
     pub usage_max_scroll: u16,
     pub is_narrow: bool,
@@ -61,6 +62,7 @@ impl LayoutMap {
         self.list_rows.clear();
         self.footer = Rect::default();
         self.overlay_area = None;
+        self.toast_area = None;
         self.confirmation_visible = false;
         self.usage_max_scroll = 0;
         self.is_narrow = false;
@@ -71,7 +73,10 @@ impl LayoutMap {
     }
 
     pub(crate) fn register_list(&mut self, state: &AppState, panel: Panel, area: Rect) {
-        if !matches!(state.overlay, crate::app::state::Overlay::None) {
+        if !matches!(
+            state.overlay,
+            crate::app::state::Overlay::None | crate::app::state::Overlay::JumpHints { .. }
+        ) {
             return;
         }
         let offset = state.list_states.get(panel).offset();
@@ -88,6 +93,17 @@ impl LayoutMap {
         }
     }
 
+    pub(crate) fn drawn_row_target(&self, col: u16, row: u16) -> Option<&PanelTarget> {
+        if self.toast_area.is_some_and(|r| Self::contains(r, col, row)) {
+            return None;
+        }
+        self.list_rows
+            .iter()
+            .rev()
+            .find(|(area, _)| Self::contains(*area, col, row))
+            .map(|(_, target)| target)
+    }
+
     pub fn contains(rect: Rect, col: u16, row: u16) -> bool {
         rect.width > 0
             && rect.height > 0
@@ -100,6 +116,11 @@ impl LayoutMap {
     pub fn hit_test(&self, col: u16, row: u16, list_scroll_offset: usize) -> Option<HitTarget> {
         if let Some(ov) = self.overlay_area
             && Self::contains(ov, col, row)
+        {
+            return Some(HitTarget::Overlay);
+        }
+        if let Some(toast) = self.toast_area
+            && Self::contains(toast, col, row)
         {
             return Some(HitTarget::Overlay);
         }

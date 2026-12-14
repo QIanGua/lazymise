@@ -366,12 +366,10 @@ pub fn render_scrollbar(
 }
 
 /// Render a floating top-right Toast notification card that never obstructs the left sidebar.
-pub fn render_toast_overlay(frame: &mut Frame, full_area: Rect, state: &AppState) {
-    let Some(toast) = state.active_toast() else {
-        return;
-    };
+pub fn render_toast_overlay(frame: &mut Frame, full_area: Rect, state: &AppState) -> Option<Rect> {
+    let toast = state.active_toast()?;
     if full_area.width < 32 || full_area.height < 8 {
-        return;
+        return None;
     }
 
     let (icon, level_label) = match toast.level {
@@ -421,6 +419,7 @@ pub fn render_toast_overlay(frame: &mut Frame, full_area: Rect, state: &AppState
     .block(block)
     .wrap(Wrap { trim: false });
     frame.render_widget(para, rect);
+    Some(rect)
 }
 
 /// Render an aligned `KEY    VALUE` metadata row.

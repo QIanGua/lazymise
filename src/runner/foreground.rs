@@ -71,7 +71,7 @@ enum QuoteState {
 pub fn split_shell_words(input: &str) -> Result<Vec<String>> {
     let (words, complete) = draft_shell_words(input);
     if !complete {
-        anyhow::bail!("unterminated quote in command: `{input}`");
+        anyhow::bail!("unterminated quote in command");
     }
     Ok(words)
 }

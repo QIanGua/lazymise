@@ -98,7 +98,7 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout_map: &mut LayoutMa
 
     // Floating top-right toast card when no modal overlay is covering the viewport.
     if matches!(state.overlay, Overlay::None) && area.height >= 12 {
-        render_toast_overlay(frame, area, state);
+        layout_map.toast_area = render_toast_overlay(frame, area, state);
     }
 
     overlay::render(frame, state, layout_map);

@@ -690,6 +690,7 @@ pub enum ForegroundRequest {
     EditFile {
         path: PathBuf,
         argv: Vec<String>,
+        display_argv: Vec<String>,
     },
     RunMiseCommand {
         args: Vec<String>,
@@ -1517,6 +1518,50 @@ impl AppState {
         self.format_mise_command(&safe_args)
     }
 
+    pub(crate) fn redact_editor_program(&self, program: &str) -> String {
+        self.redact_editor_token(program)
+    }
+
+    pub(crate) fn redact_editor_args(&self, args: &[String]) -> Vec<String> {
+        let mut out = Vec::with_capacity(args.len());
+        let mut redact_next = false;
+        for arg in args {
+            if redact_next {
+                out.push("••••••••".to_string());
+                redact_next = false;
+                continue;
+            }
+            if arg.starts_with('-') && !arg.contains('=') && self.sensitive_arg_key(arg) {
+                out.push(arg.clone());
+                redact_next = true;
+                continue;
+            }
+            out.push(self.redact_editor_token(arg));
+        }
+        out
+    }
+
+    fn redact_editor_token(&self, token: &str) -> String {
+        let Some((key, value)) = token.split_once('=') else {
+            return token.to_string();
+        };
+        if value.is_empty() {
+            return token.to_string();
+        }
+        let key_sensitive =
+            self.sensitive_arg_key(key) || (!key.starts_with('-') && !self.env_ready());
+        if key_sensitive {
+            return format!("{key}=••••••••");
+        }
+        if let Some((inner_key, inner_val)) = value.split_once('=')
+            && !inner_val.is_empty()
+            && (self.sensitive_arg_key(inner_key) || !self.env_ready())
+        {
+            return format!("{key}={inner_key}=••••••••");
+        }
+        token.to_string()
+    }
+
     pub(super) fn build_task_rows(&self) -> Vec<TaskRow> {
         let mut tree = TaskTree {
             collapsed: self.collapsed_groups.iter().cloned().collect(),
@@ -1767,10 +1812,12 @@ impl AppState {
                 Some(name.clone()),
                 self.format_mise_command(&["watch".to_string(), "-t".to_string(), name.clone()]),
             ),
-            ForegroundRequest::EditFile { path, argv } => (
+            ForegroundRequest::EditFile {
+                path, display_argv, ..
+            } => (
                 format!("edit:{}", path.display()),
                 None,
-                crate::runner::foreground::join_shell_words(argv),
+                crate::runner::foreground::join_shell_words(display_argv),
             ),
             ForegroundRequest::RunMiseCommand { args, label, .. } => (
                 label.clone(),

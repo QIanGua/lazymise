@@ -8,7 +8,7 @@ use crate::app::keymap::{KeyContext, help_entries, palette_items, resolve_menu_k
 use crate::app::reducer::{
     apply_action, ensure_active_data_loaded, execute_confirmed, jump_to_task,
     launch_task_execution, move_panel_selection, open_template_scaffold, retain_task_links,
-    trigger_hot_reload, validate_scaffold_project_name,
+    row_target, trigger_hot_reload, validate_scaffold_project_name,
 };
 use crate::app::state::{
     AppState, ArgFieldKind, ArgsFocus, ConfirmAction, EnvFormFocus, EnvFormMode, GenerateKind,
@@ -268,7 +268,7 @@ pub fn handle_overlay_key(
                         if let Some(hit) =
                             hints.iter().find(|h| h.first == ch && h.second.is_none())
                         {
-                            execute_jump_target(state, hit.target, loader, runner);
+                            execute_jump_target(state, hit, layout, loader, runner);
                         } else if hints.iter().any(|h| h.first == ch && h.second.is_some()) {
                             // Prefix of 2-char Avy hints -> narrow on screen!
                             state.overlay = Overlay::JumpHints { prefix: Some(ch) };
@@ -278,7 +278,7 @@ pub fn handle_overlay_key(
                         if let Some(hit) =
                             hints.iter().find(|h| h.first == p && h.second == Some(ch))
                         {
-                            execute_jump_target(state, hit.target, loader, runner);
+                            execute_jump_target(state, hit, layout, loader, runner);
                         }
                     }
                 }
@@ -1381,11 +1381,12 @@ pub fn handle_overlay_key(
 /// Execute a resolved Avy/Ace-Window jump target.
 fn execute_jump_target(
     state: &mut AppState,
-    target: JumpTarget,
+    hit: &JumpHint,
+    layout: &LayoutMap,
     loader: &MiseLoader,
     runner: &BackgroundRunner,
 ) {
-    match target {
+    match hit.target {
         JumpTarget::Panel(panel) => {
             apply_action(state, Action::FocusPanel(panel), loader, runner);
         }
@@ -1400,6 +1401,12 @@ fn execute_jump_target(
             focus,
             row_index,
         } => {
+            let matches_rendered = row_target(state, panel, row_index)
+                .is_some_and(|current| layout.drawn_row_target(hit.col, hit.row) == Some(&current));
+            if !matches_rendered {
+                state.overlay = Overlay::Invalidated("List changed. Reopen jump hints.");
+                return;
+            }
             if row_index < state.current_list_len(panel) {
                 if focus == FocusArea::Sidebar {
                     state.active_panel = panel;

@@ -850,11 +850,10 @@ mod tests {
         app.state.active_panel = Panel::Jobs;
         *app.state.list_states.jobs.offset_mut() = 7;
         *app.state.list_states.tasks.offset_mut() = 0;
-        app.layout_map.sidebar_panels = vec![(
-            Panel::Tasks,
-            Rect::new(0, 1, 35, 10),
-            Rect::new(1, 2, 33, 8),
-        )];
+        let inner = Rect::new(1, 2, 33, 8);
+        app.layout_map.sidebar_panels = vec![(Panel::Tasks, Rect::new(0, 1, 35, 10), inner)];
+        app.layout_map
+            .register_list(&app.state, Panel::Tasks, inner);
         // Clicking row y=3 (inner offset 1) should select task_rows[1] ("alpha"), NOT clamped to end via jobs offset 7
         app.handle_event(AppEvent::Mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),

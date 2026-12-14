@@ -2923,7 +2923,16 @@ fn request_editor(state: &mut AppState, path: PathBuf, line: Option<usize>) {
                 &path,
                 line,
             ));
-            state.request_foreground(ForegroundRequest::EditFile { path, argv });
+            let safe_base = state.redact_editor_args(&words[1..]);
+            let mut display_argv = vec![state.redact_editor_program(&words[0])];
+            display_argv.extend(crate::runner::build_editor_args(
+                &words[0], &safe_base, &path, line,
+            ));
+            state.request_foreground(ForegroundRequest::EditFile {
+                path,
+                argv,
+                display_argv,
+            });
         }
         Ok(_) => state.push_toast(ToastLevel::Error, "$EDITOR is empty"),
         Err(e) => state.push_toast(ToastLevel::Error, e.to_string()),
