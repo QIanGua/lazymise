@@ -1265,9 +1265,10 @@ fn e2e_streamlined_modals_template_scaffold_args_env_profile_registry_and_filter
     app.handle_event(key(KeyCode::Char('3')));
     let stats_all_proj = render_frame(&mut app, 140, 40);
     assert!(stats_all_proj.contains("PROJECTS BY ACTIVITY"));
-    // `c` resets global stats cleanly
     app.handle_event(key(KeyCode::Char('1')));
     app.handle_event(key(KeyCode::Char('c')));
+    assert!(render_frame(&mut app, 140, 40).contains("all projects"));
+    app.handle_event(key(KeyCode::Enter));
     assert_eq!(app.state.stats.effective_store().global.total_events, 0);
     app.handle_event(key(KeyCode::Esc));
 
@@ -2293,6 +2294,15 @@ fn review_job_links_end_on_task_replacement_or_failed_refresh() {
             overwrite_last: false,
         }));
         assert_eq!(app.state.detail_scroll.offset, 0);
+        for _ in 0..app.state.command_log.max_entries() {
+            app.state.command_log.record(
+                CommandSource::Internal,
+                "mise tasks ls --json",
+                None,
+                JobStatus::Success { duration_ms: 1 },
+                None,
+            );
+        }
         app.handle_event(key(KeyCode::Char('r')));
         assert_eq!(app.state.jobs.len(), 1);
         assert!(matches!(app.state.overlay, Overlay::None));
@@ -2590,8 +2600,85 @@ fn review_stats_scroll_clamps_and_reset_failure_is_visible() {
     ));
     std::fs::create_dir("usage.json.lock").unwrap();
     send_str(&mut app, "c");
+    assert!(render_frame(&mut app, 140, 40).contains("all projects"));
+    send_str(&mut app, "y");
     assert!(render_frame(&mut app, 140, 40).contains("Reset stats failed"));
     assert_eq!(app.state.stats.effective_store().global.tasks.len(), 5);
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn review_stats_reset_requires_visible_scope_and_consent() {
+    use lazymise::stats::UsageStore;
+    if run_isolated() {
+        return;
+    }
+    let path = lazymise::stats::default_stats_path().unwrap();
+    let mut store = UsageStore::default();
+    for i in 0..21 {
+        store.record_task(&format!("project-{i}"), "other", 1);
+    }
+    std::fs::write(&path, serde_json::to_vec(&store).unwrap()).unwrap();
+    let (mut app, _rx) = make_offline_app(Panel::Tasks);
+    app.state.stats.record_task("local");
+    app.state.stats.flush().unwrap();
+    let original = UsageStore::load_from(&path).unwrap();
+    let open = |app: &mut App| {
+        send_str(app, ":Usage Stats");
+        app.handle_event(key(KeyCode::Enter));
+    };
+    open(&mut app);
+    send_str(&mut app, "3cy");
+    assert!(matches!(app.state.overlay, Overlay::Confirm { .. }));
+    render_frame(&mut app, 24, 6);
+    app.handle_event(key(KeyCode::Enter));
+    assert_eq!(UsageStore::load_from(&path).unwrap(), original);
+    let preview = render_frame(&mut app, 140, 40);
+    assert!(preview.contains("all projects") && preview.contains("not listed"));
+    send_str(&mut app, "n");
+    assert_eq!(UsageStore::load_from(&path).unwrap(), original);
+    open(&mut app);
+    send_str(&mut app, "2c");
+    assert!(render_frame(&mut app, 140, 40).contains("current project only"));
+    send_str(&mut app, "y");
+    assert_eq!(UsageStore::load_from(&path).unwrap(), store);
+    send_str(&mut app, "3c");
+    assert!(render_frame(&mut app, 140, 40).contains("not listed"));
+    app.handle_event(key(KeyCode::Enter));
+    assert_eq!(UsageStore::load_from(&path).unwrap(), UsageStore::default());
+}
+
+#[test]
+fn review_profile_picker_offers_literal_alongside_fuzzy_match() {
+    if run_isolated() {
+        return;
+    }
+    for (movement, expected) in [
+        (None, "production"),
+        (Some(key(KeyCode::Down)), "prod"),
+        (Some(key(KeyCode::Up)), "prod"),
+        (Some(ctrl('n')), "prod"),
+        (Some(ctrl('p')), "prod"),
+    ] {
+        let (mut app, _rx) = make_offline_app(Panel::Tasks);
+        app.state.overlay = Overlay::ProfileSwitcher {
+            candidates: vec!["default".into(), "production".into()],
+            input: Default::default(),
+            selected: 0,
+        };
+        send_str(&mut app, "prod");
+        let frame = render_frame(&mut app, 120, 32);
+        assert!(frame.contains("production") && frame.contains("Use typed name: prod"));
+        if let Some(event) = movement {
+            app.handle_event(event);
+        }
+        app.handle_event(key(KeyCode::Enter));
+        assert_eq!(app.state.profile.as_deref(), Some(expected));
+        assert_eq!(
+            app.state.format_mise_command(&["install".into()]),
+            format!("mise -E {expected} install")
+        );
+    }
 }
 
 #[test]
@@ -2749,6 +2836,51 @@ fn review_args_focus_validation_and_tty_on_small_screens() {
         app.handle_event(ctrl('b'));
         let frame = render_frame(&mut app, 140, 40);
         assert!(frame.contains("Template [FG]") && !frame.contains("bg/fg"));
+    }
+}
+
+#[test]
+fn review_assignment_syntax_masks_history_and_preserves_real_args() {
+    if run_isolated() {
+        return;
+    }
+    let (mut app, rx) = make_offline_app(Panel::Tasks);
+    seed_full_workspace(&mut app);
+    let task = MiseTask {
+        name: "publish".into(),
+        ..Default::default()
+    };
+    app.state.tasks = vec![task.clone()];
+    app.state.task_info_cache.insert("publish".into(), task);
+    app.state.rebuild_task_rows();
+    app.state.list_states.tasks.select(Some(1));
+    for args in [
+        vec!["--assignment=API_TOKEN=private-fixture"],
+        vec!["--assignment", "API_TOKEN=private-fixture"],
+    ] {
+        app.state.task_history_cache.insert(
+            "publish".into(),
+            vec![TaskHistoryEntry {
+                args: args.iter().map(|arg| arg.to_string()).collect(),
+                ..Default::default()
+            }],
+        );
+        app.state.task_subview = TaskSubView::History;
+        assert!(!render_frame(&mut app, 140, 40).contains("private-fixture"));
+        app.handle_event(key(KeyCode::Char('A')));
+        app.handle_event(key(KeyCode::Up));
+        assert!(render_frame(&mut app, 140, 40).contains("Re-enter sensitive arguments"));
+        send_str(&mut app, &args.join(" "));
+        let preview = render_frame(&mut app, 140, 40);
+        assert!(preview.contains("••••") && !preview.contains("private-fixture"));
+        app.handle_event(key(KeyCode::Enter));
+        let mut expected = vec!["run", "publish", "--"];
+        expected.extend(args);
+        assert_run(&app, &rx, "publish", &expected);
+        assert!(app.state.filtered_command_log()[0].command.contains("••••"));
+        app.state.filters.jobs = "private-fixture".into();
+        assert!(app.state.filtered_command_log().is_empty());
+        app.state.filters.jobs.clear();
     }
 }
 
@@ -3422,7 +3554,10 @@ fn review_double_click_needs_two_hits_on_the_same_object() {
         .unwrap()
         .2;
     app.handle_event(click(env.x, env.y));
-    app.handle_event(AppEvent::MiseData(MiseDataEvent {
+    let (tx, rx) = mpsc::channel();
+    tx.send(click(env.x, env.y)).unwrap();
+    tx.send(click(env.x, env.y)).unwrap();
+    let loaded = AppEvent::MiseData(MiseDataEvent {
         generation,
         domain: Domain::Env,
         payload: MisePayload::Env {
@@ -3439,7 +3574,10 @@ fn review_double_click_needs_two_hits_on_the_same_object() {
             vars: BTreeMap::new(),
         },
         log_entry: None,
-    }));
+    });
+    app.handle_batch(loaded, &rx);
+    assert!(!app.state.is_env_revealed("API_TOKEN"));
+    render_frame(&mut app, 140, 40);
     app.handle_event(click(env.x, env.y));
     assert!(!app.state.is_env_revealed("API_TOKEN"));
     app.handle_event(click(env.x, env.y));
@@ -3452,8 +3590,10 @@ fn review_double_click_needs_two_hits_on_the_same_object() {
         payload: MisePayload::Tasks(
             ["alpha", "ship"]
                 .into_iter()
+                .map(str::to_owned)
+                .chain((0..50).map(|n| format!("zz-{n}")))
                 .map(|name| MiseTask {
-                    name: name.into(),
+                    name,
                     interactive: true,
                     ..Default::default()
                 })
@@ -3474,6 +3614,9 @@ fn review_double_click_needs_two_hits_on_the_same_object() {
     *app.state.list_states.tasks.offset_mut() = 1;
     app.handle_event(click(tasks.x, tasks.y + 1));
     assert_eq!(app.state.selected_task().unwrap().name, "ship");
+    assert!(app.state.pending_foreground().is_none());
+    render_frame(&mut app, 140, 40);
+    app.handle_event(click(tasks.x, tasks.y + 1));
     assert!(app.state.pending_foreground().is_none());
     app.handle_event(click(tasks.x, tasks.y + 1));
     assert!(

@@ -4,7 +4,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 
 use crate::action::{Action, FocusArea, Panel};
 use crate::app::overlay::handle_overlay_key;
-use crate::app::reducer::{PanelTarget, apply_action, move_panel_selection, panel_target};
+use crate::app::reducer::{PanelTarget, apply_action, move_panel_selection, row_target};
 use crate::app::state::{AppState, DOUBLE_CLICK_WINDOW, Overlay};
 use crate::mise::loader::MiseLoader;
 use crate::runner::BackgroundRunner;
@@ -124,17 +124,17 @@ fn handle_left_click(
     runner: &BackgroundRunner,
 ) {
     let previous = state.last_click.take();
-    let double_click = |state: &mut AppState, panel: Panel| {
-        let target = panel_target(state, panel, false).or_else(|| {
-            if panel != Panel::Tasks {
-                return None;
-            }
-            let row = state.task_rows.get(state.list_states.tasks.selected()?)?;
-            Some(PanelTarget::Group(row.group_key()?.to_owned()))
-        });
-        let Some(target) = target else {
+    let double_click = |state: &mut AppState, panel: Panel, index: usize| {
+        let Some(target) = row_target(state, panel, index) else {
             return false;
         };
+        if !layout
+            .list_rows
+            .iter()
+            .any(|(area, drawn)| LayoutMap::contains(*area, col, row) && *drawn == target)
+        {
+            return false;
+        }
         let now = Instant::now();
         let matched = previous.is_some_and(|click| {
             click.position == (col, row)
@@ -193,7 +193,7 @@ fn handle_left_click(
                     state.detail_scroll.scroll_top();
                     state.preload_selected_content();
                     crate::app::reducer::ensure_active_data_loaded(state, loader);
-                    if double_click(state, panel) {
+                    if double_click(state, panel, idx) {
                         let dbl_action = match panel {
                             Panel::Tasks => Action::TaskRunBackground,
                             Panel::Tools => Action::ToolUpgradeSelected,
@@ -217,7 +217,7 @@ fn handle_left_click(
                     if let Some(entry) = state.selected_command_log_entry() {
                         state.selected_job_id = entry.job_id;
                     }
-                    if double_click(state, Panel::Jobs) {
+                    if double_click(state, Panel::Jobs, target) {
                         apply_action(state, Action::JobInspect, loader, runner);
                     }
                 }

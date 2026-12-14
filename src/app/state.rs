@@ -199,6 +199,7 @@ pub enum ConfirmAction {
     },
     SetEnv(Box<Overlay>),
     QuitWithRunningJobs,
+    ResetStats(StatsScope),
     ScaffoldTemplate {
         template: String,
         name: String,
@@ -1175,8 +1176,8 @@ impl AppState {
             return None;
         }
         job.status = status.clone();
-        self.command_log.update_job_status(id, status);
-        Some(job)
+        self.update_log(|state| state.command_log.update_job_status(id, status));
+        self.jobs.get(&id)
     }
 
     pub fn running_jobs_count(&self) -> usize {
@@ -1314,9 +1315,16 @@ impl AppState {
             return false;
         }
         if args.iter().any(|arg| {
-            let key = arg.split('=').next().unwrap_or_default();
             arg.contains("••••")
-                || ((arg.starts_with('-') || arg.contains('=')) && self.sensitive_arg_key(key))
+                || arg.split_once('=').map_or_else(
+                    || arg.starts_with('-') && self.sensitive_arg_key(arg),
+                    |(key, value)| {
+                        self.sensitive_arg_key(key)
+                            || value
+                                .split_once('=')
+                                .is_some_and(|(key, _)| self.sensitive_arg_key(key))
+                    },
+                )
         }) {
             return true;
         }

@@ -10,7 +10,7 @@ use crate::app::keymap::{KeyContext, context_menu_items, help_entries, palette_i
 use crate::app::state::{
     AppState, ArgField, ArgFieldKind, ArgsFocus, ConfirmAction, DomainLoadState, EnvFormFocus,
     EnvFormMode, FORCE_QUIT_WINDOW, ForegroundRequest, Overlay, QuitGuard, RegistryStep,
-    SECRET_REVEAL_TTL, TargetFilePolicy, TextInput,
+    SECRET_REVEAL_TTL, StatsScope, TargetFilePolicy, TextInput,
 };
 use crate::events::{
     CommandSource, JobId, JobOutputLine, JobRecord, JobStatus, MiseDataEvent, MisePayload,
@@ -88,8 +88,8 @@ fn command_ready(state: &mut AppState, args: &[String], loader: Option<&MiseLoad
     true
 }
 
-#[derive(PartialEq)]
-pub(super) enum PanelTarget {
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum PanelTarget {
     Group(String),
     Task(TaskIdentity, Option<JobId>),
     Tool(String, crate::mise::schema::MiseToolEntry),
@@ -261,29 +261,16 @@ fn menu_target(state: &AppState) -> (Option<PanelTarget>, Option<(Action, String
         item.as_ref().map(|(action, _)| action),
         None | Some(Action::JobKillSelected)
     );
-    (panel_target(state, panel, include_job), item)
-}
-
-pub(super) fn panel_target(
-    state: &AppState,
-    panel: Panel,
-    include_job: bool,
-) -> Option<PanelTarget> {
-    match panel {
-        Panel::Tasks => state.selected_task().map(|t| {
+    let index = state.list_states.get(panel).selected();
+    let target = match panel {
+        Panel::Tasks => state.selected_task().map(|task| {
             let job = if include_job {
                 state.selected_task_job().map(|j| j.id)
             } else {
                 None
             };
-            PanelTarget::Task(task_identity(t), job)
+            PanelTarget::Task(task_identity(task), job)
         }),
-        Panel::Tools => state
-            .selected_tool()
-            .map(|t| PanelTarget::Tool(t.name.clone(), t.entry.clone())),
-        Panel::Env => state
-            .selected_env()
-            .map(|e| PanelTarget::Env(e.key.clone(), e.source.clone(), e.tool.clone())),
         Panel::Config => Some(PanelTarget::Config(
             state
                 .selected_config()
@@ -294,10 +281,34 @@ pub(super) fn panel_target(
                 .get(state.selected_daemon_idx)
                 .map(|d| (d.name.clone(), d.status.clone())),
         )),
-        Panel::Jobs => state
-            .selected_command_log_entry()
-            .map(|e| PanelTarget::Log(e.source, e.id)),
-    }
+        _ => index.and_then(|i| row_target(state, panel, i)),
+    };
+    (target, item)
+}
+
+pub(crate) fn row_target(state: &AppState, panel: Panel, index: usize) -> Option<PanelTarget> {
+    Some(match panel {
+        Panel::Tasks => match state.task_rows.get(index)? {
+            TaskRow::Group { key, .. } => PanelTarget::Group(key.clone()),
+            TaskRow::Task { task, .. } => PanelTarget::Task(task_identity(task), None),
+        },
+        Panel::Tools => {
+            let tool = state.tools_vm.rows.get(index)?;
+            PanelTarget::Tool(tool.name.clone(), tool.entry.clone())
+        }
+        Panel::Env => {
+            let env = state.env_vm.rows.get(index)?;
+            PanelTarget::Env(env.key.clone(), env.source.clone(), env.tool.clone())
+        }
+        Panel::Config => {
+            let config = state.config_vm.rows.get(index)?;
+            PanelTarget::Config(Some((config.entry.path.clone(), config.trusted)), None)
+        }
+        Panel::Jobs => {
+            let entry = *state.filtered_command_log().get(index)?;
+            PanelTarget::Log(entry.source, entry.id)
+        }
+    })
 }
 
 fn invalidate_confirmation(state: &mut AppState, changed: Option<Domain>) {
@@ -1651,6 +1662,21 @@ pub fn execute_confirmed(state: &mut AppState, action: ConfirmAction, runner: &B
                     format!("Running {label} in background..."),
                 );
             }
+        }
+        ConfirmAction::ResetStats(scope) => {
+            let current_only = scope == StatsScope::CurrentProject;
+            match state.stats.reset_scope(current_only) {
+                Ok(()) => {
+                    let msg = if current_only {
+                        "Cleared usage stats for current project"
+                    } else {
+                        "Cleared all usage stats"
+                    };
+                    state.push_toast(ToastLevel::Info, msg);
+                }
+                Err(e) => state.push_toast(ToastLevel::Error, format!("Reset stats failed: {e}")),
+            }
+            state.overlay = Overlay::UsageStats { scope, scroll: 0 };
         }
         ConfirmAction::QuitWithRunningJobs => {
             runner.kill_all();

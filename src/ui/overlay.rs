@@ -296,7 +296,7 @@ fn render_usage_stats_modal(
         state
             .stats
             .persistence_warning()
-            .unwrap_or("Tab/1-3: scope  j/k: scroll  c: reset scope  Esc: close"),
+            .unwrap_or("Tab/1-3: scope  j/k: scroll  c: review reset  Esc: close"),
         theme::border(true),
     );
     let inner = block.inner(modal);
@@ -953,7 +953,7 @@ fn render_profile_switcher(
     let current = state.profile.as_deref().unwrap_or("default");
     let block = modal_block(
         &format!("E Switch MISE_ENV Profile (current: {current})"),
-        "↑/↓: pick  type: filter/custom  Enter: apply  Esc: cancel",
+        "↑/↓: pick match or typed name  Enter: apply  Esc: cancel",
         theme::border(true),
     );
     let inner = block.inner(modal);
@@ -996,6 +996,12 @@ fn render_profile_switcher(
     let items: Vec<ListItem<'static>> = filtered
         .iter()
         .map(|(cand, indices)| {
+            let Some(indices) = indices else {
+                return ListItem::new(Line::styled(
+                    format!("   Use typed name: {cand}"),
+                    theme::accent(),
+                ));
+            };
             let is_cur = (cand == "default" && state.profile.is_none())
                 || state.profile.as_deref() == Some(cand.as_str());
             let marker = if is_cur { glyphs::OK } else { " " };
@@ -1017,23 +1023,8 @@ fn render_profile_switcher(
         })
         .collect();
 
-    if items.is_empty() {
-        let trimmed = input.value.trim();
-        let msg = if trimmed.is_empty() {
-            "Type a profile name and press Enter.".to_string()
-        } else {
-            format!("  Press Enter to apply custom profile `{trimmed}`.")
-        };
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(msg, theme::accent()))),
-            chunks[2],
-        );
-        return;
-    }
-
-    let clamped = selected.min(items.len().saturating_sub(1));
     let mut ls = ListState::default();
-    ls.select(Some(clamped));
+    ls.select(Some(selected));
     frame.render_stateful_widget(
         List::new(items).highlight_style(theme::selected(true)),
         chunks[2],
@@ -1050,8 +1041,10 @@ fn render_confirm_modal(
     layout_map: &mut LayoutMap,
 ) {
     let area = frame.area();
-    let is_destructive = matches!(action, ConfirmAction::QuitWithRunningJobs)
-        || command_preview.contains("prune")
+    let is_destructive = matches!(
+        action,
+        ConfirmAction::QuitWithRunningJobs | ConfirmAction::ResetStats(_)
+    ) || command_preview.contains("prune")
         || command_preview.contains("uninstall")
         || command_preview.contains("unuse")
         || command_preview.contains("unset")

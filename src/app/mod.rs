@@ -100,6 +100,8 @@ impl App {
                 );
             }
             AppEvent::Resize(_, _) => {
+                self.layout_map.list_rows.clear();
+                self.state.last_click = None;
                 self.state.dirty = true;
             }
             AppEvent::Tick => {

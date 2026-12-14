@@ -197,17 +197,27 @@ pub fn compute_jump_hints(state: &AppState, layout: &LayoutMap) -> Vec<JumpHint>
 pub fn filtered_profile_candidates(
     candidates: &[String],
     query: &str,
-) -> Vec<(String, Vec<usize>)> {
+) -> Vec<(String, Option<Vec<usize>>)> {
     let q = query.trim();
     if q.is_empty() {
-        return candidates.iter().map(|c| (c.clone(), Vec::new())).collect();
+        return candidates
+            .iter()
+            .map(|c| (c.clone(), Some(Vec::new())))
+            .collect();
     }
     let mut scored: Vec<(i32, String, Vec<usize>)> = candidates
         .iter()
         .filter_map(|c| fuzzy_match(q, c).map(|m| (m.score, c.clone(), m.matched_indices)))
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    scored.into_iter().map(|(_, c, idx)| (c, idx)).collect()
+    let mut choices: Vec<_> = scored
+        .into_iter()
+        .map(|(_, c, idx)| (c, Some(idx)))
+        .collect();
+    if !candidates.iter().any(|c| c == q) {
+        choices.push((q.to_owned(), None));
+    }
+    choices
 }
 
 /// Handle keyboard input when an `Overlay` is active. Returns `true` if handled.
@@ -325,21 +335,20 @@ pub fn handle_overlay_key(
                 state.overlay = Overlay::UsageStats { scope, scroll };
             }
             KeyCode::Char('c') => {
-                let current_only = scope == StatsScope::CurrentProject;
-                match state.stats.reset_scope(current_only) {
-                    Ok(()) => {
-                        let msg = if current_only {
-                            "Cleared usage stats for current project"
-                        } else {
-                            "Cleared all usage stats"
-                        };
-                        state.push_toast(ToastLevel::Info, msg);
-                    }
-                    Err(e) => {
-                        state.push_toast(ToastLevel::Error, format!("Reset stats failed: {e}"));
-                    }
-                }
-                state.overlay = Overlay::UsageStats { scope, scroll: 0 };
+                let detail = match scope {
+                    StatsScope::CurrentProject => format!(
+                        "Permanently clear usage stats for the current project only ({:?}) and subtract its counts from global totals.",
+                        state.stats.project_key()
+                    ),
+                    StatsScope::Global | StatsScope::Projects =>
+                        "Permanently clear usage stats for all projects, including projects not listed here, and reset global totals.".into(),
+                };
+                state.overlay = Overlay::Confirm {
+                    title: "Clear usage stats?".into(),
+                    detail,
+                    command_preview: String::new(),
+                    action: ConfirmAction::ResetStats(scope),
+                };
             }
             _ => {
                 state.overlay = Overlay::UsageStats { scope, scroll };
@@ -564,69 +573,14 @@ pub fn handle_overlay_key(
             mut selected,
         } => {
             let filtered = filtered_profile_candidates(&candidates, &input.value);
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
             match key.code {
                 KeyCode::Esc => {}
-                KeyCode::Down => {
-                    if !filtered.is_empty() {
-                        selected = (selected + 1) % filtered.len();
-                    }
-                    state.overlay = Overlay::ProfileSwitcher {
-                        candidates,
-                        input,
-                        selected,
-                    };
-                }
-                KeyCode::Up => {
-                    if !filtered.is_empty() {
-                        selected = if selected == 0 {
-                            filtered.len() - 1
-                        } else {
-                            selected - 1
-                        };
-                    }
-                    state.overlay = Overlay::ProfileSwitcher {
-                        candidates,
-                        input,
-                        selected,
-                    };
-                }
-                KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    if !filtered.is_empty() {
-                        selected = (selected + 1) % filtered.len();
-                    }
-                    state.overlay = Overlay::ProfileSwitcher {
-                        candidates,
-                        input,
-                        selected,
-                    };
-                }
-                KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    if !filtered.is_empty() {
-                        selected = if selected == 0 {
-                            filtered.len() - 1
-                        } else {
-                            selected - 1
-                        };
-                    }
-                    state.overlay = Overlay::ProfileSwitcher {
-                        candidates,
-                        input,
-                        selected,
-                    };
-                }
                 KeyCode::Enter => {
-                    let chosen = if let Some((cand, _)) = filtered.get(selected) {
-                        cand.clone()
-                    } else if !input.value.trim().is_empty() {
-                        input.value.trim().to_string()
-                    } else {
-                        "default".to_string()
+                    let Some((chosen, _)) = filtered.into_iter().nth(selected) else {
+                        return true;
                     };
-                    let next_profile = if chosen == "default" || chosen.is_empty() {
-                        None
-                    } else {
-                        Some(chosen.clone())
-                    };
+                    let next_profile = (chosen != "default").then_some(chosen);
                     if state.profile != next_profile {
                         retain_task_links(state, |_| false);
                         state.tasks.clear();
@@ -638,7 +592,12 @@ pub fn handle_overlay_key(
                     trigger_hot_reload(state, loader, true);
                 }
                 _ => {
-                    if handle_text_input(&mut input, key) {
+                    let len = filtered.len().max(1);
+                    if key.code == KeyCode::Down || (ctrl && key.code == KeyCode::Char('n')) {
+                        selected = (selected + 1) % len;
+                    } else if key.code == KeyCode::Up || (ctrl && key.code == KeyCode::Char('p')) {
+                        selected = (selected + len - 1) % len;
+                    } else if handle_text_input(&mut input, key) {
                         selected = 0;
                     }
                     state.overlay = Overlay::ProfileSwitcher {

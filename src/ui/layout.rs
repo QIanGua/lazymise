@@ -1,6 +1,8 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 
 use crate::action::{FocusArea, LogPanelMode, Panel, ScreenMode};
+use crate::app::reducer::{PanelTarget, row_target};
+use crate::app::state::AppState;
 
 /// Threshold below which the workbench degrades to a single-pane narrow layout.
 pub const NARROW_WIDTH_THRESHOLD: u16 = 96;
@@ -37,6 +39,7 @@ pub struct LayoutMap {
     pub main_subtabs: Vec<(usize, Rect)>,
     pub log_area: Rect,
     pub log_inner: Rect,
+    pub(crate) list_rows: Vec<(Rect, PanelTarget)>,
     pub footer: Rect,
     pub overlay_area: Option<Rect>,
     pub confirmation_visible: bool,
@@ -55,6 +58,7 @@ impl LayoutMap {
         self.main_subtabs.clear();
         self.log_area = Rect::default();
         self.log_inner = Rect::default();
+        self.list_rows.clear();
         self.footer = Rect::default();
         self.overlay_area = None;
         self.confirmation_visible = false;
@@ -64,6 +68,24 @@ impl LayoutMap {
 
     pub fn register_sidebar_panel(&mut self, panel: Panel, outer: Rect, inner_list: Rect) {
         self.sidebar_panels.push((panel, outer, inner_list));
+    }
+
+    pub(crate) fn register_list(&mut self, state: &AppState, panel: Panel, area: Rect) {
+        if !matches!(state.overlay, crate::app::state::Overlay::None) {
+            return;
+        }
+        let offset = state.list_states.get(panel).offset();
+        let logs = (panel == Panel::Jobs).then(|| state.filtered_command_log());
+        for row in 0..area.height {
+            let index = offset + usize::from(row);
+            let target = match &logs {
+                Some(entries) => entries.get(index).map(|e| PanelTarget::Log(e.source, e.id)),
+                None => row_target(state, panel, index),
+            };
+            let Some(target) = target else { break };
+            self.list_rows
+                .push((Rect::new(area.x, area.y + row, area.width, 1), target));
+        }
     }
 
     pub fn contains(rect: Rect, col: u16, row: u16) -> bool {

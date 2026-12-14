@@ -25,6 +25,7 @@ pub fn render_sidebar(frame: &mut Frame, state: &mut AppState, area: Rect, layou
         && (state.focus == FocusArea::Sidebar || state.focus == FocusArea::Log);
     let inner = render_jobs_list(frame, state, area, focused, false);
     layout.register_sidebar_panel(Panel::Jobs, area, inner);
+    layout.register_list(state, Panel::Jobs, inner);
 }
 
 /// Render the bottom `[5] COMMAND LOG & JOBS` drawer (`@` cycles hidden / 4-row / 10-row).
@@ -37,6 +38,7 @@ pub fn render_log_drawer(
 ) {
     let inner = render_jobs_list(frame, state, area, focused, true);
     layout.log_inner = inner;
+    layout.register_list(state, Panel::Jobs, inner);
 }
 
 /// Render the right main pane when `[5] JOBS & LOG` is active: full ANSI output or command metadata.

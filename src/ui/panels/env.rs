@@ -246,6 +246,7 @@ pub fn render_sidebar(frame: &mut Frame, state: &mut AppState, area: Rect, layou
     let total_rows = items.len();
     let list = List::new(items).highlight_style(theme::selected(focused));
     frame.render_stateful_widget(list, list_area, &mut state.list_states.env);
+    layout.register_list(state, Panel::Env, list_area);
 
     render_scrollbar(
         frame,
