@@ -15,73 +15,90 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
 use lazymise::action::ToastLevel;
+use lazymise::app::state::WakeupSchedule;
 use lazymise::app::{App, ForegroundRequest};
-use lazymise::cli::Cli;
+use lazymise::cli::{Cli, Command};
 use lazymise::events::AppEvent;
-use lazymise::runner::{BackgroundRunner, run_foreground, split_shell_words};
+use lazymise::runner::{BackgroundRunner, build_editor_args, run_foreground, split_shell_words};
+use lazymise::stats::{UsageStore, default_stats_path, format_cli_report, normalize_project_key};
 use lazymise::ui;
 
 const TICK_INTERVAL: Duration = Duration::from_millis(100);
 
-#[derive(Default)]
-struct InputControl {
-    paused: bool,
-    ack_paused: bool,
-    shutdown: bool,
+/// Explicit 4-state handshake for pausing the input thread during foreground TTY handoff.
+/// Replaces the 3-bool `(paused, ack_paused, shutdown)` struct (8 combinations, 4 illegal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum InputThreadState {
+    #[default]
+    Running,
+    Pausing,
+    Paused,
+    ShuttingDown,
 }
 
 struct InputPauseHandle {
-    sync: Arc<(Mutex<InputControl>, Condvar)>,
+    sync: Arc<(Mutex<InputThreadState>, Condvar)>,
 }
 
 impl InputPauseHandle {
     fn pause(&self) {
         let (lock, cvar) = &*self.sync;
-        let mut ctrl = lock.lock().expect("input control mutex poisoned");
-        ctrl.paused = true;
-        while !ctrl.ack_paused && !ctrl.shutdown {
-            ctrl = cvar.wait(ctrl).expect("input control condvar poisoned");
+        let mut st = lock.lock().expect("input control mutex poisoned");
+        if *st == InputThreadState::Running {
+            *st = InputThreadState::Pausing;
+        }
+        while *st == InputThreadState::Pausing {
+            st = cvar.wait(st).expect("input control condvar poisoned");
         }
     }
 
     fn resume(&self) {
         let (lock, cvar) = &*self.sync;
-        let mut ctrl = lock.lock().expect("input control mutex poisoned");
-        ctrl.paused = false;
-        cvar.notify_all();
+        let mut st = lock.lock().expect("input control mutex poisoned");
+        if matches!(*st, InputThreadState::Pausing | InputThreadState::Paused) {
+            *st = InputThreadState::Running;
+            cvar.notify_all();
+        }
     }
 
     fn shutdown(&self) {
         let (lock, cvar) = &*self.sync;
-        let mut ctrl = lock.lock().expect("input control mutex poisoned");
-        ctrl.shutdown = true;
-        ctrl.paused = false;
+        let mut st = lock.lock().expect("input control mutex poisoned");
+        *st = InputThreadState::ShuttingDown;
         cvar.notify_all();
     }
 }
 
 fn spawn_input_thread(tx: mpsc::Sender<AppEvent>) -> InputPauseHandle {
-    let sync = Arc::new((Mutex::new(InputControl::default()), Condvar::new()));
+    let sync = Arc::new((Mutex::new(InputThreadState::Running), Condvar::new()));
     let worker_sync = Arc::clone(&sync);
 
     thread::spawn(move || {
         let (lock, cvar) = &*worker_sync;
         loop {
             {
-                let mut ctrl = lock.lock().expect("input control mutex poisoned");
-                if ctrl.shutdown {
-                    break;
-                }
-                if ctrl.paused {
-                    ctrl.ack_paused = true;
-                    cvar.notify_all();
-                    while ctrl.paused && !ctrl.shutdown {
-                        ctrl = cvar.wait(ctrl).expect("input control condvar poisoned");
+                let mut st = lock.lock().expect("input control mutex poisoned");
+                match *st {
+                    InputThreadState::ShuttingDown => break,
+                    InputThreadState::Pausing => {
+                        *st = InputThreadState::Paused;
+                        cvar.notify_all();
+                        while *st == InputThreadState::Paused {
+                            st = cvar.wait(st).expect("input control condvar poisoned");
+                        }
+                        if *st == InputThreadState::ShuttingDown {
+                            break;
+                        }
                     }
-                    ctrl.ack_paused = false;
-                    if ctrl.shutdown {
-                        break;
+                    InputThreadState::Paused => {
+                        while *st == InputThreadState::Paused {
+                            st = cvar.wait(st).expect("input control condvar poisoned");
+                        }
+                        if *st == InputThreadState::ShuttingDown {
+                            break;
+                        }
                     }
+                    InputThreadState::Running => {}
                 }
             }
 
@@ -108,6 +125,18 @@ fn spawn_input_thread(tx: mpsc::Sender<AppEvent>) -> InputPauseHandle {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+
+    if let Some(Command::Stats {
+        project,
+        cwd,
+        top,
+        json,
+        reset,
+    }) = cli.command
+    {
+        return run_stats_cli(project, cwd, top, json, reset);
+    }
+
     if std::env::var_os("LAZYMISE_NESTED").is_some_and(|v| !v.is_empty() && v != "0") {
         anyhow::bail!(
             "lazymise is already running in this session; nested lazymise sessions are disabled."
@@ -140,8 +169,10 @@ fn main() -> Result<()> {
     let (tx, rx) = mpsc::channel::<AppEvent>();
     let input_handle = spawn_input_thread(tx.clone());
 
-    let app = App::new(workdir, cli.env, cli.tab.into(), tx);
-    let res = run_app(&mut terminal, app, rx, &input_handle);
+    let mut app = App::new(workdir, cli.env, cli.tab.into(), tx);
+    app.state.stats.enable_persistence(default_stats_path());
+    let (res, mut app) = run_app(&mut terminal, app, rx, &input_handle);
+    let _ = app.state.stats.flush();
 
     input_handle.shutdown();
 
@@ -156,22 +187,81 @@ fn main() -> Result<()> {
     res
 }
 
+fn run_stats_cli(
+    project: Option<std::path::PathBuf>,
+    cwd: bool,
+    top: usize,
+    json: bool,
+    reset: bool,
+) -> Result<()> {
+    let path = default_stats_path();
+    let project_filter = if let Some(p) = project {
+        Some(p)
+    } else if cwd {
+        Some(std::env::current_dir()?)
+    } else {
+        None
+    };
+
+    if reset {
+        let mut store = UsageStore::load_from(&path).unwrap_or_default();
+        if let Some(ref proj) = project_filter {
+            let key = normalize_project_key(proj);
+            store.projects.remove(&key);
+            store.save_atomic(&path)?;
+            println!("Cleared usage stats for project: {key}");
+        } else {
+            store = UsageStore::default();
+            store.save_atomic(&path)?;
+            println!("Cleared all usage stats at {}", path.display());
+        }
+        return Ok(());
+    }
+
+    let store = UsageStore::load_from(&path)?;
+    if json {
+        if let Some(ref proj) = project_filter {
+            let key = normalize_project_key(proj);
+            let scope = store.projects.get(&key).cloned().unwrap_or_default();
+            println!("{}", serde_json::to_string_pretty(&scope)?);
+        } else {
+            println!("{}", serde_json::to_string_pretty(&store)?);
+        }
+    } else {
+        print!(
+            "{}",
+            format_cli_report(&store, project_filter.as_deref(), top)
+        );
+    }
+    Ok(())
+}
+
 fn run_app(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     mut app: App,
     rx: mpsc::Receiver<AppEvent>,
     input_handle: &InputPauseHandle,
+) -> (Result<()>, App) {
+    let res = run_app_loop(terminal, &mut app, rx, input_handle);
+    (res, app)
+}
+
+fn run_app_loop(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut App,
+    rx: mpsc::Receiver<AppEvent>,
+    input_handle: &InputPauseHandle,
 ) -> Result<()> {
     let mut last_tick = Instant::now();
 
-    while !app.state.should_quit {
+    while !app.state.is_exiting() {
         if app.state.dirty {
             terminal.draw(|frame| ui::render(frame, &mut app.state, &mut app.layout_map))?;
             app.state.dirty = false;
         }
 
-        if let Some(req) = app.state.pending_fg.take() {
-            handle_foreground(terminal, &mut app, req, input_handle);
+        if let Some(req) = app.state.take_foreground_request() {
+            handle_foreground(terminal, app, req, input_handle);
             // Drain any stale queued input events that arrived right before pause
             while let Ok(ev) = rx.try_recv() {
                 if !matches!(ev, AppEvent::Key(_) | AppEvent::Mouse(_)) {
@@ -183,36 +273,57 @@ fn run_app(
             continue;
         }
 
-        if app.state.has_active_animations() {
-            let wait = TICK_INTERVAL.saturating_sub(last_tick.elapsed());
-            match rx.recv_timeout(wait) {
-                Ok(ev) => {
-                    app.handle_event(ev);
-                    while let Ok(more) = rx.try_recv() {
-                        app.handle_event(more);
+        match app.state.wakeup_schedule() {
+            WakeupSchedule::Animate => {
+                let wait = TICK_INTERVAL.saturating_sub(last_tick.elapsed());
+                match rx.recv_timeout(wait) {
+                    Ok(ev) => {
+                        app.handle_event(ev);
+                        while let Ok(more) = rx.try_recv() {
+                            app.handle_event(more);
+                        }
+                        if last_tick.elapsed() >= TICK_INTERVAL {
+                            app.handle_event(AppEvent::Tick);
+                            last_tick = Instant::now();
+                        }
                     }
-                    if last_tick.elapsed() >= TICK_INTERVAL {
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
                         app.handle_event(AppEvent::Tick);
                         last_tick = Instant::now();
                     }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    app.handle_event(AppEvent::Tick);
-                    last_tick = Instant::now();
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-        } else {
-            // Truly idle: block with 0% CPU until an input, resize, or async loader event arrives
-            match rx.recv() {
-                Ok(ev) => {
-                    app.handle_event(ev);
-                    while let Ok(more) = rx.try_recv() {
-                        app.handle_event(more);
+            WakeupSchedule::Deadline(at) => {
+                // Sleep until exact expiry (toasts / secret reveal TTL / Ctrl-C arm) with 0 polling!
+                let wait = at.saturating_duration_since(Instant::now());
+                match rx.recv_timeout(wait) {
+                    Ok(ev) => {
+                        app.handle_event(ev);
+                        while let Ok(more) = rx.try_recv() {
+                            app.handle_event(more);
+                        }
+                        last_tick = Instant::now();
                     }
-                    last_tick = Instant::now();
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        app.handle_event(AppEvent::Tick);
+                        last_tick = Instant::now();
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
-                Err(_) => break,
+            }
+            WakeupSchedule::Idle => {
+                // Truly idle: block with 0% CPU until an input, resize, or async loader event arrives
+                match rx.recv() {
+                    Ok(ev) => {
+                        app.handle_event(ev);
+                        while let Ok(more) = rx.try_recv() {
+                            app.handle_event(more);
+                        }
+                        last_tick = Instant::now();
+                    }
+                    Err(_) => break,
+                }
             }
         }
     }
@@ -253,15 +364,15 @@ fn handle_foreground(
             run_foreground(terminal, &workdir, "mise", &full, true, true)
                 .map(|(code, ms)| (code, ms, false))
         }
-        ForegroundRequest::EditFile { path } => {
+        ForegroundRequest::EditFile { path, line } => {
             let editor_raw = std::env::var("EDITOR")
                 .or_else(|_| std::env::var("VISUAL"))
                 .unwrap_or_else(|_| "nvim".to_string());
             match split_shell_words(&editor_raw) {
                 Ok(mut words) if !words.is_empty() => {
                     let program = words.remove(0);
-                    words.push(path.display().to_string());
-                    run_foreground(terminal, &workdir, &program, &words, false, true)
+                    let final_args = build_editor_args(&program, &words, path, *line);
+                    run_foreground(terminal, &workdir, &program, &final_args, false, true)
                         .map(|(code, ms)| (code, ms, true))
                 }
                 Ok(_) => Err(anyhow::anyhow!("$EDITOR is empty")),

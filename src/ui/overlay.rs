@@ -9,22 +9,32 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::action::{Domain, Panel};
 use crate::app::keymap::{KeyScope, help_entries, palette_items};
+use crate::app::overlay::{compute_jump_hints, filtered_profile_candidates};
 use crate::app::state::{
-    AppState, ArgField, ConfirmAction, GenerateItem, MenuItem, Overlay, RegistryStep, TextInput,
+    AppState, ArgField, ArgFieldKind, ArgsFocus, ConfirmAction, EnvFormFocus, EnvFormMode,
+    GenerateItem, GenerateKind, InstallScope, MenuItem, Overlay, RegistryStep, StatsScope,
+    TextInput,
 };
 use crate::model::env::EnvRow;
 use crate::model::fuzzy::fuzzy_match;
+use crate::stats::{CounterEntry, ScopeStats, ascii_bar};
 use crate::ui::layout::LayoutMap;
 use crate::ui::theme::{self, glyphs};
 use crate::ui::widgets::{
-    highlighted_truncated_spans, pad_display_width, render_scrollbar, text_input_spans,
-    truncate_display,
+    highlighted_truncated_spans, pad_display_width, render_scrollbar, shorten_path,
+    text_input_spans, truncate_display,
 };
 
 /// Render the active modal overlay (if any) with Clear background, adaptive sizing, and LayoutMap registration.
 pub fn render(frame: &mut Frame, state: &AppState, layout_map: &mut LayoutMap) {
     match &state.overlay {
         Overlay::None => {}
+        Overlay::JumpHints { prefix } => {
+            render_jump_hints(frame, state, *prefix, layout_map);
+        }
+        Overlay::UsageStats { scope, scroll } => {
+            render_usage_stats_modal(frame, state, *scope, *scroll, layout_map);
+        }
         Overlay::Help { query, selected } => {
             render_help_modal(frame, state, query, *selected, layout_map);
         }
@@ -62,57 +72,48 @@ pub fn render(frame: &mut Frame, state: &AppState, layout_map: &mut LayoutMap) {
             force,
             fields,
             extra_args,
-            focused_field,
+            recent_args,
+            focus,
         } => {
             render_task_args_form(
                 frame,
+                state,
                 task_name,
                 *background,
                 *force,
                 fields,
                 extra_args,
-                *focused_field,
+                recent_args,
+                *focus,
                 layout_map,
             );
         }
-        Overlay::RegistryPicker {
-            query,
-            selected,
-            step,
-        } => {
-            render_registry_picker(frame, state, query, *selected, step, layout_map);
+        Overlay::RegistryPicker { step } => {
+            render_registry_picker(frame, state, step, layout_map);
         }
         Overlay::EnvSetForm {
-            key,
+            mode,
             value,
             target_files,
             target_idx,
-            focused_field,
-            is_edit,
+            focus,
+            ..
         } => {
             render_env_set_form(
                 frame,
-                key,
+                mode,
                 value,
                 target_files,
                 *target_idx,
-                *focused_field,
-                *is_edit,
+                *focus,
                 layout_map,
             );
         }
-        Overlay::GenerateMenu {
-            items,
-            selected,
-            template_name_input,
-        } => {
-            render_generate_menu(
-                frame,
-                items,
-                *selected,
-                template_name_input.as_ref(),
-                layout_map,
-            );
+        Overlay::GenerateMenu { items, selected } => {
+            render_generate_menu(frame, state, items, *selected, layout_map);
+        }
+        Overlay::TemplateScaffold { .. } => {
+            render_template_scaffold(frame, state, layout_map);
         }
     }
 }
@@ -159,6 +160,329 @@ fn scope_badge(scope: KeyScope) -> (&'static str, ratatui::style::Style) {
         KeyScope::Panel(Panel::Env) => ("ENV   ", theme::purple()),
         KeyScope::Panel(Panel::Config) => ("CONFIG", theme::accent()),
         KeyScope::Panel(Panel::Jobs) => ("JOBS  ", theme::muted()),
+    }
+}
+
+fn render_jump_hints(
+    frame: &mut Frame,
+    state: &AppState,
+    prefix: Option<char>,
+    layout_map: &mut LayoutMap,
+) {
+    let area = frame.area();
+    let hints = compute_jump_hints(state, layout_map);
+    let badge_style = theme::jump_hint();
+
+    for hint in hints {
+        if !hint.visible
+            || !hint.matches_prefix(prefix)
+            || hint.row >= area.y.saturating_add(area.height)
+        {
+            continue;
+        }
+        let max_x = area.x.saturating_add(area.width);
+        if hint.col >= max_x {
+            continue;
+        }
+        let avail_w = max_x.saturating_sub(hint.col);
+
+        // Compact non-overlapping badges:
+        // - Sidebar rows: 2 cells (`g ` or `mg`), fitting inside the 2-cell status-glyph column without eating names!
+        // - Panels (`[2]`): `[2]` overlaid cleanly on `[2]` (no double brackets)
+        // - Sub-views / Env: `[a]` or `a`
+        let text = match (prefix, hint.second, hint.target) {
+            (Some(_), Some(q), _) => format!("{q} "),
+            (None, Some(q), _) => format!("{}{q}", hint.first),
+            (None, None, crate::app::state::JumpTarget::SidebarRow { .. }) => {
+                format!("{} ", hint.first)
+            }
+            (None, None, _) if avail_w >= 3 => format!("[{}]", hint.first),
+            (None, None, _) => hint.first.to_string(),
+            (Some(_), None, _) => continue,
+        };
+        let w = (text.len() as u16).min(avail_w);
+        let badge_rect = Rect::new(hint.col, hint.row, w, 1);
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(text, badge_style))),
+            badge_rect,
+        );
+    }
+
+    // Render a crisp Jump Mode status banner over the footer bar
+    let banner_rect = if layout_map.footer.width > 0 && layout_map.footer.height > 0 {
+        layout_map.footer
+    } else {
+        Rect::new(
+            area.x,
+            area.y.saturating_add(area.height.saturating_sub(1)),
+            area.width,
+            1,
+        )
+    };
+    layout_map.overlay_area = Some(banner_rect);
+    frame.render_widget(Clear, banner_rect);
+
+    let line = if let Some(p) = prefix {
+        Line::from(vec![
+            Span::styled(format!(" ; JUMP [{p}_] "), badge_style),
+            Span::styled(" press 2nd letter to jump  ", theme::primary()),
+            Span::styled("Bksp", theme::label()),
+            Span::styled(":back  ", theme::muted()),
+            Span::styled("Esc", theme::label()),
+            Span::styled(":cancel", theme::muted()),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(" ; JUMP ", badge_style),
+            Span::styled(" ", theme::muted()),
+            Span::styled("a-f", theme::label()),
+            Span::styled(":sub-view  ", theme::muted()),
+            Span::styled("1-5", theme::label()),
+            Span::styled(":panel  ", theme::muted()),
+            Span::styled("e", theme::label()),
+            Span::styled(":env  ", theme::muted()),
+            Span::styled("g-m", theme::label()),
+            Span::styled(":row (2-key if >21)  ", theme::muted()),
+            Span::styled("Esc", theme::label()),
+            Span::styled(":cancel", theme::muted()),
+        ])
+    };
+    frame.render_widget(Paragraph::new(line).style(theme::surface_bg()), banner_rect);
+}
+
+fn render_usage_stats_modal(
+    frame: &mut Frame,
+    state: &AppState,
+    scope: StatsScope,
+    scroll: u16,
+    layout_map: &mut LayoutMap,
+) {
+    let area = frame.area();
+    let modal = centered_rect(area, 88, 26);
+    layout_map.overlay_area = Some(modal);
+    frame.render_widget(Clear, modal);
+
+    let store = state.stats.effective_store();
+    let proj_key = state.stats.project_key();
+    let proj_events = store
+        .projects
+        .get(proj_key)
+        .map(|s| s.total_events)
+        .unwrap_or(0);
+
+    let block = modal_block(
+        "Usage Frequency Stats (`lazymise stats`)",
+        "Tab/1-3: scope  j/k: scroll  c: reset scope  Esc: close",
+        theme::border(true),
+    );
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+    if inner.height < 4 || inner.width < 16 {
+        return;
+    }
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+        ])
+        .split(inner);
+
+    let tab_style = |active: bool| {
+        if active {
+            theme::label().add_modifier(Modifier::REVERSED)
+        } else {
+            theme::muted()
+        }
+    };
+    let tabs_line = Line::from(vec![
+        Span::styled(
+            format!(" [1] Global ({}) ", store.global.total_events),
+            tab_style(scope == StatsScope::Global),
+        ),
+        Span::styled(" │ ", theme::subtle()),
+        Span::styled(
+            format!(" [2] This Project ({proj_events}) "),
+            tab_style(scope == StatsScope::CurrentProject),
+        ),
+        Span::styled(" │ ", theme::subtle()),
+        Span::styled(
+            format!(" [3] Projects ({}) ", store.projects.len()),
+            tab_style(scope == StatsScope::Projects),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(tabs_line), chunks[0]);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "─".repeat(chunks[1].width as usize),
+            theme::subtle(),
+        ))),
+        chunks[1],
+    );
+
+    let body = chunks[2];
+    let max_w = body.width.saturating_sub(2) as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    match scope {
+        StatsScope::Global => {
+            if store.global.total_events == 0 {
+                lines.push(Line::from(Span::styled(
+                    "  No usage events recorded yet. Interact with lazymise to see top mise features.",
+                    theme::muted(),
+                )));
+            } else {
+                append_stats_scope_lines(&mut lines, &store.global, max_w, 8);
+            }
+        }
+        StatsScope::CurrentProject => {
+            lines.push(Line::from(vec![
+                Span::styled("  Project: ", theme::muted()),
+                Span::styled(
+                    shorten_path(proj_key, max_w.saturating_sub(11)),
+                    theme::accent().add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            lines.push(Line::from(""));
+            if let Some(proj_stats) = store.projects.get(proj_key) {
+                append_stats_scope_lines(&mut lines, proj_stats, max_w, 8);
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "  No usage events recorded for this project yet.",
+                    theme::muted(),
+                )));
+            }
+        }
+        StatsScope::Projects => {
+            let ranked = store.sorted_projects(20);
+            if ranked.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "  No per-project stats recorded yet.",
+                    theme::muted(),
+                )));
+            } else {
+                let max_ev = ranked
+                    .first()
+                    .map(|(_, s)| s.total_events)
+                    .unwrap_or(1)
+                    .max(1);
+                lines.push(Line::from(Span::styled(
+                    "  PROJECTS BY ACTIVITY",
+                    theme::label(),
+                )));
+                for (proj, stats) in ranked {
+                    let bar = ascii_bar(stats.total_events, max_ev, 10);
+                    let is_cur = proj == proj_key;
+                    let top_feats: Vec<String> = stats
+                        .top_mise_features(3)
+                        .into_iter()
+                        .map(|(k, v)| format!("{k}({})", v.count))
+                        .collect();
+                    let feat_str = if top_feats.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  {}", top_feats.join(", "))
+                    };
+                    let path_budget = max_w.saturating_sub(22 + feat_str.len().min(28)).max(12);
+                    lines.push(Line::from(vec![
+                        Span::styled(if is_cur { "▸ " } else { "  " }, theme::label()),
+                        Span::styled(bar, theme::accent()),
+                        Span::styled(format!(" {:>4}  ", stats.total_events), theme::warning()),
+                        Span::styled(
+                            shorten_path(&proj, path_budget),
+                            if is_cur {
+                                theme::primary().add_modifier(Modifier::BOLD)
+                            } else {
+                                theme::primary()
+                            },
+                        ),
+                        Span::styled(truncate_display(&feat_str, 28), theme::muted()),
+                    ]));
+                }
+            }
+        }
+    }
+
+    let total_lines = lines.len();
+    let max_scroll = total_lines.saturating_sub(body.height as usize) as u16;
+    let clamped_scroll = scroll.min(max_scroll);
+    frame.render_widget(Paragraph::new(lines).scroll((clamped_scroll, 0)), body);
+    render_scrollbar(
+        frame,
+        modal,
+        total_lines,
+        body.height as usize,
+        clamped_scroll as usize,
+        true,
+    );
+}
+
+fn append_stats_scope_lines(
+    lines: &mut Vec<Line<'static>>,
+    scope: &ScopeStats,
+    max_w: usize,
+    limit: usize,
+) {
+    append_stats_section_lines(
+        lines,
+        "TOP MISE FEATURES",
+        &scope.top_mise_features(limit),
+        scope.mise_total(),
+        max_w,
+    );
+    lines.push(Line::from(""));
+    append_stats_section_lines(
+        lines,
+        "TOP TASKS",
+        &scope.top_tasks(limit),
+        scope.tasks_total(),
+        max_w,
+    );
+    lines.push(Line::from(""));
+    append_stats_section_lines(
+        lines,
+        "TOP UI WORKFLOWS",
+        &scope.top_ui_actions(limit),
+        scope.ui_total(),
+        max_w,
+    );
+}
+
+fn append_stats_section_lines(
+    lines: &mut Vec<Line<'static>>,
+    title: &str,
+    rows: &[(String, CounterEntry)],
+    total: u64,
+    max_w: usize,
+) {
+    lines.push(Line::from(vec![
+        Span::styled(format!("  {title} "), theme::label()),
+        Span::styled(format!("(total: {total})"), theme::muted()),
+    ]));
+    if rows.is_empty() {
+        lines.push(Line::from(Span::styled("    (none yet)", theme::muted())));
+        return;
+    }
+    let max_count = rows.first().map(|(_, e)| e.count).unwrap_or(1).max(1);
+    let name_w = max_w.saturating_sub(36).clamp(12, 26);
+    let bar_w = max_w.saturating_sub(name_w + 18).clamp(8, 18);
+    for (name, entry) in rows {
+        let bar = ascii_bar(entry.count, max_count, bar_w);
+        let pct = if total > 0 {
+            (entry.count as f64 * 100.0) / (total as f64)
+        } else {
+            0.0
+        };
+        lines.push(Line::from(vec![
+            Span::raw("    "),
+            Span::styled(pad_display_width(name, name_w), theme::primary()),
+            Span::raw(" "),
+            Span::styled(bar, theme::accent()),
+            Span::styled(format!(" {:>4}", entry.count), theme::warning()),
+            Span::styled(format!(" ({:>4.1}%)", pct), theme::muted()),
+        ]));
     }
 }
 
@@ -295,7 +619,7 @@ fn render_filter_bar(
 
     let count = state.current_list_len(panel);
     let prefix = format!("/ [{}] ", panel.short_title());
-    let suffix = format!("  ({count} items • Enter: apply  Esc: clear)");
+    let suffix = format!("  ({count} items • ↑/↓: move  Enter: apply  Esc: clear)");
     let budget = (rect.width as usize)
         .saturating_sub(UnicodeWidthStr::width(prefix.as_str()) + 4)
         .max(6);
@@ -604,7 +928,7 @@ fn render_profile_switcher(
     let current = state.profile.as_deref().unwrap_or("default");
     let block = modal_block(
         &format!("E Switch MISE_ENV Profile (current: {current})"),
-        "Enter: apply  ↑/↓: pick  type: custom (e.g. dev,local)  Esc: cancel",
+        "↑/↓: pick  type: filter/custom  Enter: apply  Esc: cancel",
         theme::border(true),
     );
     let inner = block.inner(modal);
@@ -628,7 +952,7 @@ fn render_profile_switcher(
     )];
     in_spans.extend(text_input_spans(
         input,
-        "leave empty to use selected candidate, or type custom…",
+        "type to filter profiles or enter custom…",
         true,
         chunks[0].width.saturating_sub(10) as usize,
     ));
@@ -641,31 +965,50 @@ fn render_profile_switcher(
         chunks[1],
     );
 
-    // Render `candidates` in exact index order used by `app/overlay.rs`.
-    let items: Vec<ListItem<'static>> = candidates
+    // Filter `candidates` in exact order used by `app/overlay.rs`.
+    let filtered = filtered_profile_candidates(candidates, &input.value);
+    let name_budget = (chunks[2].width as usize).saturating_sub(28).clamp(8, 22);
+    let items: Vec<ListItem<'static>> = filtered
         .iter()
-        .map(|cand| {
+        .map(|(cand, indices)| {
             let is_cur = (cand == "default" && state.profile.is_none())
                 || state.profile.as_deref() == Some(cand.as_str());
             let marker = if is_cur { glyphs::OK } else { " " };
-            ListItem::new(Line::from(vec![
-                Span::styled(format!(" {marker} "), theme::success()),
-                Span::styled(cand.clone(), theme::primary()),
-                if is_cur {
-                    Span::styled("  (active)", theme::muted())
-                } else {
-                    Span::raw("")
-                },
-            ]))
+            let cfg_hint = if cand == "default" {
+                "mise.toml".to_string()
+            } else if cand.contains(',') {
+                "combined profiles".to_string()
+            } else {
+                format!("mise.{cand}.toml")
+            };
+            let mut spans = vec![Span::styled(format!(" {marker} "), theme::success())];
+            spans.extend(highlighted_truncated_spans(
+                cand,
+                indices,
+                theme::primary().add_modifier(Modifier::BOLD),
+                name_budget,
+            ));
+            let name_w = UnicodeWidthStr::width(truncate_display(cand, name_budget).as_str());
+            if name_w < name_budget {
+                spans.push(Span::raw(" ".repeat(name_budget - name_w)));
+            }
+            spans.push(Span::styled(format!("  {cfg_hint}"), theme::muted()));
+            if is_cur {
+                spans.push(Span::styled("  (active)", theme::success()));
+            }
+            ListItem::new(Line::from(spans))
         })
         .collect();
 
     if items.is_empty() {
+        let trimmed = input.value.trim();
+        let msg = if trimmed.is_empty() {
+            "Type a profile name and press Enter.".to_string()
+        } else {
+            format!("  Press Enter to apply custom profile `{trimmed}`.")
+        };
         frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                "Type a profile name and press Enter.",
-                theme::muted(),
-            ))),
+            Paragraph::new(Line::from(Span::styled(msg, theme::accent()))),
             chunks[2],
         );
         return;
@@ -701,14 +1044,17 @@ fn render_confirm_modal(
         || command_preview.contains("unset")
         || command_preview.contains("untrust");
 
-    let border_style = if is_destructive {
-        theme::danger()
+    let (border_style, modal_title) = if is_destructive {
+        (
+            theme::danger(),
+            format!("{} DANGER — {title}", glyphs::WARN),
+        )
     } else {
-        theme::warning()
+        (theme::warning(), format!("Confirm — {title}"))
     };
 
     let block = modal_block(
-        &format!("{} {title}", glyphs::WARN),
+        &modal_title,
         "[Enter / y] Confirm   [Esc / n] Cancel",
         border_style,
     );
@@ -743,25 +1089,32 @@ fn render_confirm_modal(
 #[allow(clippy::too_many_arguments)]
 fn render_task_args_form(
     frame: &mut Frame,
+    state: &AppState,
     task_name: &str,
     background: bool,
     force: bool,
     fields: &[ArgField],
     extra_args: &TextInput,
-    focused_field: usize,
+    recent_args: &[String],
+    focus: ArgsFocus,
     layout_map: &mut LayoutMap,
 ) {
     let area = frame.area();
-    let desired_h = (fields.len() as u16 * 2 + 10).clamp(11, 24);
-    let modal = centered_rect(area, 78, desired_h);
+    let desired_h = (fields.len() as u16 * 2 + 13).clamp(13, 26);
+    let modal = centered_rect(area, 80, desired_h);
     layout_map.overlay_area = Some(modal);
     frame.render_widget(Clear, modal);
 
     let mode_tag = if background { "BG" } else { "FG" };
     let force_tag = if force { " --force" } else { "" };
+    let footer = if fields.is_empty() && !recent_args.is_empty() {
+        "↑/↓: recent  Ctrl-b: bg/fg  Ctrl-f: force  Enter: run  Esc: cancel"
+    } else {
+        "Tab/↑↓: fields  Space/←→: toggle  Ctrl-f: force  Enter: run  Esc: cancel"
+    };
     let block = modal_block(
         &format!("Run Task `{task_name}` [{mode_tag}{force_tag}]"),
-        "Tab: fields  Ctrl-b: bg/fg  Ctrl-f: --force  Enter: run  Esc: cancel",
+        footer,
         theme::border(true),
     );
     let inner = block.inner(modal);
@@ -771,10 +1124,26 @@ fn render_task_args_form(
     }
 
     let mut lines = Vec::new();
+    let task_desc = state
+        .task_info_cache
+        .get(task_name)
+        .or_else(|| state.tasks.iter().find(|t| t.name == task_name))
+        .map(|t| t.description.trim())
+        .filter(|d| !d.is_empty());
+    if let Some(desc) = task_desc {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  {}",
+                truncate_display(desc, inner.width.saturating_sub(3) as usize)
+            ),
+            theme::muted(),
+        )));
+        lines.push(Line::from(""));
+    }
     let val_budget = (inner.width as usize).saturating_sub(24).max(8);
 
     for (idx, field) in fields.iter().enumerate() {
-        let is_focused = idx == focused_field;
+        let is_focused = focus == ArgsFocus::Field(idx);
         let req = if field.required { "*" } else { " " };
         let label = field.flag.as_deref().unwrap_or(&field.name);
         let mut row_spans = vec![
@@ -794,23 +1163,65 @@ fn render_task_args_form(
                     theme::accent()
                 },
             ),
-            Span::styled("[", theme::subtle()),
         ];
-        row_spans.extend(text_input_spans(
-            &field.input,
-            if field.help.is_empty() {
-                "value"
-            } else {
-                &field.help
-            },
-            is_focused,
-            val_budget,
-        ));
-        row_spans.push(Span::styled("]", theme::subtle()));
+        match &field.kind {
+            ArgFieldKind::Bool { enabled } => {
+                let (box_str, box_style) = if *enabled {
+                    ("[✓] enabled", theme::success().add_modifier(Modifier::BOLD))
+                } else {
+                    ("[ ] off", theme::muted())
+                };
+                row_spans.push(Span::styled(
+                    box_str,
+                    if is_focused {
+                        box_style.add_modifier(Modifier::UNDERLINED)
+                    } else {
+                        box_style
+                    },
+                ));
+                if is_focused {
+                    row_spans.push(Span::styled("  (Space to toggle)", theme::muted()));
+                }
+            }
+            ArgFieldKind::Choice { choices, selected } => {
+                let cur = choices
+                    .get(*selected)
+                    .map(String::as_str)
+                    .unwrap_or("(none)");
+                row_spans.push(Span::styled(
+                    format!("◀ {cur} ▶"),
+                    if is_focused {
+                        theme::warning().add_modifier(Modifier::BOLD)
+                    } else {
+                        theme::primary()
+                    },
+                ));
+                if !choices.is_empty() {
+                    row_spans.push(Span::styled(
+                        format!("  ({}/{})", selected + 1, choices.len()),
+                        theme::muted(),
+                    ));
+                }
+            }
+            ArgFieldKind::Text => {
+                row_spans.push(Span::styled("[", theme::subtle()));
+                row_spans.extend(text_input_spans(
+                    &field.input,
+                    if field.help.is_empty() {
+                        "value"
+                    } else {
+                        &field.help
+                    },
+                    is_focused,
+                    val_budget,
+                ));
+                row_spans.push(Span::styled("]", theme::subtle()));
+            }
+        }
         lines.push(Line::from(row_spans));
     }
 
-    let extra_focused = focused_field >= fields.len();
+    let extra_focused = matches!(focus, ArgsFocus::ExtraArgs { .. });
     let mut extra_spans = vec![
         Span::styled(
             if extra_focused { "▸ " } else { "  " },
@@ -825,29 +1236,59 @@ fn render_task_args_form(
     ];
     extra_spans.extend(text_input_spans(
         extra_args,
-        "optional extra CLI args…",
+        if fields.is_empty() && !recent_args.is_empty() {
+            "type args or press ↑/↓ to recall recent…"
+        } else {
+            "optional extra CLI args…"
+        },
         extra_focused,
         val_budget,
     ));
     extra_spans.push(Span::styled("]", theme::subtle()));
     lines.push(Line::from(extra_spans));
 
+    // Contextual help for the focused field
+    if let ArgsFocus::Field(idx) = focus
+        && let Some(field) = fields.get(idx)
+        && !field.help.is_empty()
+    {
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled("  ℹ ", theme::accent()),
+            Span::styled(
+                truncate_display(&field.help, inner.width.saturating_sub(5) as usize),
+                theme::muted(),
+            ),
+        ]));
+    } else if fields.is_empty() && !recent_args.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled("  Recent: ", theme::muted()),
+            Span::styled(
+                truncate_display(
+                    &recent_args.join("  •  "),
+                    inner.width.saturating_sub(11) as usize,
+                ),
+                theme::accent(),
+            ),
+        ]));
+    }
+
     let mut cmd_parts = vec!["mise".to_string(), "run".to_string()];
     if force {
         cmd_parts.push("--force".to_string());
     }
     cmd_parts.push(task_name.to_string());
+    let mut task_args = Vec::new();
     for f in fields {
-        let v = f.input.value.trim();
-        if !v.is_empty() {
-            if let Some(flag) = &f.flag {
-                cmd_parts.push(flag.clone());
-            }
-            cmd_parts.push(v.to_string());
-        }
+        f.append_cli_args(&mut task_args);
     }
-    if !extra_args.value.trim().is_empty() {
-        cmd_parts.push(extra_args.value.trim().to_string());
+    if !task_args.is_empty() || !extra_args.value.trim().is_empty() {
+        cmd_parts.push("--".to_string());
+        cmd_parts.extend(task_args);
+        if !extra_args.value.trim().is_empty() {
+            cmd_parts.push(extra_args.value.trim().to_string());
+        }
     }
 
     lines.push(Line::from(""));
@@ -862,25 +1303,29 @@ fn render_task_args_form(
 fn render_registry_picker(
     frame: &mut Frame,
     state: &AppState,
-    query: &TextInput,
-    selected: usize,
     step: &RegistryStep,
     layout_map: &mut LayoutMap,
 ) {
     let area = frame.area();
-    let modal = centered_rect(area, 86, 26);
+    let preferred_h = if matches!(step, RegistryStep::PickScope { .. }) {
+        10
+    } else {
+        26
+    };
+    let modal = centered_rect(area, 86, preferred_h);
     layout_map.overlay_area = Some(modal);
     frame.render_widget(Clear, modal);
 
     match step {
-        RegistryStep::SearchTool => {
+        RegistryStep::SearchTool { query, selected } => {
+            let selected = *selected;
             let total_reg = if !state.tools_vm.registry.is_empty() {
                 state.tools_vm.registry.len()
             } else {
                 state.registry.len()
             };
             let matches = state.filtered_registry(&query.value);
-            let loading = state.loading_domains.contains(&Domain::Registry);
+            let loading = state.is_domain_loading(Domain::Registry);
 
             let title = if loading && total_reg == 0 {
                 format!("{} Add Tool — Loading Mise Registry…", state.spinner_char())
@@ -893,7 +1338,7 @@ fn render_registry_picker(
             };
             let block = modal_block(
                 &title,
-                "Enter: pick version  ↑/↓: move  PgUp/PgDn: page  type: fuzzy search  Esc: close",
+                "Enter: versions  ↑/↓: move  PgUp/Dn: page  type: search  Esc: close",
                 theme::border(true),
             );
             let inner = block.inner(modal);
@@ -966,8 +1411,13 @@ fn render_registry_picker(
                 .iter()
                 .map(|m| {
                     let backend = m.entry.backends.first().map(String::as_str).unwrap_or("");
-                    let backend_budget = (w / 2).clamp(12, 34);
-                    let short_budget = w.saturating_sub(backend_budget + 6).clamp(10, 24);
+                    let is_installed = state
+                        .tools_vm
+                        .raw_tools
+                        .get(&m.entry.short)
+                        .is_some_and(|entries| entries.iter().any(|e| e.installed));
+                    let backend_budget = (w / 2).clamp(12, 32);
+                    let short_budget = w.saturating_sub(backend_budget + 18).clamp(10, 22);
                     let mut spans = vec![Span::raw(" ")];
                     spans.extend(highlighted_truncated_spans(
                         &m.entry.short,
@@ -986,6 +1436,12 @@ fn render_registry_picker(
                         truncate_display(backend, backend_budget),
                         theme::purple(),
                     ));
+                    if is_installed {
+                        spans.push(Span::styled(
+                            format!("  {} installed", glyphs::OK),
+                            theme::success(),
+                        ));
+                    }
                     ListItem::new(Line::from(spans))
                 })
                 .collect();
@@ -1047,15 +1503,18 @@ fn render_registry_picker(
         }
         RegistryStep::PickVersion {
             tool,
+            query,
+            selected,
             versions,
             loading,
         } => {
+            let selected = *selected;
             let block = modal_block(
                 &format!(
                     "Add `{tool}` — Step 2/3: Pick Version{}",
                     if *loading { " (loading…)" } else { "" }
                 ),
-                "Enter: pick scope  ↑/↓: move  type: filter/custom version  Esc: back",
+                "Enter: scope  ↑/↓: move  PgUp/Dn: page  type: filter  Esc: back",
                 theme::border(true),
             );
             let inner = block.inner(modal);
@@ -1117,6 +1576,7 @@ fn render_registry_picker(
             let clamped = selected.min(total.saturating_sub(1));
             let window_start = clamped.saturating_sub(50);
             let window_end = (window_start + 150).min(total);
+            let existing_entries = state.tools_vm.raw_tools.get(tool);
             let items: Vec<ListItem<'static>> = filtered[window_start..window_end]
                 .iter()
                 .map(|v| {
@@ -1125,10 +1585,20 @@ fn render_registry_picker(
                     } else {
                         theme::primary()
                     };
-                    ListItem::new(Line::from(vec![
-                        Span::raw("  "),
-                        Span::styled((*v).clone(), style),
-                    ]))
+                    let mut spans = vec![Span::raw("  "), Span::styled((*v).clone(), style)];
+                    if let Some(entries) = existing_entries
+                        && let Some(entry) = entries.iter().find(|e| e.version == **v)
+                    {
+                        if entry.active {
+                            spans.push(Span::styled("  ★ active", theme::success()));
+                        } else if entry.installed {
+                            spans.push(Span::styled(
+                                format!("  {} installed", glyphs::OK),
+                                theme::muted(),
+                            ));
+                        }
+                    }
+                    ListItem::new(Line::from(spans))
                 })
                 .collect();
 
@@ -1148,10 +1618,15 @@ fn render_registry_picker(
                 true,
             );
         }
-        RegistryStep::PickScope { tool, version } => {
+        RegistryStep::PickScope {
+            tool,
+            version,
+            scope,
+            ..
+        } => {
             let block = modal_block(
                 &format!("Add `{tool}@{version}` — Step 3/3: Target Scope"),
-                "Enter: confirm install  ↑/↓: move  Esc: back",
+                "Enter / 1 / 2: confirm  ↑/↓: move  Esc: back to version",
                 theme::border(true),
             );
             let inner = block.inner(modal);
@@ -1160,19 +1635,27 @@ fn render_registry_picker(
                 return;
             }
 
+            let project_cfg =
+                shorten_path(&state.workdir.join("mise.toml").display().to_string(), 34);
             let options = [
-                ("Project (mise.toml)", format!("mise use {tool}@{version}")),
                 (
-                    "Global (~/.config/mise/config.toml)",
+                    "[1]",
+                    format!("Project ({project_cfg})"),
+                    format!("mise use {tool}@{version}"),
+                ),
+                (
+                    "[2]",
+                    "Global (~/.config/mise/config.toml)".to_string(),
                     format!("mise use -g {tool}@{version}"),
                 ),
             ];
             let items: Vec<ListItem<'static>> = options
                 .iter()
-                .map(|(label, cmd)| {
+                .map(|(num, label, cmd)| {
                     ListItem::new(Line::from(vec![
+                        Span::styled(format!(" {num} "), theme::key_cap()),
                         Span::styled(
-                            format!("  {:<36} ", label),
+                            format!(" {} ", pad_display_width(label, 38)),
                             theme::primary().add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(format!("$ {cmd}"), theme::warning()),
@@ -1180,7 +1663,10 @@ fn render_registry_picker(
                 })
                 .collect();
 
-            let clamped = selected.min(1);
+            let clamped = match scope {
+                InstallScope::Project => 0,
+                InstallScope::Global => 1,
+            };
             let mut ls = ListState::default();
             ls.select(Some(clamped));
             frame.render_stateful_widget(
@@ -1195,12 +1681,11 @@ fn render_registry_picker(
 #[allow(clippy::too_many_arguments)]
 fn render_env_set_form(
     frame: &mut Frame,
-    key: &TextInput,
+    mode: &EnvFormMode,
     value: &TextInput,
     target_files: &[String],
     target_idx: usize,
-    focused_field: usize,
-    is_edit: bool,
+    focus: EnvFormFocus,
     layout_map: &mut LayoutMap,
 ) {
     let area = frame.area();
@@ -1208,14 +1693,14 @@ fn render_env_set_form(
     layout_map.overlay_area = Some(modal);
     frame.render_widget(Clear, modal);
 
-    let title = if is_edit {
+    let title = if mode.is_edit() {
         "Edit Environment Variable (`mise set`)"
     } else {
         "Add Environment Variable (`mise set`)"
     };
     let block = modal_block(
         title,
-        "Tab: next field  ←/→: target file  Enter: apply  Esc: cancel",
+        "Tab: fields  Ctrl-t: target  Enter: apply  Esc: cancel",
         theme::border(true),
     );
     let inner = block.inner(modal);
@@ -1231,65 +1716,109 @@ fn render_env_set_form(
         .unwrap_or("mise.toml");
 
     let mut key_row = vec![
-        Span::styled(if focused_field == 0 { "▸ " } else { "  " }, theme::label()),
+        Span::styled(
+            if focus == EnvFormFocus::Key {
+                "▸ "
+            } else {
+                "  "
+            },
+            theme::label(),
+        ),
         Span::styled(format!("{:<10} ", "KEY"), theme::accent()),
-        Span::styled("[", theme::subtle()),
     ];
-    key_row.extend(text_input_spans(
-        key,
-        "ENV_VAR_NAME",
-        focused_field == 0,
-        val_budget,
-    ));
-    key_row.push(Span::styled("]", theme::subtle()));
+    match mode {
+        EnvFormMode::Edit { fixed_key } => {
+            key_row.push(Span::styled(
+                fixed_key.clone(),
+                theme::primary().add_modifier(Modifier::BOLD),
+            ));
+            key_row.push(Span::styled("  (locked)", theme::muted()));
+        }
+        EnvFormMode::Create { key } => {
+            key_row.push(Span::styled("[", theme::subtle()));
+            key_row.extend(text_input_spans(
+                key,
+                "ENV_VAR_NAME",
+                focus == EnvFormFocus::Key,
+                val_budget,
+            ));
+            key_row.push(Span::styled("]", theme::subtle()));
+        }
+    }
 
     let mut val_row = vec![
-        Span::styled(if focused_field == 1 { "▸ " } else { "  " }, theme::label()),
+        Span::styled(
+            if focus == EnvFormFocus::Value {
+                "▸ "
+            } else {
+                "  "
+            },
+            theme::label(),
+        ),
         Span::styled(format!("{:<10} ", "VALUE"), theme::accent()),
         Span::styled("[", theme::subtle()),
     ];
     val_row.extend(text_input_spans(
         value,
         "value",
-        focused_field == 1,
+        focus == EnvFormFocus::Value,
         val_budget,
     ));
     val_row.push(Span::styled("]", theme::subtle()));
 
     let target_row = Line::from(vec![
-        Span::styled(if focused_field == 2 { "▸ " } else { "  " }, theme::label()),
+        Span::styled(
+            if focus == EnvFormFocus::TargetFile {
+                "▸ "
+            } else {
+                "  "
+            },
+            theme::label(),
+        ),
         Span::styled(format!("{:<10} ", "TARGET"), theme::accent()),
         Span::styled(
             format!("◀ {target_file} ▶"),
-            if focused_field == 2 {
+            if focus == EnvFormFocus::TargetFile {
                 theme::warning().add_modifier(Modifier::BOLD)
             } else {
                 theme::primary()
             },
         ),
+        Span::styled("  (Ctrl-t)", theme::muted()),
     ]);
 
     let mut lines = vec![Line::from(key_row), Line::from(val_row), target_row];
+    let key_str = mode.key_str();
 
-    if EnvRow::is_sensitive_key(&key.value) {
-        lines.push(Line::from(vec![
-            Span::styled(format!("  {} ", glyphs::LOCK), theme::warning()),
-            Span::styled(
-                "Sensitive key detected — consider writing to `mise.local.toml` (gitignored).",
-                theme::warning(),
-            ),
-        ]));
+    if EnvRow::is_sensitive_key(key_str) {
+        if target_file == "mise.local.toml" {
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {} ", glyphs::OK), theme::success()),
+                Span::styled(
+                    "Sensitive key detected — targeted to `mise.local.toml` (gitignored).",
+                    theme::success(),
+                ),
+            ]));
+        } else {
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {} ", glyphs::LOCK), theme::warning()),
+                Span::styled(
+                    "Sensitive key detected — press Ctrl-t to target `mise.local.toml`.",
+                    theme::warning(),
+                ),
+            ]));
+        }
     }
 
-    let preview_val = if EnvRow::is_sensitive_key(&key.value) && !value.value.is_empty() {
+    let preview_val = if EnvRow::is_sensitive_key(key_str) && !value.value.is_empty() {
         "••••••••"
     } else {
         &value.value
     };
     let cmd_preview = if target_file == "mise.toml" {
-        format!("mise set {}={preview_val}", key.value)
+        format!("mise set {key_str}={preview_val}")
     } else {
-        format!("mise set --file {target_file} {}={preview_val}", key.value)
+        format!("mise set --file {target_file} {key_str}={preview_val}")
     };
     lines.push(Line::from(""));
     lines.push(Line::from(vec![
@@ -1302,20 +1831,20 @@ fn render_env_set_form(
 
 fn render_generate_menu(
     frame: &mut Frame,
+    state: &AppState,
     items: &[GenerateItem],
     selected: usize,
-    template_name_input: Option<&(String, TextInput)>,
     layout_map: &mut LayoutMap,
 ) {
     let area = frame.area();
-    let desired_h = (items.len() as u16 + 7).clamp(10, 22);
-    let modal = centered_rect(area, 78, desired_h);
+    let desired_h = (items.len() as u16 + 8).clamp(11, 24);
+    let modal = centered_rect(area, 82, desired_h);
     layout_map.overlay_area = Some(modal);
     frame.render_widget(Clear, modal);
 
     let block = modal_block(
         "g Generate & Scaffold (`mise generate` + Templates)",
-        "Enter: run  j/k: move  Esc: close",
+        "Enter: select  j/k or ↑/↓: move  Esc: close",
         theme::border(true),
     );
     let inner = block.inner(modal);
@@ -1324,43 +1853,13 @@ fn render_generate_menu(
         return;
     }
 
-    if let Some((tpl_name, input)) = template_name_input {
-        let mut in_spans = vec![Span::styled("  Project name: [", theme::accent())];
-        in_spans.extend(text_input_spans(
-            input,
-            "my-new-project",
-            true,
-            inner.width.saturating_sub(20) as usize,
-        ));
-        in_spans.push(Span::styled("]", theme::accent()));
-
-        let lines = vec![
-            Line::from(vec![
-                Span::styled("  Scaffold template: ", theme::muted()),
-                Span::styled(tpl_name.clone(), theme::label()),
-            ]),
-            Line::from(""),
-            Line::from(in_spans),
-            Line::from(""),
-            Line::from(vec![
-                Span::styled("  $ ", theme::accent()),
-                Span::styled(
-                    format!("mise run new {tpl_name} {}", input.value),
-                    theme::warning(),
-                ),
-            ]),
-        ];
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
-        return;
-    }
-
-    let (list_area, preview_area) = if inner.height >= 4 {
+    let (list_area, preview_area) = if inner.height >= 5 {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Min(1),
                 Constraint::Length(1),
-                Constraint::Length(1),
+                Constraint::Length(2),
             ])
             .split(inner);
         frame.render_widget(
@@ -1390,11 +1889,17 @@ fn render_generate_menu(
     let rows: Vec<ListItem<'static>> = items
         .iter()
         .map(|item| {
+            let label_style = match item.kind {
+                GenerateKind::WorkspaceTemplate { .. } => {
+                    theme::accent().add_modifier(Modifier::BOLD)
+                }
+                GenerateKind::MiseGenerate { .. } => theme::primary().add_modifier(Modifier::BOLD),
+            };
             ListItem::new(Line::from(vec![
                 Span::raw("  "),
                 Span::styled(
                     format!("{} ", pad_display_width(&item.label, 26)),
-                    theme::primary().add_modifier(Modifier::BOLD),
+                    label_style,
                 ),
                 Span::styled(
                     truncate_display(&item.description, desc_budget),
@@ -1416,15 +1921,347 @@ fn render_generate_menu(
     if let Some(pa) = preview_area
         && let Some(item) = items.get(clamped)
     {
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled("$ ", theme::accent()),
+        let mut preview_lines = Vec::new();
+        if let GenerateKind::WorkspaceTemplate { template_name } = &item.kind
+            && let Some(tpl) = state.templates.iter().find(|t| &t.name == template_name)
+        {
+            let summary = tpl.top_level_summary();
+            let display = if summary.is_empty() {
+                "(empty template)".to_string()
+            } else {
+                summary
+            };
+            preview_lines.push(Line::from(vec![
+                Span::styled("Creates: ", theme::accent()),
                 Span::styled(
-                    truncate_display(&item.command_preview, pa.width.saturating_sub(3) as usize),
+                    truncate_display(&display, pa.width.saturating_sub(10) as usize),
+                    theme::primary(),
+                ),
+            ]));
+        } else {
+            let target_hint = generate_target_output_hint(&item.label);
+            preview_lines.push(Line::from(vec![
+                Span::styled("Outputs: ", theme::accent()),
+                Span::styled(
+                    truncate_display(target_hint, pa.width.saturating_sub(10) as usize),
+                    theme::primary(),
+                ),
+            ]));
+        }
+        preview_lines.push(Line::from(vec![
+            Span::styled("$ ", theme::accent()),
+            Span::styled(
+                truncate_display(&item.command_preview, pa.width.saturating_sub(3) as usize),
+                theme::warning(),
+            ),
+        ]));
+        frame.render_widget(Paragraph::new(preview_lines), pa);
+    }
+}
+
+fn generate_target_output_hint(label: &str) -> &'static str {
+    if label.contains("config") {
+        "mise.toml"
+    } else if label.contains("devcontainer") {
+        ".devcontainer/devcontainer.json"
+    } else if label.contains("github-action") {
+        ".github/workflows/ (CI workflow)"
+    } else if label.contains("git-pre-commit") {
+        ".git/hooks/pre-commit"
+    } else if label.contains("task-docs") {
+        "Markdown task docs (stdout / README)"
+    } else if label.contains("task-stubs") {
+        "bin/ executable task stubs"
+    } else if label.contains("tool-stub") {
+        "lazy tool stub script"
+    } else {
+        "project scaffold files"
+    }
+}
+
+fn render_template_scaffold(frame: &mut Frame, state: &AppState, layout_map: &mut LayoutMap) {
+    let Overlay::TemplateScaffold {
+        selected_template,
+        project_name,
+        validation,
+        background,
+        return_to_generate,
+    } = &state.overlay
+    else {
+        return;
+    };
+    let (selected_template, background, return_to_generate) =
+        (*selected_template, *background, *return_to_generate);
+    let area = frame.area();
+    let modal = centered_rect(area, 88, 22);
+    layout_map.overlay_area = Some(modal);
+    frame.render_widget(Clear, modal);
+
+    let mode_tag = if background { "BG" } else { "FG" };
+    let esc_label = if return_to_generate { "back" } else { "cancel" };
+    let block = modal_block(
+        &format!("New Workspace from Template [{mode_tag}]"),
+        &format!("↑/↓: template  Ctrl-b: bg/fg  Enter: create  Esc: {esc_label}"),
+        theme::border(true),
+    );
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+    if inner.height < 5 || inner.width < 16 {
+        return;
+    }
+
+    if state.templates.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "No templates found in $MISE_TEMPLATES_DIR or ~/.config/mise/templates.",
+                theme::muted(),
+            ))),
+            inner,
+        );
+        return;
+    }
+
+    let clamped = selected_template.min(state.templates.len() - 1);
+    let tpl = &state.templates[clamped];
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(5),    // template selector + live project root tree
+            Constraint::Length(1), // divider
+            Constraint::Length(1), // project name input
+            Constraint::Length(1), // target path & live validation
+            Constraint::Length(1), // command preview
+        ])
+        .split(inner);
+
+    // Top section: side-by-side Template list + Project Root Tree on wide modals, list-only on narrow
+    if chunks[0].width >= 54 {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(34),
+                Constraint::Length(1),
+                Constraint::Percentage(66),
+            ])
+            .split(chunks[0]);
+
+        render_template_list(frame, &state.templates, clamped, cols[0]);
+        let sep_lines: Vec<Line<'static>> = (0..cols[1].height)
+            .map(|_| Line::from(Span::styled("│", theme::subtle())))
+            .collect();
+        frame.render_widget(Paragraph::new(sep_lines), cols[1]);
+        render_template_preview(frame, tpl, project_name.value.trim(), cols[2]);
+    } else {
+        render_template_list(frame, &state.templates, clamped, chunks[0]);
+    }
+
+    // Divider
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "─".repeat(chunks[1].width as usize),
+            theme::subtle(),
+        ))),
+        chunks[1],
+    );
+
+    // Project Name input (always ready for typing)
+    let input_budget = (chunks[2].width as usize).saturating_sub(18).max(8);
+    let mut name_spans = vec![
+        Span::styled("▸ ", theme::label()),
+        Span::styled(
+            "Project name ",
+            theme::accent().add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("[", theme::subtle()),
+    ];
+    name_spans.extend(text_input_spans(
+        project_name,
+        "my-project",
+        true,
+        input_budget,
+    ));
+    name_spans.push(Span::styled("]", theme::subtle()));
+    frame.render_widget(Paragraph::new(Line::from(name_spans)), chunks[2]);
+
+    // Target directory + instant validation
+    let trimmed = project_name.value.trim();
+    let target_line = if trimmed.is_empty() {
+        let preview_path = state.workdir.join("<project-name>");
+        Line::from(vec![
+            Span::styled("  · Target  ", theme::muted()),
+            Span::styled(
+                shorten_path(
+                    &preview_path.display().to_string(),
+                    chunks[3].width.saturating_sub(13) as usize,
+                ),
+                theme::muted(),
+            ),
+        ])
+    } else {
+        match validation {
+            Ok(target_path) => Line::from(vec![
+                Span::styled(format!("  {} Ready   ", glyphs::OK), theme::success()),
+                Span::styled(
+                    shorten_path(
+                        &target_path.display().to_string(),
+                        chunks[3].width.saturating_sub(13) as usize,
+                    ),
+                    theme::primary(),
+                ),
+            ]),
+            Err(reason) => Line::from(vec![
+                Span::styled(format!("  {} ", glyphs::WARN), theme::warning()),
+                Span::styled(
+                    truncate_display(reason, chunks[3].width.saturating_sub(5) as usize),
                     theme::warning(),
                 ),
-            ])),
-            pa,
-        );
+            ]),
+        }
+    };
+    frame.render_widget(Paragraph::new(target_line), chunks[3]);
+
+    // Live command preview
+    let name_arg = if trimmed.is_empty() {
+        "<project-name>"
+    } else {
+        trimmed
+    };
+    let cmd = state.format_mise_command(&[
+        "run".into(),
+        "new".into(),
+        tpl.name.clone(),
+        name_arg.to_string(),
+    ]);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("  $ ", theme::accent()),
+            Span::styled(
+                truncate_display(&cmd, chunks[4].width.saturating_sub(5) as usize),
+                theme::warning(),
+            ),
+        ])),
+        chunks[4],
+    );
+}
+
+fn render_template_list(
+    frame: &mut Frame,
+    templates: &[crate::model::template::WorkspaceTemplate],
+    selected: usize,
+    area: Rect,
+) {
+    if area.height == 0 || area.width < 6 {
+        return;
     }
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(1)])
+        .split(area);
+
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(" TEMPLATES ", theme::label()),
+            Span::styled(format!("({})", templates.len()), theme::muted()),
+        ])),
+        chunks[0],
+    );
+
+    let name_budget = (chunks[1].width as usize).saturating_sub(11).max(6);
+    let rows: Vec<ListItem<'static>> = templates
+        .iter()
+        .enumerate()
+        .map(|(idx, tpl)| {
+            let marker = if idx == selected { "▸ " } else { "  " };
+            let count_tag = format!(" ({})", tpl.files.len());
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    marker,
+                    if idx == selected {
+                        theme::label()
+                    } else {
+                        theme::muted()
+                    },
+                ),
+                Span::styled(
+                    truncate_display(&tpl.name, name_budget),
+                    theme::primary().add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(count_tag, theme::muted()),
+            ]))
+        })
+        .collect();
+
+    let mut ls = ListState::default();
+    ls.select(Some(selected));
+    frame.render_stateful_widget(
+        List::new(rows).highlight_style(theme::selected(true)),
+        chunks[1],
+        &mut ls,
+    );
+}
+
+fn render_template_preview(
+    frame: &mut Frame,
+    tpl: &crate::model::template::WorkspaceTemplate,
+    project_name: &str,
+    area: Rect,
+) {
+    if area.height == 0 || area.width < 8 {
+        return;
+    }
+    let max_w = area.width.saturating_sub(2) as usize;
+    let root_label = if project_name.is_empty() {
+        "<project-name>/".to_string()
+    } else {
+        format!("{project_name}/")
+    };
+
+    let mut lines = Vec::new();
+    lines.push(Line::from(vec![
+        Span::styled(
+            format!(
+                " {}",
+                truncate_display(&root_label, max_w.saturating_sub(14))
+            ),
+            theme::label(),
+        ),
+        Span::styled(format!("  ({})", tpl.name), theme::muted()),
+    ]));
+
+    let tree_lines = tpl.render_tree_lines();
+    let available = area.height.saturating_sub(1) as usize;
+    if tree_lines.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "   (empty template)",
+            theme::muted(),
+        )));
+    } else {
+        let show_overflow = tree_lines.len() > available && available >= 2;
+        let visible_count = if show_overflow {
+            available - 1
+        } else {
+            available.min(tree_lines.len())
+        };
+        for (entry, is_dir) in tree_lines.iter().take(visible_count) {
+            let style = if *is_dir {
+                theme::accent().add_modifier(Modifier::BOLD)
+            } else {
+                theme::primary()
+            };
+            lines.push(Line::from(Span::styled(
+                format!(" {}", truncate_display(entry, max_w)),
+                style,
+            )));
+        }
+        if show_overflow {
+            let remaining = tree_lines.len() - visible_count;
+            lines.push(Line::from(Span::styled(
+                format!(" … +{remaining} more"),
+                theme::muted(),
+            )));
+        }
+    }
+
+    frame.render_widget(Paragraph::new(lines), area);
 }

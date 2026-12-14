@@ -84,6 +84,8 @@ pub struct UsageArg {
     pub var: bool,
     #[serde(default, deserialize_with = "deserialize_opt_string")]
     pub default: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_usage_choices")]
+    pub choices: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -431,6 +433,32 @@ where
         Some(Value::Array(arr)) => arr,
         Some(other) => vec![other],
     })
+}
+
+/// Deserialize `usage_spec` choices from either `["a", "b"]` or `{ "choices": ["a", "b"] }`.
+fn deserialize_usage_choices<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    let arr = match val {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(arr)) => arr,
+        Some(Value::Object(mut obj)) => match obj.remove("choices") {
+            Some(Value::Array(arr)) => arr,
+            _ => return Ok(Vec::new()),
+        },
+        _ => return Ok(Vec::new()),
+    };
+    Ok(arr
+        .into_iter()
+        .filter_map(|v| match v {
+            Value::String(s) if !s.is_empty() => Some(s),
+            Value::Number(n) => Some(n.to_string()),
+            Value::Bool(b) => Some(b.to_string()),
+            _ => None,
+        })
+        .collect())
 }
 
 /// Tool config source from `mise ls --json` / `mise outdated --json` / `mise tool --json`.

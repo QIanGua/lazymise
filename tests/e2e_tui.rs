@@ -17,7 +17,7 @@ use lazymise::action::{
 };
 use lazymise::app::App;
 use lazymise::app::keymap::PendingChord;
-use lazymise::app::state::{Overlay, RegistryStep};
+use lazymise::app::state::{EnvFormFocus, EnvFormMode, InstallScope, Overlay, RegistryStep};
 use lazymise::cli::Cli;
 use lazymise::events::{
     AppEvent, CommandLogEntry, CommandSource, JobId, JobOutputLine, JobRecord, JobStatus,
@@ -41,7 +41,7 @@ fn make_offline_app(workdir: PathBuf, initial_panel: Panel) -> (App, mpsc::Recei
     // while keeping `app.state.generation` synchronized with `app.loader`.
     let next = app.loader.next_generation();
     app.state.generation = next;
-    app.state.loading_domains.clear();
+    app.state.domain_states.clear_loading();
     app.state.toasts.clear();
     (app, rx)
 }
@@ -139,6 +139,7 @@ fn seed_full_workspace(app: &mut App) {
                         required: true,
                         var: false,
                         default: None,
+                        choices: vec![],
                     }],
                     flags: vec![UsageFlag {
                         name: "dry-run".into(),
@@ -692,7 +693,7 @@ fn e2e_overlays_help_context_palette_registry_args_env_and_generate() {
     app.handle_event(ctrl('f'));
     app.handle_event(key(KeyCode::Enter));
     assert!(matches!(app.state.overlay, Overlay::None));
-    assert!(app.state.pending_fg.is_none());
+    assert!(app.state.pending_foreground().is_none());
     assert!(app.state.jobs.values().any(|j| {
         j.task_name.as_deref() == Some("deploy")
             && j.command_display.contains("run --force deploy -- prod")
@@ -702,22 +703,375 @@ fn e2e_overlays_help_context_palette_registry_args_env_and_generate() {
     assert!(top_header.contains("[⠋ deploy "));
     app.runner.kill_all();
 
-    // 7. Config `g` Generate & Templates modal (official target + custom template name input)
+    // 7. Config `g` Generate & Templates modal -> TemplateScaffold direct execution
     app.handle_event(key(KeyCode::Char('4')));
     app.handle_event(key(KeyCode::Char('g')));
     let gen_frame = render_frame(&mut app, 140, 40);
     assert!(gen_frame.contains("mise generate config"));
     assert!(gen_frame.contains("template: rust-cli"));
-    // Move to last item (`template: rust-cli`) and scaffold
+    // Move to last item (`template: rust-cli`) -> opens TemplateScaffold with live preview
     app.handle_event(key(KeyCode::Char('k'))); // wraps to last
-    app.handle_event(key(KeyCode::Enter));
-    send_str(&mut app, "my-app");
     app.handle_event(key(KeyCode::Enter));
     assert!(matches!(
         app.state.overlay,
-        Overlay::Confirm { ref command_preview, .. } if command_preview.contains("run new rust-cli my-app")
+        Overlay::TemplateScaffold { .. }
+    ));
+    let scaffold_frame = render_frame(&mut app, 140, 40);
+    assert!(scaffold_frame.contains("New Workspace from Template"));
+    assert!(scaffold_frame.contains("rust-cli"));
+    assert!(scaffold_frame.contains("Cargo.toml"));
+    send_str(&mut app, "my-app");
+    let ready_frame = render_frame(&mut app, 140, 40);
+    assert!(ready_frame.contains("mise -E staging,local run new rust-cli my-app"));
+    app.handle_event(key(KeyCode::Enter));
+    assert!(matches!(app.state.overlay, Overlay::None));
+    assert!(app.state.jobs.values().any(|j| {
+        j.task_name.as_deref() == Some("new")
+            && j.command_display.contains("run new -- rust-cli my-app")
+    }));
+    app.runner.kill_all();
+}
+
+#[test]
+fn e2e_streamlined_modals_template_scaffold_args_env_profile_registry_and_filter() {
+    let (mut app, _rx) = make_offline_app(PathBuf::from("/tmp/lazymise-e2e-ux"), Panel::Tasks);
+    seed_full_workspace(&mut app);
+
+    // Seed global `new` task + multiple templates + choice-based task
+    let gen_id = app.state.generation;
+    let mut tasks = app.state.tasks.clone();
+    tasks.push(MiseTask {
+        name: "new".into(),
+        description: "Scaffold a new project workspace".into(),
+        global: true,
+        ..Default::default()
+    });
+    tasks.push(MiseTask {
+        name: "release".into(),
+        description: "Release with choices and bool flag".into(),
+        usage: "arg \"<channel>\"\nflag \"--dry-run\"".into(),
+        usage_spec: Some(TaskUsageSpec {
+            name: "release".into(),
+            bin: "release".into(),
+            cmd: UsageCmd {
+                args: vec![UsageArg {
+                    name: "channel".into(),
+                    usage: "<channel>".into(),
+                    help: Some("Release channel".into()),
+                    required: true,
+                    var: false,
+                    default: Some("beta".into()),
+                    choices: vec!["alpha".into(), "beta".into(), "stable".into()],
+                }],
+                flags: vec![UsageFlag {
+                    name: "dry-run".into(),
+                    usage: "--dry-run".into(),
+                    help: Some("Simulate release".into()),
+                    long: vec!["dry-run".into()],
+                    short: vec![],
+                    required: false,
+                    arg: None,
+                    default: None,
+                }],
+                help: None,
+                examples: vec![],
+            },
+        }),
+        ..Default::default()
+    });
+    app.handle_event(AppEvent::MiseData(MiseDataEvent {
+        generation: gen_id,
+        domain: Domain::Tasks,
+        payload: MisePayload::Tasks(tasks),
+        log_entry: None,
+    }));
+    app.handle_event(AppEvent::MiseData(MiseDataEvent {
+        generation: gen_id,
+        domain: Domain::Templates,
+        payload: MisePayload::Templates(vec![
+            WorkspaceTemplate {
+                name: "monorepo".into(),
+                path: PathBuf::from("/tmp/templates/monorepo"),
+                files: vec!["mise.toml".into(), "packages/README.md".into()],
+                mise_toml_preview: "[tools]\nrust = \"stable\"\n".into(),
+            },
+            WorkspaceTemplate {
+                name: "research".into(),
+                path: PathBuf::from("/tmp/templates/research"),
+                files: vec!["mise.toml".into(), "experiments/README.md".into()],
+                mise_toml_preview: "[tools]\npython = \"3.12\"\n".into(),
+            },
+        ]),
+        log_entry: None,
+    }));
+
+    // 1. Running global `new` task opens TemplateScaffold directly; ↓ switches template while typing works simultaneously
+    app.state.collapsed_groups.remove("[global]");
+    app.state.rebuild_task_rows();
+    let new_idx = app
+        .state
+        .task_rows
+        .iter()
+        .position(|r| r.as_task().is_some_and(|t| t.name == "new"))
+        .expect("new task row exists");
+    app.state.list_states.tasks.select(Some(new_idx));
+    app.handle_event(key(KeyCode::Enter));
+    assert!(matches!(
+        app.state.overlay,
+        Overlay::TemplateScaffold {
+            selected_template: 0,
+            ..
+        }
+    ));
+    app.handle_event(key(KeyCode::Down)); // switch to `research`
+    assert!(matches!(
+        app.state.overlay,
+        Overlay::TemplateScaffold {
+            selected_template: 1,
+            ..
+        }
+    ));
+    send_str(&mut app, "noisy-opt");
+    let tpl_frame = render_frame(&mut app, 120, 32);
+    assert!(tpl_frame.contains("noisy-opt/"));
+    assert!(tpl_frame.contains("├── experiments/"));
+    assert!(tpl_frame.contains("mise run new research noisy-opt"));
+    // Invalid slash name keeps modal open with warning
+    send_str(&mut app, "/bad");
+    app.handle_event(key(KeyCode::Enter));
+    assert!(matches!(
+        app.state.overlay,
+        Overlay::TemplateScaffold { .. }
     ));
     app.handle_event(key(KeyCode::Esc));
+
+    // 2. TaskArgsForm: Choice picker (←/→) + Bool toggle (Space) emit clean CLI args without typing
+    let rel_idx = app
+        .state
+        .task_rows
+        .iter()
+        .position(|r| r.as_task().is_some_and(|t| t.name == "release"))
+        .expect("release task row exists");
+    app.state.list_states.tasks.select(Some(rel_idx));
+    app.handle_event(key(KeyCode::Enter));
+    let rel_frame = render_frame(&mut app, 120, 32);
+    assert!(rel_frame.contains("◀ beta ▶"));
+    assert!(rel_frame.contains("[ ] off"));
+    app.handle_event(key(KeyCode::Right)); // beta -> stable
+    app.handle_event(key(KeyCode::Tab)); // move to --dry-run
+    app.handle_event(key(KeyCode::Char(' '))); // enable --dry-run
+    let rel_frame2 = render_frame(&mut app, 120, 32);
+    assert!(rel_frame2.contains("◀ stable ▶"));
+    assert!(rel_frame2.contains("[✓] enabled"));
+    assert!(rel_frame2.contains("mise run release -- stable --dry-run"));
+    app.handle_event(key(KeyCode::Enter));
+    assert!(app.state.jobs.values().any(|j| {
+        j.task_name.as_deref() == Some("release")
+            && j.command_display
+                .contains("run release -- stable --dry-run")
+    }));
+    app.runner.kill_all();
+
+    // 3. EnvSetForm: editing API_TOKEN auto-selects `mise.local.toml` and skips locked KEY; adding secret auto-routes to mise.local.toml
+    app.handle_event(key(KeyCode::Char('3')));
+    app.handle_event(key(KeyCode::Char('e'))); // edit API_TOKEN (source: mise.local.toml)
+    assert!(matches!(
+        app.state.overlay,
+        Overlay::EnvSetForm {
+            target_idx: 1,
+            focus: EnvFormFocus::Value,
+            mode: EnvFormMode::Edit { .. },
+            ..
+        }
+    ));
+    app.handle_event(key(KeyCode::Tab)); // Value -> TargetFile
+    app.handle_event(key(KeyCode::Tab)); // TargetFile -> Value (skips locked KEY)
+    assert!(matches!(
+        app.state.overlay,
+        Overlay::EnvSetForm {
+            focus: EnvFormFocus::Value,
+            ..
+        }
+    ));
+    app.handle_event(key(KeyCode::Esc));
+
+    app.handle_event(key(KeyCode::Char('a'))); // add new var
+    send_str(&mut app, "OPENAI_API_KEY");
+    // Sensitive key automatically targets mise.local.toml (index 1)
+    assert!(matches!(
+        app.state.overlay,
+        Overlay::EnvSetForm { target_idx: 1, .. }
+    ));
+    // Pressing Enter on KEY with empty VALUE smoothly advances to VALUE
+    app.handle_event(key(KeyCode::Enter));
+    assert!(matches!(
+        app.state.overlay,
+        Overlay::EnvSetForm {
+            focus: EnvFormFocus::Value,
+            ..
+        }
+    ));
+    app.handle_event(key(KeyCode::Esc));
+
+    // 4. ProfileSwitcher: typing filters candidates live and Enter applies matched candidate
+    app.state.overlay = Overlay::ProfileSwitcher {
+        candidates: vec!["default".into(), "dev".into(), "prod".into()],
+        input: lazymise::app::state::TextInput::default(),
+        selected: 0,
+    };
+    send_str(&mut app, "pr");
+    let pf_frame = render_frame(&mut app, 120, 32);
+    assert!(pf_frame.contains("prod"));
+    app.handle_event(key(KeyCode::Enter));
+    assert_eq!(app.state.profile.as_deref(), Some("prod"));
+
+    // 5. RegistryPicker: Esc from PickScope goes back to PickVersion (not SearchTool)
+    app.state.overlay = Overlay::RegistryPicker {
+        step: RegistryStep::PickScope {
+            tool: "ripgrep".into(),
+            version: "14.1.1".into(),
+            versions: vec!["latest".into(), "14.1.1".into()],
+            scope: InstallScope::Project,
+        },
+    };
+    app.handle_event(key(KeyCode::Esc));
+    assert!(matches!(
+        app.state.overlay,
+        Overlay::RegistryPicker {
+            step: RegistryStep::PickVersion {
+                ref tool,
+                selected: 1,
+                ..
+            },
+        } if tool == "ripgrep"
+    ));
+    app.handle_event(key(KeyCode::Esc));
+    app.handle_event(key(KeyCode::Esc));
+
+    // 6. Filter bar allows ↑/↓ live cursor navigation while typing
+    app.handle_event(key(KeyCode::Char('1')));
+    app.handle_event(key(KeyCode::Char('/')));
+    let before = app.state.list_states.tasks.selected().unwrap_or(0);
+    app.handle_event(key(KeyCode::Down));
+    let after = app.state.list_states.tasks.selected().unwrap_or(0);
+    assert!(after >= before);
+    app.handle_event(key(KeyCode::Esc));
+
+    // 7. Avy-style Jump Hints (`;`) highlight sub-views (`a`-`f`), panels (`1`-`5`), env (`e`), and visible rows (`g`-`m`)
+    render_frame(&mut app, 140, 40);
+    app.handle_event(key(KeyCode::Char(';')));
+    assert!(matches!(
+        app.state.overlay,
+        Overlay::JumpHints { prefix: None }
+    ));
+    let jump_frame = render_frame(&mut app, 140, 40);
+    assert!(jump_frame.contains("; JUMP"));
+    assert!(jump_frame.contains("[a]"));
+    assert!(jump_frame.contains("[s]"));
+    assert!(jump_frame.contains("[d]"));
+    assert!(jump_frame.contains("[f]"));
+    assert!(jump_frame.contains("[e]"));
+    // `;` -> `f` jumps directly to History sub-view & focuses Main
+    app.handle_event(key(KeyCode::Char('f')));
+    assert!(matches!(app.state.overlay, Overlay::None));
+    assert_eq!(app.state.task_subview, TaskSubView::History);
+    assert_eq!(app.state.focus, FocusArea::Main);
+    // `;` -> `2` jumps to Tools, then `;` -> `d` jumps directly to Audit sub-view
+    app.handle_event(key(KeyCode::Char(';')));
+    app.handle_event(key(KeyCode::Char('2')));
+    assert_eq!(app.state.active_panel, Panel::Tools);
+    render_frame(&mut app, 140, 40);
+    app.handle_event(key(KeyCode::Char(';')));
+    app.handle_event(key(KeyCode::Char('d')));
+    assert_eq!(app.state.tool_subview, ToolSubView::Audit);
+    // `;` -> `h` jumps directly to visible row index 1 in the active sidebar list
+    render_frame(&mut app, 140, 40);
+    app.handle_event(key(KeyCode::Char(';')));
+    app.handle_event(key(KeyCode::Char('h')));
+    assert_eq!(app.state.focus, FocusArea::Sidebar);
+    assert_eq!(app.state.list_states.tools.selected(), Some(1));
+    // `;` -> `e` opens ProfileSwitcher directly
+    app.handle_event(key(KeyCode::Char(';')));
+    app.handle_event(key(KeyCode::Char('e')));
+    assert!(matches!(app.state.overlay, Overlay::ProfileSwitcher { .. }));
+    app.handle_event(key(KeyCode::Esc));
+
+    // 8. Prefix-free 2-char Avy jump hints when >21 visible rows (e.g. 31 tools on tall screen)
+    let mut many_tools = BTreeMap::new();
+    for i in 0..31 {
+        many_tools.insert(
+            format!("tool-{i:02}"),
+            vec![MiseToolEntry {
+                version: "1.0.0".into(),
+                installed: true,
+                active: true,
+                ..Default::default()
+            }],
+        );
+    }
+    let gen_now = app.state.generation;
+    app.handle_event(AppEvent::MiseData(MiseDataEvent {
+        generation: gen_now,
+        domain: Domain::Tools,
+        payload: MisePayload::Tools(many_tools),
+        log_entry: None,
+    }));
+    render_frame(&mut app, 140, 50);
+    app.handle_event(key(KeyCode::Char(';')));
+    let wide_jump = render_frame(&mut app, 140, 50);
+    assert!(wide_jump.contains("mg"));
+    // Press prefix `m` -> narrows live to `; JUMP [m_]`, Backspace returns, `m` + `g` jumps to row 20
+    app.handle_event(key(KeyCode::Char('m')));
+    assert!(matches!(
+        app.state.overlay,
+        Overlay::JumpHints { prefix: Some('m') }
+    ));
+    let narrowed = render_frame(&mut app, 140, 50);
+    assert!(narrowed.contains("; JUMP [m_]"));
+    app.handle_event(key(KeyCode::Backspace));
+    assert!(matches!(
+        app.state.overlay,
+        Overlay::JumpHints { prefix: None }
+    ));
+    app.handle_event(key(KeyCode::Char('m')));
+    app.handle_event(key(KeyCode::Char('g')));
+    assert!(matches!(app.state.overlay, Overlay::None));
+    assert_eq!(app.state.list_states.tools.selected(), Some(20));
+
+    // 9. Usage Stats modal via Command Palette (`:` -> "Usage Stats") with Global / Project / Projects scopes
+    app.handle_event(key(KeyCode::Char(':')));
+    send_str(&mut app, "Usage Stats");
+    app.handle_event(key(KeyCode::Enter));
+    assert!(matches!(app.state.overlay, Overlay::UsageStats { .. }));
+    let stats_global = render_frame(&mut app, 140, 40);
+    assert!(stats_global.contains("Usage Frequency Stats"));
+    assert!(stats_global.contains("TOP MISE FEATURES"));
+    assert!(stats_global.contains("TOP UI WORKFLOWS"));
+    // Switch to CurrentProject (`2`) and Projects (`3`)
+    app.handle_event(key(KeyCode::Char('2')));
+    let stats_proj = render_frame(&mut app, 140, 40);
+    assert!(stats_proj.contains("Project:"));
+    app.handle_event(key(KeyCode::Char('3')));
+    let stats_all_proj = render_frame(&mut app, 140, 40);
+    assert!(stats_all_proj.contains("PROJECTS BY ACTIVITY"));
+    // `c` resets global stats cleanly
+    app.handle_event(key(KeyCode::Char('1')));
+    app.handle_event(key(KeyCode::Char('c')));
+    assert_eq!(app.state.stats.effective_store().global.total_events, 0);
+    app.handle_event(key(KeyCode::Esc));
+
+    // 10. CLI `lazymise stats` subcommand parsing
+    let stats_cli =
+        Cli::try_parse_from(["lazymise", "stats", "--cwd", "--json", "-n", "5"]).unwrap();
+    assert!(matches!(
+        stats_cli.command,
+        Some(lazymise::cli::Command::Stats {
+            cwd: true,
+            json: true,
+            top: 5,
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -886,15 +1240,15 @@ fn e2e_runner_ansi_streaming_job_isolation_internal_toggle_and_quit_guard() {
     }));
     assert_eq!(app.state.running_jobs_count(), 1);
     app.handle_event(key(KeyCode::Char('q')));
-    assert!(!app.state.should_quit);
+    assert!(!app.state.is_exiting());
     assert!(matches!(app.state.overlay, Overlay::Confirm { .. }));
     app.handle_event(key(KeyCode::Esc));
 
     // Double Ctrl-C forces quit cleanly
     app.handle_event(ctrl('c'));
-    assert!(!app.state.should_quit);
+    assert!(!app.state.is_exiting());
     app.handle_event(ctrl('c'));
-    assert!(app.state.should_quit);
+    assert!(app.state.is_exiting());
 
     // Confirm PendingChord & LayoutMap exports remain accessible
     let _ = PendingChord::None;

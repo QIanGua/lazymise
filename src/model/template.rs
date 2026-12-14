@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -10,6 +11,103 @@ pub struct WorkspaceTemplate {
     pub path: PathBuf,
     pub files: Vec<String>,
     pub mise_toml_preview: String,
+}
+
+#[derive(Debug, Default)]
+struct TreeNode {
+    dirs: BTreeMap<String, TreeNode>,
+    files: Vec<String>,
+}
+
+impl TreeNode {
+    fn insert(&mut self, rel_path: &str) {
+        let parts: Vec<&str> = rel_path
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.is_empty() {
+            return;
+        }
+        let mut cur = self;
+        for dir in &parts[..parts.len() - 1] {
+            cur = cur.dirs.entry((*dir).to_string()).or_default();
+        }
+        let leaf = parts[parts.len() - 1];
+        // Hide placeholder `.gitkeep` files while preserving their parent directory in the tree
+        if leaf != ".gitkeep" && !cur.files.iter().any(|f| f == leaf) {
+            cur.files.push(leaf.to_string());
+        }
+    }
+
+    fn render(&self, prefix: &str, out: &mut Vec<(String, bool)>) {
+        let mut sorted_files = self.files.clone();
+        sorted_files.sort();
+        let total = self.dirs.len() + sorted_files.len();
+        let mut idx = 0usize;
+
+        for (dir_name, child) in &self.dirs {
+            idx += 1;
+            let is_last = idx == total;
+            let branch = if is_last { "└── " } else { "├── " };
+            // Collapse single-child directory chains (e.g. `packages/core/`, `data/raw/`, `.mise/tasks/`)
+            let mut label = dir_name.clone();
+            let mut node = child;
+            while node.files.is_empty() && node.dirs.len() == 1 {
+                let (next_name, next_node) = node.dirs.iter().next().unwrap();
+                label.push('/');
+                label.push_str(next_name);
+                node = next_node;
+            }
+            out.push((format!("{prefix}{branch}{label}/"), true));
+            let next_prefix = format!("{prefix}{}", if is_last { "    " } else { "│   " });
+            node.render(&next_prefix, out);
+        }
+
+        for file_name in sorted_files {
+            idx += 1;
+            let is_last = idx == total;
+            let branch = if is_last { "└── " } else { "├── " };
+            out.push((format!("{prefix}{branch}{file_name}"), false));
+        }
+    }
+}
+
+impl WorkspaceTemplate {
+    /// Render a clean `tree`-style project root layout from `self.files`.
+    /// Returns `(line_text, is_directory)` pairs with directories first and `.gitkeep` noise collapsed.
+    pub fn render_tree_lines(&self) -> Vec<(String, bool)> {
+        let mut root = TreeNode::default();
+        for rel in &self.files {
+            root.insert(rel);
+        }
+        let mut out = Vec::new();
+        root.render("", &mut out);
+        out
+    }
+
+    /// Compact one-line summary of top-level directories and files (for menu previews).
+    pub fn top_level_summary(&self) -> String {
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        for rel in &self.files {
+            let mut parts = rel.split(['/', '\\']).filter(|s| !s.is_empty());
+            let Some(first) = parts.next() else {
+                continue;
+            };
+            if parts.next().is_some() {
+                let d = format!("{first}/");
+                if !dirs.contains(&d) {
+                    dirs.push(d);
+                }
+            } else if first != ".gitkeep" && !files.iter().any(|f| f == first) {
+                files.push(first.to_string());
+            }
+        }
+        dirs.sort();
+        files.sort();
+        dirs.extend(files);
+        dirs.join("  ")
+    }
 }
 
 /// Official `mise generate <target>` catalog entry for the `g` Generate & Scaffold modal.
@@ -157,6 +255,12 @@ pub fn discover_templates_in(base: &Path) -> Vec<WorkspaceTemplate> {
         return Vec::new();
     };
 
+    let mut shared_files = Vec::new();
+    let shared_dir = base.join("_shared");
+    if shared_dir.is_dir() {
+        collect_rel_files(&shared_dir, &shared_dir, &mut shared_files);
+    }
+
     let mut templates = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
@@ -168,9 +272,10 @@ pub fn discover_templates_in(base: &Path) -> Vec<WorkspaceTemplate> {
             continue;
         }
 
-        let mut files = Vec::new();
+        let mut files = shared_files.clone();
         collect_rel_files(&path, &path, &mut files);
         files.sort();
+        files.dedup();
 
         let mise_toml_preview = read_preview_bounded(&path.join("mise.toml"))
             .unwrap_or_else(|| "(no mise.toml in template)".to_string());
@@ -283,5 +388,44 @@ mod tests {
         assert_eq!(catalog.last().unwrap().label, "template: rust-cli");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn renders_clean_project_root_tree_collapsing_gitkeep_and_single_child_dirs() {
+        let tpl = WorkspaceTemplate {
+            name: "research".into(),
+            path: PathBuf::from("/tmp/templates/research"),
+            files: vec![
+                ".gitignore".into(),
+                ".mise/tasks/tidy".into(),
+                "AGENTS.md".into(),
+                "data/raw/.gitkeep".into(),
+                "docs/.gitkeep".into(),
+                "mise.toml".into(),
+            ],
+            mise_toml_preview: String::new(),
+        };
+
+        let tree: Vec<String> = tpl
+            .render_tree_lines()
+            .into_iter()
+            .map(|(l, _)| l)
+            .collect();
+        assert_eq!(
+            tree,
+            vec![
+                "├── .mise/tasks/",
+                "│   └── tidy",
+                "├── data/raw/",
+                "├── docs/",
+                "├── .gitignore",
+                "├── AGENTS.md",
+                "└── mise.toml",
+            ]
+        );
+        assert_eq!(
+            tpl.top_level_summary(),
+            ".mise/  data/  docs/  .gitignore  AGENTS.md  mise.toml"
+        );
     }
 }

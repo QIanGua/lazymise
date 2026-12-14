@@ -67,9 +67,9 @@ On wide terminals (`>= 96` columns), `lazymise` renders a 5-panel workbench with
 - **`MISE_ENV` Profile Switching (`E`)**: Auto-discovers workspace `mise.<env>.toml` profiles (or accepts comma-separated profiles like `dev,local`), displays an interactive `ENV:[profile]` header badge, and injects `-E <profile>` consistently across all queries and commands.
 - **Instant Registry Search & Install (`2` → `a`)**: Fuzzy-search `mise`'s 1,079+ tool registry in memory, pick a version from asynchronous `mise ls-remote`, choose project or global scope, and confirm the exact `mise use` command before running.
 - **Supply-Chain Security & Lockfiles**: Run OSV.dev CVE audits (`mise audit --json`), upgrade vulnerable tools (`mise upgrade --vulnerable`), inspect `mise lock --dry-run` diffs, and update `mise.lock` with explicit confirmation.
-- **Task Workflows & Monorepo Support**: Non-blocking background execution by default on `Enter` (with live top-right header status badges and streaming ANSI output), optional foreground interactive TTY handoff (`T`, with RAII terminal restoration and `$EDITOR` shell-word parsing), `#USAGE` (`usage_spec`) argument forms (`A`), `--force` runs (`f`), background `mise watch` (`w` with `watchexec` detection), `mise tasks validate` (`v`), hidden tasks (`H`), and monorepo `--all` discovery (`M`).
-- **Environment Governance**: Combines `mise env --redacted --json` with heuristic secret detection; masks sensitive values by default, reveals with `S` (auto-re-masks after 30s), warns when copying secrets, and edits via `mise set` / `mise unset`.
-- **Config Governance & Scaffolding**: Inline `mise config explain` diagnostics, structured `mise doctor` dashboard, searchable `mise settings`, experimental `[daemons]` & `[deps]` management, plus a unified `g` Generate & Scaffold modal covering all 7 official `mise generate` targets and custom `$MISE_TEMPLATES_DIR` / `~/.config/mise/templates` templates.
+- **Task Workflows & Monorepo Support**: Non-blocking background execution by default on `Enter` (with live top-right header status badges and streaming ANSI output), optional foreground interactive TTY handoff (`T`, with RAII terminal restoration and `$EDITOR` shell-word parsing), interactive `#USAGE` (`usage_spec`) forms (`A`, with boolean toggles, choice pickers, and recent args recall), `--force` runs (`f`), background `mise watch` (`w` with `watchexec` detection), `mise tasks validate` (`v`), hidden tasks (`H`), and monorepo `--all` discovery (`M`).
+- **Environment Governance**: Combines `mise env --redacted --json` with heuristic secret detection; masks sensitive values by default, reveals with `S` (auto-re-masks after 30s), warns when copying secrets, and edits via `mise set` / `mise unset` (with source-file auto-detection and automatic `mise.local.toml` routing for sensitive keys).
+- **Config Governance & Scaffolding**: Inline `mise config explain` diagnostics, structured `mise doctor` dashboard, searchable `mise settings`, experimental `[daemons]` & `[deps]` management, plus a visual **Template Scaffold** modal (auto-opened on global `new` task or via `g` Generate & Scaffold) with live template file/`mise.toml` preview, simultaneous `↑/↓` template switching while typing, and instant target-directory validation alongside all 7 official `mise generate` targets.
 - **Multi-Job Process Management & ANSI Rendering**: Unique `JobId` isolation, Unix process-group termination (`SIGTERM` → `SIGKILL` with cleanup on exit and quit-confirmation guard), `\r` progress overwrite, and zero-dependency 16/256/TrueColor ANSI SGR rendering.
 - **Safe Version-Level Uninstall vs. Config Removal (`d`)**: In `[2] TOOLS`, pressing `d` on an inactive, unreferenced, or prunable version runs `mise uninstall <tool>@<version>` without touching `mise.toml`; pressing `d` on an active configured tool runs `mise unuse <tool>` with an explicit config-path confirmation prompt.
 - **Zero-Memory-Burden Discovery & Context-Aware 80/20 Footer**: Single-source-of-truth keymap powering a dynamic footer bar that adapts to the active panel, sub-view, and highlighted item (separating context actions and global shortcuts with `│` while preserving `x:menu ?:help q:quit` on narrow terminals), plus searchable/executable `?` Help, contextual `x` Action Menu, `:` / `Ctrl-p` Command Palette, and full mouse support (click panels/sub-tabs/profile badge, double-click primary actions, hover wheel scroll).
@@ -96,6 +96,7 @@ lazymise -E dev                   # Start with MISE_ENV=dev (long flag: --env)
 lazymise -E dev,local -t tools    # Start with combined profile on the Tools panel
 lazymise --tab config             # Start on Config & Health (legacy alias: --tab templates)
 lazymise --tab jobs               # Start focused on Command Log & Jobs
+lazymise stats                    # View global & per-project usage frequency report (--cwd, --project <DIR>, --json, --reset)
 ```
 
 | Flag | Values / Default | Description |
@@ -131,6 +132,7 @@ Normal-mode keybindings and aliases are defined in a single typed registry ([`sr
 | `r` | Re-run last executed task (or selected command in Jobs & Log) <!-- key:RerunLastTask --> |
 | `?` | Open searchable keybindings help (`Enter` executes highlighted action) <!-- key:OpenHelp --> |
 | `q` / `Ctrl-c` | Quit (`q` prompts if jobs are running; double `Ctrl-c` within 3s force-quits) <!-- key:Quit,ForceQuit --> |
+| `;` | Avy-style jump hints (`a`–`f` sub-views, `1`–`5` panels, `e` env profile, `g`–`m` visible rows) <!-- key:OpenJumpHints --> |
 
 ### Panel `[1]` Tasks
 

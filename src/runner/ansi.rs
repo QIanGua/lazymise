@@ -27,50 +27,107 @@ pub fn parse_ansi_text(input: &str, base_style: Style) -> Vec<Line<'static>> {
     lines
 }
 
+/// Single-source-of-truth token emitted by `AnsiScanner` for both `strip_ansi` and `parse_line_with_state`.
+enum AnsiEvent<'a> {
+    Sgr(&'a [u8]),
+    CarriageReturn,
+    Newline,
+    Tab,
+    Char(char),
+}
+
+struct AnsiScanner<'a> {
+    input: &'a str,
+    pos: usize,
+}
+
+impl<'a> AnsiScanner<'a> {
+    fn new(input: &'a str) -> Self {
+        Self { input, pos: 0 }
+    }
+}
+
+impl<'a> Iterator for AnsiScanner<'a> {
+    type Item = AnsiEvent<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let bytes = self.input.as_bytes();
+        while self.pos < bytes.len() {
+            match bytes[self.pos] {
+                0x1b => {
+                    let (next_i, sgr_slice) = parse_escape_sequence(bytes, self.pos);
+                    self.pos = next_i;
+                    if let Some(sgr) = sgr_slice {
+                        return Some(AnsiEvent::Sgr(sgr));
+                    }
+                }
+                b'\r' => {
+                    self.pos += 1;
+                    return Some(AnsiEvent::CarriageReturn);
+                }
+                b'\n' => {
+                    self.pos += 1;
+                    return Some(AnsiEvent::Newline);
+                }
+                b'\t' => {
+                    self.pos += 1;
+                    return Some(AnsiEvent::Tab);
+                }
+                b if b < 0x20 || b == 0x7f => {
+                    self.pos += 1;
+                }
+                _ => {
+                    let ch = self.input[self.pos..].chars().next().unwrap_or('\u{FFFD}');
+                    self.pos += ch.len_utf8();
+                    return Some(AnsiEvent::Char(ch));
+                }
+            }
+        }
+        None
+    }
+}
+
 /// Strip ANSI CSI/OSC/ESC sequences and resolve `\r` overwrites for plain-text search/copy.
 pub fn strip_ansi(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut cr_pending = false;
-    let bytes = input.as_bytes();
-    let mut i = 0;
 
-    while i < bytes.len() {
-        match bytes[i] {
-            0x1b => {
-                i = skip_escape_sequence(bytes, i);
-            }
-            b'\r' => {
+    for ev in AnsiScanner::new(input) {
+        match ev {
+            AnsiEvent::Sgr(_) => {}
+            AnsiEvent::CarriageReturn => {
                 cr_pending = true;
-                i += 1;
             }
-            b'\n' => {
+            AnsiEvent::Newline => {
                 cr_pending = false;
                 out.push('\n');
-                i += 1;
             }
-            b if b < 0x20 && b != b'\t' => {
-                i += 1;
-            }
-            0x7f => {
-                i += 1;
-            }
-            _ => {
+            AnsiEvent::Tab => {
                 if cr_pending {
-                    if let Some(last_nl) = out.rfind('\n') {
-                        out.truncate(last_nl + 1);
-                    } else {
-                        out.clear();
-                    }
+                    truncate_current_line(&mut out);
                     cr_pending = false;
                 }
-                let ch = input[i..].chars().next().unwrap_or('\u{FFFD}');
+                out.push('\t');
+            }
+            AnsiEvent::Char(ch) => {
+                if cr_pending {
+                    truncate_current_line(&mut out);
+                    cr_pending = false;
+                }
                 out.push(ch);
-                i += ch.len_utf8();
             }
         }
     }
 
     out
+}
+
+fn truncate_current_line(out: &mut String) {
+    if let Some(last_nl) = out.rfind('\n') {
+        out.truncate(last_nl + 1);
+    } else {
+        out.clear();
+    }
 }
 
 fn parse_line_with_state(
@@ -82,55 +139,38 @@ fn parse_line_with_state(
     let mut text_buf = String::new();
     let mut cr_pending = false;
 
-    let bytes = input.as_bytes();
-    let mut i = 0;
-
     let flush = |spans: &mut Vec<Span<'static>>, text_buf: &mut String, style: Style| {
         if !text_buf.is_empty() {
             spans.push(Span::styled(std::mem::take(text_buf), style));
         }
     };
 
-    while i < bytes.len() {
-        match bytes[i] {
-            0x1b => {
+    for ev in AnsiScanner::new(input) {
+        match ev {
+            AnsiEvent::Sgr(sgr) => {
                 flush(&mut spans, &mut text_buf, *current_style);
-                let (next_i, sgr_slice) = parse_escape_sequence(bytes, i);
-                if let Some(sgr) = sgr_slice {
-                    apply_sgr(sgr, base_style, current_style);
-                }
-                i = next_i;
+                apply_sgr(sgr, base_style, current_style);
             }
-            b'\r' => {
+            AnsiEvent::CarriageReturn => {
                 flush(&mut spans, &mut text_buf, *current_style);
                 cr_pending = true;
-                i += 1;
             }
-            b'\t' => {
+            AnsiEvent::Newline => {}
+            AnsiEvent::Tab => {
                 if cr_pending {
                     spans.clear();
                     text_buf.clear();
                     cr_pending = false;
                 }
                 text_buf.push_str("    ");
-                i += 1;
             }
-            b if b < 0x20 => {
-                // Skip stray control bytes
-                i += 1;
-            }
-            0x7f => {
-                i += 1;
-            }
-            _ => {
+            AnsiEvent::Char(ch) => {
                 if cr_pending {
                     spans.clear();
                     text_buf.clear();
                     cr_pending = false;
                 }
-                let ch = input[i..].chars().next().unwrap_or('\u{FFFD}');
                 text_buf.push(ch);
-                i += ch.len_utf8();
             }
         }
     }
@@ -142,11 +182,6 @@ fn parse_line_with_state(
     } else {
         Line::from(spans)
     }
-}
-
-/// Skip an escape sequence starting at `bytes[start] == 0x1b`, returning the index after it.
-fn skip_escape_sequence(bytes: &[u8], start: usize) -> usize {
-    parse_escape_sequence(bytes, start).0
 }
 
 /// Parse an escape sequence starting at `bytes[start] == 0x1b`.

@@ -448,6 +448,8 @@ pub enum Action {
     OpenContextMenu,
     OpenCommandPalette,
     OpenProfileSwitcher,
+    OpenJumpHints,
+    OpenUsageStats,
     ReloadAll,
     RerunLastTask,
 

@@ -33,7 +33,7 @@ pub fn render_summary_card(
 
     let total = state.tasks.len();
     let running = running_task_count(state);
-    let loading = state.loading_domains.contains(&Domain::Tasks);
+    let loading = state.is_domain_loading(Domain::Tasks);
 
     if one_line || area.height < 3 {
         let mut spans = vec![
@@ -124,7 +124,7 @@ pub fn render_sidebar(frame: &mut Frame, state: &mut AppState, area: Rect, layou
     let focused = state.active_panel == Panel::Tasks && state.focus == FocusArea::Sidebar;
     let total = state.tasks.len();
     let running = running_task_count(state);
-    let loading = state.loading_domains.contains(&Domain::Tasks);
+    let loading = state.is_domain_loading(Domain::Tasks);
 
     let mut title_spans = vec![
         Span::styled(" [1] TASKS ", theme::panel_title(focused)),
@@ -587,6 +587,11 @@ fn build_output_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
             theme::accent().add_modifier(Modifier::BOLD),
             format_duration_ms(job.started_at.elapsed().as_millis()),
         ),
+        JobStatus::Terminating => (
+            "⏹ KILLING".to_string(),
+            theme::warning().add_modifier(Modifier::BOLD),
+            format_duration_ms(job.started_at.elapsed().as_millis()),
+        ),
         JobStatus::Success { duration_ms } => (
             format!("{} EXIT 0", glyphs::OK),
             theme::success().add_modifier(Modifier::BOLD),
@@ -665,8 +670,7 @@ fn build_deps_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
         section_divider("DEPENDENCY GRAPH", width),
     ];
 
-    if state.loading_domains.contains(&Domain::TaskDeps)
-        && !state.task_deps_cache.contains_key(&task.name)
+    if state.is_domain_loading(Domain::TaskDeps) && !state.task_deps_cache.contains_key(&task.name)
     {
         lines.push(Line::from(Span::styled(
             format!(
@@ -768,7 +772,7 @@ fn build_history_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
     lines.push(Line::from(""));
     lines.push(section_divider("RECENT EXECUTIONS", width));
 
-    if state.loading_domains.contains(&Domain::TaskHistory)
+    if state.is_domain_loading(Domain::TaskHistory)
         && !state.task_history_cache.contains_key(&task.name)
     {
         lines.push(Line::from(Span::styled(
@@ -857,6 +861,7 @@ fn task_status_glyph(state: &AppState, task: &MiseTask) -> (String, ratatui::sty
     {
         return match job.status {
             JobStatus::Running => (state.spinner_char().to_string(), theme::accent()),
+            JobStatus::Terminating => ("⏹".to_string(), theme::warning()),
             JobStatus::Success { .. } => (glyphs::OK.to_string(), theme::success()),
             JobStatus::Failed { .. } => (glyphs::FAIL.to_string(), theme::danger()),
             JobStatus::Killed { .. } => (glyphs::PRUNE.to_string(), theme::warning()),
@@ -883,7 +888,7 @@ fn task_duration_badge(state: &AppState, task: &MiseTask) -> Option<String> {
         && let Some(job) = state.jobs.get(job_id)
     {
         let ms = match job.status {
-            JobStatus::Running => job.started_at.elapsed().as_millis(),
+            JobStatus::Running | JobStatus::Terminating => job.started_at.elapsed().as_millis(),
             JobStatus::Success { duration_ms }
             | JobStatus::Failed { duration_ms, .. }
             | JobStatus::Killed { duration_ms } => duration_ms,

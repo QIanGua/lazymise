@@ -5,6 +5,7 @@ pub mod events;
 pub mod mise;
 pub mod model;
 pub mod runner;
+pub mod stats;
 pub mod ui;
 
 // Instrument the known I/O adapters in unit tests, without production overhead.

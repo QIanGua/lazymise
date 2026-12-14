@@ -294,14 +294,14 @@ fn render_header(
 fn build_header_right_spans(state: &AppState) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
 
-    if !state.loading_domains.is_empty() {
+    if state.domain_states.any_loading() {
         let names: Vec<String> = state
-            .loading_domains
-            .iter()
+            .domain_states
+            .loading_domains()
             .take(2)
-            .map(ToString::to_string)
+            .map(|d| d.to_string())
             .collect();
-        let extra = state.loading_domains.len().saturating_sub(2);
+        let extra = state.domain_states.loading_count().saturating_sub(2);
         let label = if extra > 0 {
             format!("[{} {}, +{}]", state.spinner_char(), names.join(","), extra)
         } else {
@@ -377,7 +377,7 @@ fn build_header_job_status_span(state: &AppState, compact: bool) -> Option<Span<
         JobStatus::Killed { .. } => {
             Some(Span::styled(format!("[⊘ {name} killed]"), theme::warning()))
         }
-        JobStatus::Running => None,
+        JobStatus::Running | JobStatus::Terminating => None,
     }
 }
 
@@ -486,8 +486,8 @@ mod tests {
         ToolSubView,
     };
     use crate::app::state::{
-        ArgField, ConfirmAction, GenerateItem, GenerateKind, MenuItem, Overlay, RegistryStep,
-        TextInput,
+        ArgField, ArgsFocus, ConfirmAction, EnvFormFocus, EnvFormMode, GenerateItem, GenerateKind,
+        InstallScope, MenuItem, Overlay, RegistryStep, TargetFilePolicy, TextInput,
     };
     use crate::events::{CommandSource, JobId, JobOutputLine, JobRecord, JobStatus};
     use crate::mise::schema::{
@@ -936,40 +936,45 @@ mod tests {
                     flag: Some("--env".to_string()),
                     help: "Target environment".to_string(),
                     required: true,
+                    kind: crate::app::state::ArgFieldKind::Text,
                     input: TextInput::new("staging"),
                 }],
                 extra_args: TextInput::new("--dry-run"),
-                focused_field: 0,
+                recent_args: vec!["--verbose".to_string()],
+                focus: ArgsFocus::Field(0),
             },
             Overlay::RegistryPicker {
-                query: TextInput::new("rg"),
-                selected: 0,
-                step: RegistryStep::SearchTool,
+                step: RegistryStep::SearchTool {
+                    query: TextInput::new("rg"),
+                    selected: 0,
+                },
             },
             Overlay::RegistryPicker {
-                query: TextInput::default(),
-                selected: 0,
                 step: RegistryStep::PickVersion {
                     tool: "ripgrep".to_string(),
+                    query: TextInput::default(),
+                    selected: 0,
                     versions: vec!["14.1.1".to_string()],
                     loading: false,
                 },
             },
             Overlay::RegistryPicker {
-                query: TextInput::default(),
-                selected: 0,
                 step: RegistryStep::PickScope {
                     tool: "ripgrep".to_string(),
                     version: "latest".to_string(),
+                    versions: vec!["latest".to_string(), "14.1.1".to_string()],
+                    scope: InstallScope::Project,
                 },
             },
             Overlay::EnvSetForm {
-                key: TextInput::new("API_SECRET"),
+                mode: EnvFormMode::Create {
+                    key: TextInput::new("API_SECRET"),
+                },
                 value: TextInput::new("super-secret"),
                 target_files: vec!["mise.toml".to_string(), "mise.local.toml".to_string()],
                 target_idx: 1,
-                focused_field: 1,
-                is_edit: false,
+                target_policy: TargetFilePolicy::AutoRouted,
+                focus: EnvFormFocus::Value,
             },
             Overlay::GenerateMenu {
                 items: vec![GenerateItem {
@@ -981,17 +986,30 @@ mod tests {
                     },
                 }],
                 selected: 0,
-                template_name_input: None,
             },
-            Overlay::GenerateMenu {
-                items: vec![],
-                selected: 0,
-                template_name_input: Some(("rust-cli".to_string(), TextInput::new("my-app"))),
+            Overlay::TemplateScaffold {
+                selected_template: 0,
+                project_name: TextInput::new("my-app"),
+                validation: Ok(PathBuf::from("/tmp/demo/my-app")),
+                background: true,
+                return_to_generate: false,
+            },
+            Overlay::JumpHints { prefix: None },
+            Overlay::JumpHints { prefix: Some('m') },
+            Overlay::UsageStats {
+                scope: crate::app::state::StatsScope::Global,
+                scroll: 0,
             },
         ];
 
         for ov in overlays {
             let mut state = sample_rich_state();
+            state.templates = vec![crate::model::template::WorkspaceTemplate {
+                name: "rust-cli".into(),
+                path: PathBuf::from("/nonexistent/templates/rust-cli"),
+                files: vec!["Cargo.toml".into()],
+                mise_toml_preview: String::new(),
+            }];
             state.overlay = ov;
 
             let (_, wide_layout) = render_to_string(&mut state, 140, 40);
