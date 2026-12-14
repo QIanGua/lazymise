@@ -1545,6 +1545,108 @@ mod tests {
     }
 
     #[test]
+    fn required_choice_starts_at_the_directional_end_and_handles_no_choices() {
+        use state::{ArgField, ArgFieldKind, ArgsFocus, TextInput};
+
+        let (mut app, _rx) = test_app();
+        for (code, index) in [
+            (KeyCode::Right, 0),
+            (KeyCode::Char(' '), 0),
+            (KeyCode::Left, 1),
+        ] {
+            for choices in [vec![], vec!["prod".into(), "dev".into()]] {
+                let expected = (!choices.is_empty()).then_some(index);
+                app.state.overlay = Overlay::TaskArgsForm {
+                    task_name: "ship".into(),
+                    background: false,
+                    force: false,
+                    fields: vec![ArgField {
+                        name: "region".into(),
+                        flag: None,
+                        help: String::new(),
+                        required: true,
+                        kind: ArgFieldKind::Choice {
+                            choices,
+                            selected: None,
+                        },
+                        edited: false,
+                        input: TextInput::default(),
+                    }],
+                    extra_args: TextInput::default(),
+                    recent_args: vec![],
+                    focus: ArgsFocus::Field(0),
+                };
+                app.handle_event(key(code));
+                let Overlay::TaskArgsForm { fields, .. } = &app.state.overlay else {
+                    panic!("task arguments form should stay open");
+                };
+                assert!(
+                    matches!(fields[0].kind, ArgFieldKind::Choice { selected, .. } if selected == expected)
+                );
+                assert_eq!(fields[0].edited, expected.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn task_args_wheel_preserves_draft_and_keyboard_recalls_history() {
+        use state::{ArgsFocus, TextInput};
+
+        let (mut app, _rx) = test_app();
+        app.state.overlay = Overlay::TaskArgsForm {
+            task_name: "ship".into(),
+            background: false,
+            force: false,
+            fields: vec![],
+            extra_args: TextInput::new("draft"),
+            recent_args: vec!["previous".into()],
+            focus: ArgsFocus::ExtraArgs,
+        };
+        for kind in [MouseEventKind::ScrollUp, MouseEventKind::ScrollDown] {
+            app.handle_event(AppEvent::Mouse(MouseEvent {
+                kind,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }));
+            assert!(matches!(
+                &app.state.overlay,
+                Overlay::TaskArgsForm { extra_args, focus: ArgsFocus::ExtraArgs, .. }
+                    if extra_args.value == "draft"
+            ));
+        }
+        app.handle_event(key(KeyCode::Up));
+        assert!(matches!(
+            &app.state.overlay,
+            Overlay::TaskArgsForm { extra_args, focus: ArgsFocus::History(Some(0)), .. }
+                if extra_args.value == "previous"
+        ));
+    }
+
+    #[test]
+    fn profile_switcher_enter_without_a_selected_candidate_keeps_it_open() {
+        use state::TextInput;
+
+        let (mut app, _rx) = test_app();
+        app.state.overlay = Overlay::ProfileSwitcher {
+            candidates: vec!["default".into(), "dev".into()],
+            input: TextInput::new("zzz"),
+            selected: 1,
+        };
+        app.state.dirty = false;
+
+        app.handle_event(key(KeyCode::Enter));
+
+        assert!(matches!(
+            &app.state.overlay,
+            Overlay::ProfileSwitcher { candidates, input, selected: 1 }
+                if candidates == &["default", "dev"] && input.value == "zzz"
+        ));
+        assert!(app.state.dirty);
+        assert_eq!(app.state.profile, None);
+    }
+
+    #[test]
     fn review_optional_choices_can_be_left_unset() {
         use crate::mise::schema::{TaskUsageSpec, UsageArg, UsageCmd, UsageFlag};
         let (mut app, _rx) = test_app();

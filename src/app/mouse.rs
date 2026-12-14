@@ -42,19 +42,17 @@ pub fn handle_mouse(
                     state.dirty = true;
                 }
             }
-            MouseEventKind::ScrollDown => {
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
+                if !matches!(state.overlay, Overlay::TaskArgsForm { .. }) =>
+            {
+                let code = if ev.kind == MouseEventKind::ScrollDown {
+                    KeyCode::Down
+                } else {
+                    KeyCode::Up
+                };
                 handle_overlay_key(
                     state,
-                    KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
-                    layout,
-                    loader,
-                    runner,
-                );
-            }
-            MouseEventKind::ScrollUp => {
-                handle_overlay_key(
-                    state,
-                    KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+                    KeyEvent::new(code, KeyModifiers::NONE),
                     layout,
                     loader,
                     runner,
