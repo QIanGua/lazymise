@@ -2,14 +2,17 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::{
+    fd::AsRawFd,
+    unix::process::{CommandExt, ExitStatusExt},
+};
 
 use crate::action::ProfileSpec;
 use crate::events::{AppEvent, JobId, JobOutputLine, RunnerEvent};
@@ -293,30 +296,38 @@ impl BackgroundRunner {
                 schedule_sigkill_escalation(Arc::clone(&active_jobs), job_id, pid);
             }
 
-            let stdout = child.stdout.take();
-            let stderr = child.stderr.take();
-
-            let tx_out = tx.clone();
-            let h_out = thread::spawn(move || {
-                if let Some(out) = stdout {
-                    stream_pipe(out, job_id, false, &tx_out);
+            let finished = AtomicBool::new(false);
+            let exit_code = thread::scope(|scope| {
+                if let Some(out) = child.stdout.take() {
+                    scope.spawn(|| {
+                        stream_pipe(
+                            #[cfg(unix)]
+                            out.as_raw_fd(),
+                            out,
+                            job_id,
+                            false,
+                            &tx,
+                            &finished,
+                        )
+                    });
                 }
-            });
-
-            let tx_err = tx.clone();
-            let h_err = thread::spawn(move || {
-                if let Some(err) = stderr {
-                    stream_pipe(err, job_id, true, &tx_err);
+                if let Some(err) = child.stderr.take() {
+                    scope.spawn(|| {
+                        stream_pipe(
+                            #[cfg(unix)]
+                            err.as_raw_fd(),
+                            err,
+                            job_id,
+                            true,
+                            &tx,
+                            &finished,
+                        )
+                    });
                 }
+                let code = child.wait().map(exit_status_code).unwrap_or(1);
+                finished.store(true, Ordering::Release);
+                code
             });
-
-            let exit_code = match child.wait() {
-                Ok(status) => exit_status_code(status),
-                Err(_) => 1,
-            };
-
-            let _ = h_out.join();
-            let _ = h_err.join();
 
             let final_phase = remove_active_job(&active_jobs, job_id);
             let was_killed = final_phase.is_some_and(JobPhase::was_killed);
@@ -527,7 +538,14 @@ fn exit_status_code(status: std::process::ExitStatus) -> i32 {
 
 /// Stream arbitrary raw bytes from a child pipe without ever failing on invalid UTF-8,
 /// preserving live `\r` carriage-return progress overwrites and `\r\n` CRLF semantics.
-fn stream_pipe<R: Read>(mut reader: R, job_id: JobId, is_stderr: bool, tx: &Sender<AppEvent>) {
+fn stream_pipe<R: Read>(
+    #[cfg(unix)] fd: std::os::fd::RawFd,
+    mut reader: R,
+    job_id: JobId,
+    is_stderr: bool,
+    tx: &Sender<AppEvent>,
+    finished: &AtomicBool,
+) {
     let mut buf = [0u8; 4096];
     let mut pending = Vec::<u8>::with_capacity(256);
     let mut next_overwrites = false;
@@ -543,7 +561,37 @@ fn stream_pipe<R: Read>(mut reader: R, job_id: JobId, is_stderr: bool, tx: &Send
         }));
     };
 
+    let mut drain_until = None;
     loop {
+        if finished.load(Ordering::Acquire) {
+            let until =
+                drain_until.get_or_insert_with(|| Instant::now() + Duration::from_millis(100));
+            if Instant::now() >= *until {
+                break;
+            }
+        }
+        #[cfg(unix)]
+        {
+            let mut pipe = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready =
+                unsafe { libc::poll(&mut pipe, 1, if drain_until.is_some() { 0 } else { 100 }) };
+            if ready < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if ready == 0 {
+                if drain_until.is_some() {
+                    break;
+                }
+                continue;
+            }
+        }
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -907,6 +955,72 @@ mod tests {
             thread::sleep(Duration::from_millis(25));
         }
         panic!("grandchild process {pid} survived termination");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_detached_writer_does_not_hold_job_open() {
+        let script = r#"
+import os, select, sys, time
+r, w = os.pipe()
+if not os.fork():
+    os.setsid()
+    os.write(w, b"x")
+    for fd in (1, 2):
+        poll = select.poll()
+        poll.register(fd, select.POLLERR)
+        poll.poll(5000)
+    os._exit(0)
+os.close(w)
+assert os.read(r, 1) == b"x"
+os.write(2, b"tail")
+print("ready", flush=True)
+if sys.argv[1] == "stop":
+    time.sleep(5)
+"#;
+        for stop in [false, true] {
+            let (tx, rx) = mpsc::channel();
+            let runner = BackgroundRunner::new(tx);
+            let id = runner.spawn_command(
+                std::env::temp_dir(),
+                "python3".into(),
+                vec![
+                    "-I".into(),
+                    "-S".into(),
+                    "-c".into(),
+                    script.into(),
+                    if stop { "stop" } else { "exit" }.into(),
+                ],
+                vec![],
+            );
+            let mut ready = false;
+            let mut tail = false;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap()
+                {
+                    AppEvent::Runner(RunnerEvent::Output { line, .. }) if line.text == "ready" => {
+                        ready = true;
+                        if stop {
+                            assert!(runner.kill_job(id));
+                        }
+                    }
+                    AppEvent::Runner(RunnerEvent::Output { line, .. })
+                        if line.is_stderr && line.text == "tail" =>
+                    {
+                        tail = true
+                    }
+                    AppEvent::Runner(RunnerEvent::Finished { job_id, killed, .. }) => {
+                        assert_eq!((job_id, killed), (id, stop));
+                        assert!(ready && tail && !runner.is_running(id));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     #[cfg(unix)]

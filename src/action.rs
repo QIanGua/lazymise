@@ -77,24 +77,6 @@ impl TaskSubView {
             TaskSubView::History => "History",
         }
     }
-
-    pub fn next(self) -> Self {
-        match self {
-            TaskSubView::Spec => TaskSubView::Output,
-            TaskSubView::Output => TaskSubView::Deps,
-            TaskSubView::Deps => TaskSubView::History,
-            TaskSubView::History => TaskSubView::Spec,
-        }
-    }
-
-    pub fn prev(self) -> Self {
-        match self {
-            TaskSubView::Spec => TaskSubView::History,
-            TaskSubView::Output => TaskSubView::Spec,
-            TaskSubView::Deps => TaskSubView::Output,
-            TaskSubView::History => TaskSubView::Deps,
-        }
-    }
 }
 
 /// Sub-views inside the right main pane for Panel::Tools.
@@ -123,24 +105,6 @@ impl ToolSubView {
             ToolSubView::Lock => "Lock",
         }
     }
-
-    pub fn next(self) -> Self {
-        match self {
-            ToolSubView::Details => ToolSubView::Outdated,
-            ToolSubView::Outdated => ToolSubView::Audit,
-            ToolSubView::Audit => ToolSubView::Lock,
-            ToolSubView::Lock => ToolSubView::Details,
-        }
-    }
-
-    pub fn prev(self) -> Self {
-        match self {
-            ToolSubView::Details => ToolSubView::Lock,
-            ToolSubView::Outdated => ToolSubView::Details,
-            ToolSubView::Audit => ToolSubView::Outdated,
-            ToolSubView::Lock => ToolSubView::Audit,
-        }
-    }
 }
 
 /// Sub-views inside the right main pane for Panel::Env.
@@ -160,22 +124,6 @@ impl EnvSubView {
             EnvSubView::Detail => "Value & Source",
             EnvSubView::Paths => "PATH",
             EnvSubView::Vars => "Vars",
-        }
-    }
-
-    pub fn next(self) -> Self {
-        match self {
-            EnvSubView::Detail => EnvSubView::Paths,
-            EnvSubView::Paths => EnvSubView::Vars,
-            EnvSubView::Vars => EnvSubView::Detail,
-        }
-    }
-
-    pub fn prev(self) -> Self {
-        match self {
-            EnvSubView::Detail => EnvSubView::Vars,
-            EnvSubView::Paths => EnvSubView::Detail,
-            EnvSubView::Vars => EnvSubView::Paths,
         }
     }
 }
@@ -204,24 +152,6 @@ impl ConfigSubView {
             ConfigSubView::Doctor => "Doctor",
             ConfigSubView::Settings => "Settings",
             ConfigSubView::Services => "Daemons & Deps",
-        }
-    }
-
-    pub fn next(self) -> Self {
-        match self {
-            ConfigSubView::File => ConfigSubView::Doctor,
-            ConfigSubView::Doctor => ConfigSubView::Settings,
-            ConfigSubView::Settings => ConfigSubView::Services,
-            ConfigSubView::Services => ConfigSubView::File,
-        }
-    }
-
-    pub fn prev(self) -> Self {
-        match self {
-            ConfigSubView::File => ConfigSubView::Services,
-            ConfigSubView::Doctor => ConfigSubView::File,
-            ConfigSubView::Settings => ConfigSubView::Doctor,
-            ConfigSubView::Services => ConfigSubView::Settings,
         }
     }
 }
@@ -431,6 +361,7 @@ pub enum Action {
     FocusRight,
     NextSubView,
     PrevSubView,
+    SelectSubView(usize),
     ZoomIn,
     ZoomOut,
     ToggleLogPanel,

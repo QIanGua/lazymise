@@ -203,6 +203,7 @@ pub enum ConfirmAction {
         template: String,
         name: String,
         background: bool,
+        force: bool,
     },
 }
 
@@ -481,7 +482,11 @@ pub enum JumpTarget {
     Panel(Panel),
     SubView(usize),
     ProfileSwitcher,
-    SidebarRow { panel: Panel, row_index: usize },
+    ListRow {
+        panel: Panel,
+        focus: FocusArea,
+        row_index: usize,
+    },
 }
 
 /// On-screen jump hint label (1-char or prefix-free 2-char Avy code) and anchor coordinates.
@@ -601,6 +606,7 @@ pub enum Overlay {
         project_name: TextInput,
         validation: Result<PathBuf, &'static str>,
         background: bool,
+        force: bool,
         return_to_generate: bool,
     },
 }
@@ -613,7 +619,7 @@ pub struct GenerateItem {
     pub kind: GenerateKind,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GenerateKind {
     MiseGenerate { args: Vec<String> },
     WorkspaceTemplate { template_name: String },
@@ -1171,10 +1177,14 @@ impl AppState {
         matches!(self.wakeup_schedule(), WakeupSchedule::Animate)
     }
 
-    pub fn scaffold_command(&self, template: &str, name: &str) -> String {
+    pub fn templates_ready(&self) -> bool {
+        matches!(self.domain_states.get(Domain::Templates), DomainLoadState::Ready { generation } if *generation == self.generation)
+    }
+
+    pub fn scaffold_command(&self, template: &str, name: &str, force: bool) -> String {
         use crate::runner::BackgroundRunner;
         let args =
-            BackgroundRunner::task_args("new".into(), vec![template.into(), name.into()], false);
+            BackgroundRunner::task_args("new".into(), vec![template.into(), name.into()], force);
         let full = BackgroundRunner::build_mise_args(&self.workdir, &self.profile, &args);
         format!(
             "mise {}",
@@ -1438,7 +1448,7 @@ impl AppState {
                 description: entry.description,
                 command_preview: match &entry.kind {
                     ScaffoldKind::WorkspaceTemplate { template_name, .. } => {
-                        self.scaffold_command(template_name, "<name>")
+                        self.scaffold_command(template_name, "<name>", false)
                     }
                     ScaffoldKind::MiseGenerate { .. } => entry.command_preview,
                 },

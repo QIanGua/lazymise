@@ -2,9 +2,7 @@ use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
-use crate::action::{
-    Action, ConfigSubView, EnvSubView, FocusArea, Panel, TaskSubView, ToolSubView,
-};
+use crate::action::{Action, FocusArea, Panel};
 use crate::app::overlay::handle_overlay_key;
 use crate::app::reducer::{apply_action, move_panel_selection};
 use crate::app::state::{AppState, DOUBLE_CLICK_WINDOW, Overlay};
@@ -118,12 +116,11 @@ fn handle_left_click(
     });
     state.last_click = Some((now, col, row));
 
-    let sidebar_panel = if state.active_panel == Panel::Jobs {
-        Panel::Tasks
-    } else {
-        state.active_panel
-    };
-    let list_offset = state.list_states.get(sidebar_panel).offset();
+    let list_offset = layout
+        .sidebar_panels
+        .iter()
+        .find(|(_, _, inner)| LayoutMap::contains(*inner, col, row))
+        .map_or(0, |(panel, _, _)| state.list_states.get(*panel).offset());
 
     let Some(hit) = layout.hit_test(col, row, list_offset) else {
         return;
@@ -138,34 +135,7 @@ fn handle_left_click(
             apply_action(state, Action::FocusPanel(panel), loader, runner);
         }
         HitTarget::MainSubTab(idx) => {
-            state.focus = FocusArea::Main;
-            state.detail_scroll.scroll_top();
-            match state.active_panel {
-                Panel::Tasks => {
-                    if let Some(&sv) = TaskSubView::ALL.get(idx) {
-                        state.task_subview = sv;
-                    }
-                }
-                Panel::Tools => {
-                    if let Some(&sv) = ToolSubView::ALL.get(idx) {
-                        state.tool_subview = sv;
-                    }
-                }
-                Panel::Env => {
-                    if let Some(&sv) = EnvSubView::ALL.get(idx) {
-                        state.env_subview = sv;
-                    }
-                }
-                Panel::Config => {
-                    if let Some(&sv) = ConfigSubView::ALL.get(idx) {
-                        state.config_subview = sv;
-                    }
-                }
-                Panel::Jobs => {}
-            }
-            // Trigger lazy data fetch for newly clicked sub-view
-            crate::app::reducer::ensure_active_data_loaded(state, loader);
-            state.dirty = true;
+            apply_action(state, Action::SelectSubView(idx), loader, runner);
         }
         HitTarget::MainBody => {
             state.focus = FocusArea::Main;
@@ -177,9 +147,14 @@ fn handle_left_click(
             }
             if let Some(idx) = row_index {
                 let len = state.current_list_len(panel);
-                if len > 0 {
-                    let clamped = idx.min(len - 1);
-                    state.list_states.get_mut(panel).select(Some(clamped));
+                if idx < len {
+                    state.focus = FocusArea::Sidebar;
+                    state.list_states.get_mut(panel).select(Some(idx));
+                    if panel == Panel::Jobs {
+                        state.selected_job_id = state
+                            .selected_command_log_entry()
+                            .and_then(|entry| entry.job_id);
+                    }
                     state.detail_scroll.scroll_top();
                     state.preload_selected_content();
                     crate::app::reducer::ensure_active_data_loaded(state, loader);

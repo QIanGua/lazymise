@@ -205,6 +205,9 @@ mod tests {
             ..Default::default()
         };
         assert!(!reducer::should_open_template_scaffold(&app.state, &local));
+        app.state
+            .domain_states
+            .finish(Domain::Templates, None, app.state.generation, None);
         reducer::open_template_scaffold(&mut app.state, None, true, false);
         for ch in "created-later".chars() {
             app.handle_event(key(KeyCode::Char(ch)));
@@ -1066,6 +1069,48 @@ mod tests {
         app.state.domain_states.mark_loading(Domain::Outdated, 1);
         assert_eq!(app.state.wakeup_schedule(), WakeupSchedule::Animate);
         assert!(app.state.has_active_animations());
+    }
+
+    #[test]
+    fn review_usage_only_tasks_wait_for_required_fields_in_output() {
+        let (mut app, _rx) = test_app();
+        app.state.task_subview = TaskSubView::Output;
+        app.state.tasks = vec![MiseTask {
+            name: "deploy".into(),
+            usage: "arg \"<target>\"".into(),
+            ..Default::default()
+        }];
+        app.state.rebuild_task_rows();
+        app.state.list_states.tasks.select(Some(1));
+        for code in [KeyCode::Enter, KeyCode::Char('f'), KeyCode::Char('T')] {
+            app.handle_event(key(code));
+            assert!(matches!(app.state.overlay, Overlay::TaskArgsForm { .. }));
+            app.handle_event(key(KeyCode::Enter));
+            assert!(app.state.jobs.is_empty() && app.state.pending_foreground().is_none());
+            app.handle_event(key(KeyCode::Esc));
+        }
+        app.handle_event(key(KeyCode::Char('T')));
+        let log = request_log(&app, Domain::TaskInfo, "deploy");
+        let task = serde_json::from_value(serde_json::json!({
+            "name":"deploy","usage_spec":{"cmd":{"args":[{"name":"target","required":true}]}}
+        }))
+        .unwrap();
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation: app.state.generation,
+            domain: Domain::TaskInfo,
+            payload: MisePayload::TaskInfo {
+                task_name: "deploy".into(),
+                task: Box::new(task),
+            },
+            log_entry: Some(log),
+        }));
+        app.handle_event(key(KeyCode::Enter));
+        assert!(app.state.pending_foreground().is_none());
+        app.handle_event(key(KeyCode::Char('x')));
+        app.handle_event(key(KeyCode::Enter));
+        assert!(
+            matches!(app.state.pending_foreground(),Some(ForegroundRequest::RunTask {name,args,..}) if name == "deploy" && args == &["x"])
+        );
     }
 
     #[test]

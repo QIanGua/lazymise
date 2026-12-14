@@ -155,20 +155,20 @@ pub fn compute_jump_hints(state: &AppState, layout: &LayoutMap) -> Vec<JumpHint>
     });
 
     // 4. Visible rows in the active list (prefix-free 1-char + 2-char Avy codes up to 441 rows!)
-    let (target_panel, inner_opt) = if state.active_panel == Panel::Jobs {
-        let r =
-            (layout.log_inner.width > 0 && layout.log_inner.height > 0).then_some(layout.log_inner);
-        (Panel::Jobs, r)
-    } else {
-        let r = layout
-            .sidebar_panels
-            .iter()
-            .find(|(p, _, inner)| *p == state.active_panel && inner.width > 0 && inner.height > 0)
-            .map(|(_, _, inner)| *inner);
-        (state.active_panel, r)
+    let sidebar = layout
+        .sidebar_panels
+        .iter()
+        .find(|(_, _, inner)| !inner.is_empty())
+        .map(|(panel, _, inner)| (*panel, FocusArea::Sidebar, *inner));
+    let log =
+        (!layout.log_inner.is_empty()).then_some((Panel::Jobs, FocusArea::Log, layout.log_inner));
+    let list = match state.focus {
+        FocusArea::Log => log.or(sidebar),
+        FocusArea::Main if state.active_panel == Panel::Jobs => log.or(sidebar),
+        FocusArea::Sidebar | FocusArea::Main => sidebar,
     };
 
-    if let Some(inner) = inner_opt {
+    if let Some((target_panel, focus, inner)) = list {
         let offset = state.list_states.get(target_panel).offset();
         let len = state.current_list_len(target_panel);
         let visible_rows = (inner.height as usize).min(len.saturating_sub(offset));
@@ -180,8 +180,9 @@ pub fn compute_jump_hints(state: &AppState, layout: &LayoutMap) -> Vec<JumpHint>
                 second,
                 col: inner.x,
                 row: inner.y.saturating_add(i as u16),
-                target: JumpTarget::SidebarRow {
+                target: JumpTarget::ListRow {
                     panel: target_panel,
+                    focus,
                     row_index,
                 },
                 visible: true,
@@ -296,7 +297,7 @@ pub fn handle_overlay_key(
                 };
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                scroll = scroll.saturating_add(1);
+                scroll = scroll.saturating_add(1).min(layout.usage_max_scroll);
                 state.overlay = Overlay::UsageStats { scope, scroll };
             }
             KeyCode::Up | KeyCode::Char('k') => {
@@ -304,7 +305,7 @@ pub fn handle_overlay_key(
                 state.overlay = Overlay::UsageStats { scope, scroll };
             }
             KeyCode::PageDown => {
-                scroll = scroll.saturating_add(8);
+                scroll = scroll.saturating_add(8).min(layout.usage_max_scroll);
                 state.overlay = Overlay::UsageStats { scope, scroll };
             }
             KeyCode::PageUp => {
@@ -722,6 +723,19 @@ pub fn handle_overlay_key(
                         .domain_states
                         .get_target(Domain::TaskInfo, Some(&task_name)),
                 ) {
+                    Ok(args)
+                        if args.is_empty()
+                            && state
+                                .tasks
+                                .iter()
+                                .find(|t| t.name == task_name)
+                                .is_some_and(|t| {
+                                    crate::app::reducer::should_open_template_scaffold(state, t)
+                                }) =>
+                    {
+                        open_template_scaffold(state, None, background, force);
+                        keep_open = false;
+                    }
                     Ok(args) => {
                         launch_task_execution(
                             state,
@@ -1061,7 +1075,7 @@ pub fn handle_overlay_key(
         Overlay::EnvSetForm {
             mut mode,
             mut value,
-            sensitive_value,
+            mut sensitive_value,
             target_files,
             mut target_idx,
             mut target_policy,
@@ -1146,7 +1160,14 @@ pub fn handle_overlay_key(
                             key: ref mut env_key,
                         } = mode
                         {
+                            let old_key = env_key.value.clone();
                             handle_text_input(env_key, key);
+                            if !value.value.is_empty()
+                                && !state.env_ready()
+                                && env_key.value != old_key
+                            {
+                                sensitive_value = true;
+                            }
                         }
                     }
                     EnvFormFocus::Value => {
@@ -1207,7 +1228,7 @@ pub fn handle_overlay_key(
                             };
                         }
                         GenerateKind::WorkspaceTemplate { template_name } => {
-                            open_template_scaffold(state, Some(&template_name), true, true);
+                            open_template_scaffold(state, Some(&template_name), true, false);
                         }
                     }
                 }
@@ -1219,131 +1240,81 @@ pub fn handle_overlay_key(
         Overlay::TemplateScaffold {
             mut selected_template,
             mut project_name,
-            validation,
+            mut validation,
             mut background,
+            force,
             return_to_generate,
         } => {
-            let tpl_count = state.templates.len();
-            if tpl_count > 0 {
-                selected_template = selected_template.min(tpl_count - 1);
-            }
+            let count = state.templates.len();
+            let Some(tpl) = state.templates.get(selected_template) else {
+                state.push_toast(
+                    ToastLevel::Warning,
+                    "Template unavailable. Select a template again.",
+                );
+                state.dirty = true;
+                return true;
+            };
+            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
             match key.code {
                 KeyCode::Esc => {
                     if return_to_generate {
                         let items = state.build_generate_items();
-                        state.overlay = Overlay::GenerateMenu { items, selected: 0 };
+                        if let Some(selected) = items.iter().position(|item| matches!(&item.kind, GenerateKind::WorkspaceTemplate { template_name } if template_name == &tpl.name)) {
+                            state.overlay = Overlay::GenerateMenu { items, selected };
+                        }
                     }
                 }
-                KeyCode::Down | KeyCode::Tab => {
-                    if tpl_count > 0 {
-                        selected_template = (selected_template + 1) % tpl_count;
-                    }
-                    state.overlay = Overlay::TemplateScaffold {
-                        selected_template,
-                        project_name,
-                        validation,
-                        background,
-                        return_to_generate,
-                    };
-                }
+                KeyCode::Down | KeyCode::Tab => selected_template = (selected_template + 1) % count,
                 KeyCode::Up | KeyCode::BackTab => {
-                    if tpl_count > 0 {
-                        selected_template = if selected_template == 0 {
-                            tpl_count - 1
-                        } else {
-                            selected_template - 1
-                        };
-                    }
-                    state.overlay = Overlay::TemplateScaffold {
-                        selected_template,
-                        project_name,
-                        validation,
-                        background,
-                        return_to_generate,
-                    };
+                    selected_template = (selected_template + count - 1) % count
                 }
-                KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    if tpl_count > 0 {
-                        selected_template = (selected_template + 1) % tpl_count;
-                    }
-                    state.overlay = Overlay::TemplateScaffold {
-                        selected_template,
-                        project_name,
-                        validation,
-                        background,
-                        return_to_generate,
-                    };
+                KeyCode::Char('n') if ctrl => selected_template = (selected_template + 1) % count,
+                KeyCode::Char('p') if ctrl => {
+                    selected_template = (selected_template + count - 1) % count
                 }
-                KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    if tpl_count > 0 {
-                        selected_template = if selected_template == 0 {
-                            tpl_count - 1
-                        } else {
-                            selected_template - 1
-                        };
-                    }
-                    state.overlay = Overlay::TemplateScaffold {
-                        selected_template,
-                        project_name,
-                        validation,
-                        background,
-                        return_to_generate,
-                    };
-                }
-                KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    background = !background;
-                    state.overlay = Overlay::TemplateScaffold {
-                        selected_template,
-                        project_name,
-                        validation,
-                        background,
-                        return_to_generate,
-                    };
+                KeyCode::Char('b') if ctrl => background = !background,
+                KeyCode::Enter if !state.templates_ready() => {
+                    state.push_toast(
+                        ToastLevel::Warning,
+                        "Templates not ready. Try again after loading.",
+                    );
                 }
                 KeyCode::Enter => {
-                    let Some(tpl) = state.templates.get(selected_template).cloned() else {
-                        state.push_toast(ToastLevel::Warning, "No workspace templates discovered");
-                        state.dirty = true;
-                        return true;
-                    };
-                    match validate_scaffold_project_name(&state.workdir, &project_name.value) {
+                    validation =
+                        validate_scaffold_project_name(&state.workdir, &project_name.value);
+                    match &validation {
                         Ok(target) => {
                             let name = project_name.value.trim().to_string();
                             state.overlay = Overlay::Confirm {
                                 title: "Create workspace".into(),
                                 detail: format!("Create workspace at {}", target.display()),
-                                command_preview: state.scaffold_command(&tpl.name, &name),
+                                command_preview: state.scaffold_command(&tpl.name, &name, force),
                                 action: ConfirmAction::ScaffoldTemplate {
-                                    template: tpl.name,
+                                    template: tpl.name.clone(),
                                     name,
                                     background,
+                                    force,
                                 },
                             };
                         }
-                        Err(reason) => {
-                            state.push_toast(ToastLevel::Warning, reason);
-                            state.overlay = Overlay::TemplateScaffold {
-                                selected_template,
-                                project_name,
-                                validation: Err(reason),
-                                background,
-                                return_to_generate,
-                            };
-                        }
+                        Err(reason) => state.push_toast(ToastLevel::Warning, *reason),
                     }
                 }
                 _ => {
                     handle_text_input(&mut project_name, key);
-                    let validation =
+                    validation =
                         validate_scaffold_project_name(&state.workdir, &project_name.value);
-                    state.overlay = Overlay::TemplateScaffold {
-                        selected_template,
-                        project_name,
-                        validation,
-                        background,
-                        return_to_generate,
-                    };
                 }
+            }
+            if key.code != KeyCode::Esc && matches!(state.overlay, Overlay::None) {
+                state.overlay = Overlay::TemplateScaffold {
+                    selected_template,
+                    project_name,
+                    validation,
+                    background,
+                    force,
+                    return_to_generate,
+                };
             }
         }
     }
@@ -1367,44 +1338,19 @@ fn execute_jump_target(
             apply_action(state, Action::OpenProfileSwitcher, loader, runner);
         }
         JumpTarget::SubView(idx) => {
-            state.focus = FocusArea::Main;
-            state.detail_scroll.scroll_top();
-            match state.active_panel {
-                Panel::Tasks => {
-                    if let Some(&sv) = TaskSubView::ALL.get(idx) {
-                        state.task_subview = sv;
-                    }
-                }
-                Panel::Tools => {
-                    if let Some(&sv) = ToolSubView::ALL.get(idx) {
-                        state.tool_subview = sv;
-                    }
-                }
-                Panel::Env => {
-                    if let Some(&sv) = EnvSubView::ALL.get(idx) {
-                        state.env_subview = sv;
-                    }
-                }
-                Panel::Config => {
-                    if let Some(&sv) = ConfigSubView::ALL.get(idx) {
-                        state.config_subview = sv;
-                    }
-                }
-                Panel::Jobs => {}
-            }
-            ensure_active_data_loaded(state, loader);
+            apply_action(state, Action::SelectSubView(idx), loader, runner);
         }
-        JumpTarget::SidebarRow { panel, row_index } => {
-            let len = state.current_list_len(panel);
-            if len > 0 {
-                let clamped = row_index.min(len - 1);
-                state.active_panel = panel;
-                state.focus = if panel == Panel::Jobs {
-                    FocusArea::Log
-                } else {
-                    FocusArea::Sidebar
-                };
-                state.list_states.get_mut(panel).select(Some(clamped));
+        JumpTarget::ListRow {
+            panel,
+            focus,
+            row_index,
+        } => {
+            if row_index < state.current_list_len(panel) {
+                if focus == FocusArea::Sidebar {
+                    state.active_panel = panel;
+                }
+                state.focus = focus;
+                state.list_states.get_mut(panel).select(Some(row_index));
                 if panel == Panel::Jobs {
                     state.selected_job_id =
                         state.selected_command_log_entry().and_then(|e| e.job_id);

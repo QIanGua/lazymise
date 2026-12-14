@@ -195,7 +195,7 @@ fn render_jump_hints(
         let text = match (prefix, hint.second, hint.target) {
             (Some(_), Some(q), _) => format!("{q} "),
             (None, Some(q), _) => format!("{}{q}", hint.first),
-            (None, None, crate::app::state::JumpTarget::SidebarRow { .. }) => {
+            (None, None, crate::app::state::JumpTarget::ListRow { .. }) => {
                 format!("{} ", hint.first)
             }
             (None, None, _) if avail_w >= 3 => format!("[{}]", hint.first),
@@ -412,6 +412,7 @@ fn render_usage_stats_modal(
 
     let total_lines = lines.len();
     let max_scroll = total_lines.saturating_sub(body.height as usize) as u16;
+    layout_map.usage_max_scroll = max_scroll;
     let clamped_scroll = scroll.min(max_scroll);
     frame.render_widget(Paragraph::new(lines).scroll((clamped_scroll, 0)), body);
     render_scrollbar(
@@ -2045,6 +2046,7 @@ fn render_template_scaffold(frame: &mut Frame, state: &AppState, layout_map: &mu
         project_name,
         validation,
         background,
+        force,
         return_to_generate,
     } = &state.overlay
     else {
@@ -2074,7 +2076,7 @@ fn render_template_scaffold(frame: &mut Frame, state: &AppState, layout_map: &mu
         return;
     }
 
-    if state.templates.is_empty() {
+    let Some(tpl) = state.templates.get(selected_template) else {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
                 "No templates found in $MISE_TEMPLATES_DIR or ~/.config/mise/templates.",
@@ -2083,10 +2085,7 @@ fn render_template_scaffold(frame: &mut Frame, state: &AppState, layout_map: &mu
             inner,
         );
         return;
-    }
-
-    let clamped = selected_template.min(state.templates.len() - 1);
-    let tpl = &state.templates[clamped];
+    };
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -2110,14 +2109,14 @@ fn render_template_scaffold(frame: &mut Frame, state: &AppState, layout_map: &mu
             ])
             .split(chunks[0]);
 
-        render_template_list(frame, &state.templates, clamped, cols[0]);
+        render_template_list(frame, &state.templates, selected_template, cols[0]);
         let sep_lines: Vec<Line<'static>> = (0..cols[1].height)
             .map(|_| Line::from(Span::styled("│", theme::subtle())))
             .collect();
         frame.render_widget(Paragraph::new(sep_lines), cols[1]);
         render_template_preview(frame, tpl, project_name.value.trim(), cols[2]);
     } else {
-        render_template_list(frame, &state.templates, clamped, chunks[0]);
+        render_template_list(frame, &state.templates, selected_template, chunks[0]);
     }
 
     // Divider
@@ -2191,7 +2190,7 @@ fn render_template_scaffold(frame: &mut Frame, state: &AppState, layout_map: &mu
     } else {
         trimmed
     };
-    let cmd = state.scaffold_command(&tpl.name, name_arg);
+    let cmd = state.scaffold_command(&tpl.name, name_arg, *force);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled("  $ ", theme::accent()),

@@ -40,6 +40,7 @@ pub struct LayoutMap {
     pub footer: Rect,
     pub overlay_area: Option<Rect>,
     pub confirmation_visible: bool,
+    pub usage_max_scroll: u16,
     pub is_narrow: bool,
 }
 
@@ -57,6 +58,7 @@ impl LayoutMap {
         self.footer = Rect::default();
         self.overlay_area = None;
         self.confirmation_visible = false;
+        self.usage_max_scroll = 0;
         self.is_narrow = false;
     }
 

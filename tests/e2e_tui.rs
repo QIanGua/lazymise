@@ -1506,6 +1506,7 @@ fn e2e_verifier_regressions_palette_jump_secret_guard_daemon_and_mouse_offset() 
     app.handle_event(key(KeyCode::Char('e')));
     let form_frame = render_frame(&mut app, 140, 40);
     assert!(!form_frame.contains("secret-token-xyz"));
+    assert!(form_frame.contains("is masked"));
     // Type new secret value -> submit -> Confirm preview must mask the secret value
     send_str(&mut app, "new-super-secret-999");
     app.handle_event(key(KeyCode::Enter));
@@ -1680,6 +1681,20 @@ fn review_stats_cli_project_scope_and_global_reset() {
             .output()
             .unwrap()
     };
+    for args in [
+        &["stats", "--top", "0"][..],
+        &["-C", "repo", "stats", "--cwd", "--top", "0"],
+    ] {
+        let report = run(args);
+        assert!(report.status.success());
+        let text = String::from_utf8(report.stdout).unwrap();
+        assert!(text.contains("Top Tasks") && !text.contains("Top Projects"));
+        assert!(
+            text.lines()
+                .all(|line| !line.trim_start().starts_with("shared ")
+                    && !line.trim_start().starts_with("private "))
+        );
+    }
     for args in [
         &["-C", "repo", "stats", "--reset"][..],
         &["stats", "--cwd", "--project", "repo", "--reset"],
@@ -2029,39 +2044,69 @@ fn review_sensitive_value_survives_key_edits_and_replay() {
     if run_isolated() {
         return;
     }
-    let (mut app, _rx) = make_offline_app(Panel::Env);
-    seed_full_workspace(&mut app);
-    app.handle_event(key(KeyCode::Char('a')));
-    send_str(&mut app, "API_TOKEN");
-    app.handle_event(key(KeyCode::Tab));
-    send_str(&mut app, "private-fixture");
-    app.handle_event(key(KeyCode::Up));
-    app.handle_event(ctrl('u'));
-    assert!(!render_frame(&mut app, 140, 40).contains("private-fixture"));
-    send_str(&mut app, "COLOR");
-    app.handle_event(key(KeyCode::Enter));
-    let confirm = render_frame(&mut app, 140, 40);
-    assert!(confirm.contains("COLOR=••••••••") && confirm.contains("mise.local.toml"));
-    assert!(!confirm.contains("private-fixture"));
-    app.handle_event(key(KeyCode::Enter));
-    assert_eq!(app.state.jobs.len(), 1);
-    app.handle_event(key(KeyCode::Char('5')));
-    app.state.list_states.jobs.select(Some(0));
-    assert!(
-        app.state.filtered_command_log()[0]
-            .command
-            .contains("COLOR=••••••••")
-    );
-    app.handle_event(key(KeyCode::Char('r')));
-    assert!(matches!(app.state.overlay, Overlay::None));
-    assert_eq!(app.state.jobs.len(), 1);
-    assert!(
-        app.state
-            .active_toast()
-            .unwrap()
-            .message
-            .contains("Re-enter")
-    );
+    for delayed in [false, true] {
+        let (mut app, _rx) = make_offline_app(Panel::Env);
+        seed_full_workspace(&mut app);
+        let generation = app.state.generation;
+        if delayed {
+            app.state
+                .domain_states
+                .mark_loading(Domain::Env, generation);
+        }
+        app.handle_event(key(KeyCode::Char('a')));
+        app.handle_event(key(KeyCode::Enter));
+        assert!(render_frame(&mut app, 140, 40).contains("Env key must be non-empty"));
+        send_str(&mut app, if delayed { "CUSTOM_VALUE" } else { "API_TOKEN" });
+        app.handle_event(key(KeyCode::Tab));
+        send_str(&mut app, "private-fixture");
+        app.handle_event(key(KeyCode::Up));
+        app.handle_event(ctrl('u'));
+        assert!(!render_frame(&mut app, 140, 40).contains("private-fixture"));
+        send_str(&mut app, "COLOR");
+        if delayed {
+            app.handle_event(AppEvent::MiseData(MiseDataEvent {
+                generation,
+                domain: Domain::Env,
+                payload: MisePayload::Env {
+                    extended: Default::default(),
+                    redacted_keys: BTreeSet::from(["CUSTOM_VALUE".into()]),
+                    paths: vec![],
+                    vars: Default::default(),
+                },
+                log_entry: None,
+            }));
+        }
+        assert!(!render_frame(&mut app, 140, 40).contains("private-fixture"));
+        app.handle_event(key(KeyCode::Enter));
+        let confirm = render_frame(&mut app, 140, 40);
+        assert!(confirm.contains("COLOR=••••••••") && confirm.contains("mise.local.toml"));
+        assert!(!confirm.contains("private-fixture"));
+        app.handle_event(key(KeyCode::Enter));
+        assert_eq!(app.state.jobs.len(), 1);
+        assert!(
+            app.state
+                .jobs
+                .values()
+                .all(|j| !j.command_display.contains("private-fixture"))
+        );
+        app.handle_event(key(KeyCode::Char('5')));
+        app.state.list_states.jobs.select(Some(0));
+        assert!(
+            app.state.filtered_command_log()[0]
+                .command
+                .contains("COLOR=••••••••")
+        );
+        app.handle_event(key(KeyCode::Char('r')));
+        assert!(matches!(app.state.overlay, Overlay::None));
+        assert_eq!(app.state.jobs.len(), 1);
+        assert!(
+            app.state
+                .active_toast()
+                .unwrap()
+                .message
+                .contains("Re-enter")
+        );
+    }
 }
 
 #[test]
@@ -2110,4 +2155,283 @@ fn review_failed_subqueries_and_explicit_audit() {
     let registry = render_frame(&mut app, 160, 40);
     assert!(registry.contains("Registry failed"));
     assert!(!registry.contains("No registry tools matched"));
+}
+
+#[test]
+fn review_failed_lists_and_cross_profile_jobs_cannot_launch() {
+    if run_isolated() {
+        return;
+    }
+    let (mut app, _rx) = make_offline_app(Panel::Tasks);
+    seed_full_workspace(&mut app);
+    app.state.profile = Some("staging".into());
+    app.record_foreground_result(
+        &ForegroundRequest::RunTask {
+            name: "check".into(),
+            args: vec![],
+            force: false,
+        },
+        0,
+        1,
+        false,
+    );
+    app.record_foreground_result(
+        &ForegroundRequest::WatchTask {
+            name: "check".into(),
+        },
+        0,
+        1,
+        false,
+    );
+    app.state.profile = Some("prod".into());
+    app.handle_event(key(KeyCode::Char('5')));
+    for i in 0..2 {
+        app.state.list_states.jobs.select(Some(i));
+        app.handle_event(key(KeyCode::Char('r')));
+        assert!(
+            app.state
+                .active_toast()
+                .unwrap()
+                .message
+                .contains("Cannot replay")
+        );
+        assert!(matches!(app.state.overlay, Overlay::None));
+        assert_eq!(app.state.jobs.len(), 2);
+    }
+    app.state.profile = Some("staging".into());
+    for (domain, panel) in [
+        (Domain::Tasks, Panel::Tasks),
+        (Domain::Tools, Panel::Tools),
+        (Domain::Config, Panel::Config),
+    ] {
+        app.handle_event(key(KeyCode::Char(char::from(b'0' + panel.number()))));
+        assert!(app.state.current_list_len(panel) > 0);
+        app.state
+            .list_states
+            .get_mut(panel)
+            .select(Some(usize::from(panel == Panel::Tasks)));
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation: app.state.generation,
+            domain,
+            payload: MisePayload::Error {
+                message: "offline".into(),
+                target: None,
+            },
+            log_entry: None,
+        }));
+        assert_eq!(app.state.current_list_len(panel), 0);
+        assert_eq!(app.state.list_states.get(panel).selected(), None);
+        render_frame(&mut app, 140, 40);
+        let inner = app
+            .layout_map
+            .sidebar_panels
+            .iter()
+            .find(|(p, _, _)| *p == panel)
+            .unwrap()
+            .2;
+        for _ in 0..2 {
+            app.handle_event(click(inner.x, inner.y + 1));
+        }
+        assert!(
+            app.state.pending_foreground().is_none() && matches!(app.state.overlay, Overlay::None)
+        );
+    }
+    app.handle_event(key(KeyCode::Char('5')));
+    app.handle_event(key(KeyCode::Char('r')));
+    assert_eq!(app.state.jobs.len(), 2);
+    assert!(
+        app.state
+            .active_toast()
+            .unwrap()
+            .message
+            .contains("Task unavailable")
+    );
+}
+
+#[test]
+fn review_template_discovery_and_selection_by_name() {
+    if run_isolated() {
+        return;
+    }
+    let (mut app, _rx) = make_offline_app(Panel::Tasks);
+    seed_full_workspace(&mut app);
+    let generation = app.state.generation;
+    let rust = app.state.templates.remove(0);
+    let other = WorkspaceTemplate {
+        name: "other".into(),
+        ..rust.clone()
+    };
+    let update = |templates| {
+        AppEvent::MiseData(MiseDataEvent {
+            generation,
+            domain: Domain::Templates,
+            payload: MisePayload::Templates(templates),
+            log_entry: None,
+        })
+    };
+    app.state
+        .domain_states
+        .mark_loading(Domain::Templates, generation);
+    app.state.tasks = vec![MiseTask {
+        name: "new".into(),
+        global: true,
+        ..Default::default()
+    }];
+    app.state.collapsed_groups.clear();
+    app.state.rebuild_task_rows();
+    app.state.list_states.tasks.select(Some(1));
+    assert_eq!(app.state.selected_task().unwrap().name, "new");
+    app.state.last_task = Some("new".into());
+    for code in [
+        KeyCode::Enter,
+        KeyCode::Char('T'),
+        KeyCode::Char('f'),
+        KeyCode::Char('r'),
+    ] {
+        app.handle_event(key(code));
+        assert!(app.state.jobs.is_empty() && app.state.pending_foreground().is_none());
+    }
+    app.handle_event(update(vec![rust.clone()]));
+    app.handle_event(key(KeyCode::Char('f')));
+    send_str(&mut app, "demo");
+    app.handle_event(update(vec![other.clone(), rust.clone()]));
+    app.handle_event(key(KeyCode::Enter));
+    assert!(
+        matches!(&app.state.overlay,Overlay::Confirm{command_preview,..} if command_preview.ends_with("run --force new -- rust-cli demo"))
+    );
+    app.handle_event(update(vec![other.clone()]));
+    assert!(matches!(app.state.overlay, Overlay::None));
+    send_str(&mut app, "4gk");
+    app.handle_event(update(vec![rust.clone(), other]));
+    app.handle_event(key(KeyCode::Enter));
+    assert!(matches!(
+        app.state.overlay,
+        Overlay::TemplateScaffold {
+            selected_template: 1,
+            ..
+        }
+    ));
+    app.handle_event(key(KeyCode::Esc));
+    app.handle_event(update(vec![rust]));
+    assert!(matches!(app.state.overlay, Overlay::None));
+    app.handle_event(update(vec![]));
+    send_str(&mut app, "1T");
+    assert!(
+        matches!(app.state.pending_foreground(), Some(ForegroundRequest::RunTask {name,..}) if name == "new")
+    );
+}
+
+#[test]
+fn review_subview_routes_and_fullscreen_job_hints() {
+    if run_isolated() {
+        return;
+    }
+    let (mut app, _rx) = make_offline_app(Panel::Tasks);
+    seed_full_workspace(&mut app);
+    for route in 0..3 {
+        render_frame(&mut app, 140, 40);
+        let rect = app
+            .layout_map
+            .main_subtabs
+            .iter()
+            .find(|(i, _)| *i == 1)
+            .unwrap()
+            .1;
+        match route {
+            0 => send_str(&mut app, "]"),
+            1 => app.handle_event(click(rect.x, rect.y)),
+            _ => send_str(&mut app, ";s"),
+        }
+        assert_eq!(app.state.task_subview, TaskSubView::Output);
+        assert_eq!(
+            app.state.focus,
+            if route == 0 {
+                FocusArea::Sidebar
+            } else {
+                FocusArea::Main
+            }
+        );
+        app.handle_event(click(rect.x, rect.y));
+        assert_eq!(
+            app.state.stats.effective_store().global.ui_actions["ui:SwitchSubView"].count,
+            2 * route + 1
+        );
+        send_str(&mut app, "[");
+        assert_eq!(app.state.task_subview, TaskSubView::Spec);
+        assert_eq!(
+            app.state.stats.effective_store().global.ui_actions["ui:SwitchSubView"].count,
+            2 * route + 2
+        );
+    }
+    for name in ["check", "deploy"] {
+        app.record_foreground_result(
+            &ForegroundRequest::WatchTask { name: name.into() },
+            0,
+            1,
+            false,
+        );
+    }
+    app.state.screen_mode = ScreenMode::Full;
+    for (panel, focus) in [
+        (Panel::Tasks, FocusArea::Log),
+        (Panel::Jobs, FocusArea::Sidebar),
+    ] {
+        app.state.active_panel = panel;
+        app.state.focus = focus;
+        app.state.list_states.jobs.select(Some(0));
+        let expected = app.state.filtered_command_log()[1].job_id;
+        app.handle_event(key(KeyCode::Char(';')));
+        let frame = render_frame(&mut app, 140, 40);
+        let area = if focus == FocusArea::Log {
+            app.layout_map.log_inner
+        } else {
+            app.layout_map.sidebar_panels[0].2
+        };
+        assert_eq!(
+            frame
+                .lines()
+                .nth(usize::from(area.y) + 1)
+                .unwrap()
+                .chars()
+                .nth(usize::from(area.x)),
+            Some('h')
+        );
+        app.handle_event(key(KeyCode::Char('h')));
+        assert_eq!(app.state.focus, focus);
+        assert_eq!(app.state.active_panel, panel);
+        assert_eq!(app.state.list_states.jobs.selected(), Some(1));
+        assert_eq!(app.state.selected_job_id, expected);
+    }
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn review_stats_scroll_clamps_and_reset_failure_is_visible() {
+    if run_isolated() {
+        return;
+    }
+    let (mut app, _rx) = make_offline_app(Panel::Tasks);
+    seed_full_workspace(&mut app);
+    for i in 0..5 {
+        app.state.stats.record_task(&format!("example-{i}"));
+    }
+    send_str(&mut app, ":Usage Stats");
+    app.handle_event(key(KeyCode::Enter));
+    let first = render_frame(&mut app, 140, 16);
+    app.handle_event(key(KeyCode::PageDown));
+    let last = render_frame(&mut app, 140, 16);
+    assert_ne!(first, last);
+    app.handle_event(wheel_down(5, 5));
+    send_str(&mut app, "k");
+    assert_ne!(render_frame(&mut app, 140, 16), last);
+    app.handle_event(key(KeyCode::PageDown));
+    render_frame(&mut app, 140, 40);
+    assert!(matches!(
+        app.state.overlay,
+        Overlay::UsageStats { scroll: 0, .. }
+    ));
+    std::fs::create_dir("usage.json.lock").unwrap();
+    send_str(&mut app, "c");
+    assert!(render_frame(&mut app, 140, 40).contains("Reset stats failed"));
+    assert_eq!(app.state.stats.effective_store().global.tasks.len(), 5);
 }

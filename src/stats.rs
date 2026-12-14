@@ -507,9 +507,8 @@ pub fn extract_mise_feature(args: &[String]) -> Option<String> {
 pub fn format_cli_report(
     store: &UsageStore,
     project_filter: Option<&Path>,
-    top_n: usize,
+    limit: usize,
 ) -> String {
-    let limit = top_n.max(1);
     let mut out = String::new();
 
     if let Some(proj) = project_filter {

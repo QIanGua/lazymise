@@ -3,8 +3,8 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use crate::action::{
-    Action, ConfigSubView, Domain, FocusArea, LogPanelMode, Panel, TaskSubView, ToastLevel,
-    ToolSubView,
+    Action, ConfigSubView, Domain, EnvSubView, FocusArea, LogPanelMode, Panel, TaskSubView,
+    ToastLevel, ToolSubView,
 };
 use crate::app::keymap::context_menu_items;
 use crate::app::state::{
@@ -344,24 +344,32 @@ pub fn apply_action(
             }
             state.focus = FocusArea::Main;
         }
-        Action::NextSubView => {
-            match state.active_panel {
-                Panel::Tasks => state.task_subview = state.task_subview.next(),
-                Panel::Tools => state.tool_subview = state.tool_subview.next(),
-                Panel::Env => state.env_subview = state.env_subview.next(),
-                Panel::Config => state.config_subview = state.config_subview.next(),
-                Panel::Jobs => {}
+        Action::NextSubView | Action::PrevSubView | Action::SelectSubView(_) => {
+            fn switch<T: Copy + Eq>(view: &mut T, all: &[T], action: &Action) -> bool {
+                let Some(current) = all.iter().position(|v| v == view) else {
+                    return false;
+                };
+                let next = match action {
+                    Action::NextSubView => (current + 1) % all.len(),
+                    Action::PrevSubView => (current + all.len() - 1) % all.len(),
+                    Action::SelectSubView(index) if *index < all.len() => *index,
+                    _ => return false,
+                };
+                *view = all[next];
+                current != next
             }
-            state.detail_scroll.scroll_top();
-            ensure_active_data_loaded(state, loader);
-        }
-        Action::PrevSubView => {
-            match state.active_panel {
-                Panel::Tasks => state.task_subview = state.task_subview.prev(),
-                Panel::Tools => state.tool_subview = state.tool_subview.prev(),
-                Panel::Env => state.env_subview = state.env_subview.prev(),
-                Panel::Config => state.config_subview = state.config_subview.prev(),
-                Panel::Jobs => {}
+            let changed = match state.active_panel {
+                Panel::Tasks => switch(&mut state.task_subview, &TaskSubView::ALL, &action),
+                Panel::Tools => switch(&mut state.tool_subview, &ToolSubView::ALL, &action),
+                Panel::Env => switch(&mut state.env_subview, &EnvSubView::ALL, &action),
+                Panel::Config => switch(&mut state.config_subview, &ConfigSubView::ALL, &action),
+                Panel::Jobs => return,
+            };
+            if matches!(action, Action::SelectSubView(_)) {
+                state.focus = FocusArea::Main;
+            }
+            if changed {
+                state.stats.record_ui_action("ui:SwitchSubView");
             }
             state.detail_scroll.scroll_top();
             ensure_active_data_loaded(state, loader);
@@ -469,49 +477,24 @@ pub fn apply_action(
         }
         Action::RerunLastTask => {
             if let Some(name) = state.last_task.clone() {
-                rerun_task(state, runner, name);
+                rerun_task(state, loader, runner, name);
             } else {
                 state.push_toast(ToastLevel::Warning, "No previous task to re-run");
             }
         }
 
         // ---- Tasks panel ----
-        Action::TaskRunForeground | Action::TaskRunBackground | Action::TaskRunWithArgs => {
-            let background = action != Action::TaskRunForeground;
-            if let Some(task) = state.selected_task() {
-                if should_open_template_scaffold(state, task) {
-                    open_template_scaffold(state, None, background, false);
-                } else {
-                    let info = state
-                        .task_info_cache
-                        .get(&task.name)
-                        .unwrap_or(task)
-                        .clone();
-                    if action == Action::TaskRunWithArgs
-                        || info
-                            .usage_spec
-                            .as_ref()
-                            .is_some_and(|u| u.has_required_inputs())
-                    {
-                        open_task_args_form(state, &info, background, false, loader);
-                    } else {
-                        launch_task_execution(
-                            state,
-                            runner,
-                            info.name,
-                            Vec::new(),
-                            background,
-                            false,
-                        );
-                    }
-                }
-            } else if action != Action::TaskRunWithArgs {
-                toggle_current_task_group(state);
-            }
-        }
-        Action::TaskRunForce => {
+        Action::TaskRunForeground
+        | Action::TaskRunBackground
+        | Action::TaskRunWithArgs
+        | Action::TaskRunForce => {
             if let Some(task) = state.selected_task().cloned() {
-                launch_task_execution(state, runner, task.name, Vec::new(), true, true);
+                start_task(state, loader, runner, &task, action);
+            } else if matches!(
+                action,
+                Action::TaskRunForeground | Action::TaskRunBackground
+            ) {
+                toggle_current_task_group(state);
             }
         }
         Action::TaskWatch => {
@@ -1196,10 +1179,6 @@ pub fn apply_action(
                 state.push_toast(ToastLevel::Warning, "Cannot re-run this log entry");
                 return;
             };
-            if let Some(name) = record.task_name.clone() {
-                rerun_task(state, runner, name);
-                return;
-            }
             let args = split_shell_words(&entry.command).ok().and_then(|words| {
                 let (program, args) = words.split_first()?;
                 let args = match args {
@@ -1220,6 +1199,10 @@ pub fn apply_action(
                 );
                 return;
             };
+            if let Some(name) = record.task_name.clone() {
+                rerun_task(state, loader, runner, name);
+                return;
+            }
             let action = if args[0] == "set" {
                 let Some((target, key, value)) = (match args.as_slice() {
                     [_, file, target, assignment] if file == "--file" => {
@@ -1349,17 +1332,27 @@ pub fn execute_confirmed(state: &mut AppState, action: ConfirmAction, runner: &B
             template,
             name,
             background,
-        } => match validate_scaffold_project_name(&state.workdir, &name) {
-            Ok(_) => launch_task_execution(
-                state,
-                runner,
-                "new".into(),
-                vec![template, name],
-                background,
-                false,
-            ),
-            Err(reason) => state.push_toast(ToastLevel::Warning, reason),
-        },
+            force,
+        } => {
+            if !state.templates_ready() || !state.templates.iter().any(|t| t.name == template) {
+                state.push_toast(
+                    ToastLevel::Warning,
+                    "Template unavailable. Select a template again.",
+                );
+                return;
+            }
+            match validate_scaffold_project_name(&state.workdir, &name) {
+                Ok(_) => launch_task_execution(
+                    state,
+                    runner,
+                    "new".into(),
+                    vec![template, name],
+                    background,
+                    force,
+                ),
+                Err(reason) => state.push_toast(ToastLevel::Warning, reason),
+            }
+        }
     }
     state.dirty = true;
 }
@@ -1644,10 +1637,98 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent, loader: &MiseLo
             state.config_vm.deps = deps;
         }
         MisePayload::Templates(templates) => {
-            state.templates = templates;
+            let previous = std::mem::replace(&mut state.templates, templates);
+            let updated = matches!(state.overlay, Overlay::GenerateMenu { .. })
+                .then(|| state.build_generate_items());
+            let available = match (&mut state.overlay, updated) {
+                (Overlay::GenerateMenu { items, selected }, Some(updated)) => {
+                    let index = items
+                        .get(*selected)
+                        .and_then(|old| updated.iter().position(|item| item.kind == old.kind));
+                    if let Some(index) = index {
+                        *items = updated;
+                        *selected = index;
+                    }
+                    index.is_some()
+                }
+                (
+                    Overlay::TemplateScaffold {
+                        selected_template, ..
+                    },
+                    _,
+                ) => {
+                    let index = previous
+                        .get(*selected_template)
+                        .and_then(|old| state.templates.iter().position(|t| t.name == old.name));
+                    if let Some(index) = index {
+                        *selected_template = index;
+                    }
+                    index.is_some()
+                }
+                (
+                    Overlay::Confirm {
+                        action: ConfirmAction::ScaffoldTemplate { template, .. },
+                        ..
+                    },
+                    _,
+                ) => state.templates.iter().any(|t| &t.name == template),
+                _ => true,
+            };
+            if !available {
+                state.overlay = Overlay::None;
+                state.push_toast(
+                    ToastLevel::Warning,
+                    "Template unavailable. Select a template again.",
+                );
+            }
         }
         MisePayload::Error { message, target } => {
             let domain = ev.domain;
+            match domain {
+                Domain::Tasks => {
+                    state.tasks.clear();
+                    state.rebuild_task_rows();
+                    if matches!(
+                        state.overlay,
+                        Overlay::TaskArgsForm { .. }
+                            | Overlay::TemplateScaffold { .. }
+                            | Overlay::Confirm {
+                                action: ConfirmAction::ScaffoldTemplate { .. },
+                                ..
+                            }
+                    ) {
+                        state.overlay = Overlay::None;
+                    }
+                }
+                Domain::Tools => {
+                    state.tools_vm.raw_tools.clear();
+                    state.rebuild_tools();
+                }
+                Domain::Config => {
+                    state.config_vm.raw_files.clear();
+                    state.config_vm.trust_entries.clear();
+                    state.rebuild_config();
+                }
+                Domain::Env => {
+                    state.env_vm = Default::default();
+                    state.revealed_env_keys.clear();
+                    state.rebuild_env();
+                }
+                _ => {}
+            }
+            if let Overlay::Confirm {
+                action: ConfirmAction::MiseCommand { args, .. },
+                ..
+            } = &state.overlay
+                && matches!(
+                    (domain, args.first().map(String::as_str)),
+                    (Domain::Tools, Some("upgrade" | "uninstall" | "unuse"))
+                        | (Domain::Config, Some("trust"))
+                        | (Domain::Env, Some("unset"))
+                )
+            {
+                state.overlay = Overlay::None;
+            }
             // Silently ignore optional experimental probes if unsupported
             if !matches!(domain, Domain::Daemons | Domain::Deps) {
                 let subject =
@@ -1847,15 +1928,15 @@ fn record_action_usage(state: &mut AppState, action: &Action) {
         | Action::Quit
         | Action::ForceQuit
         | Action::ClearFilter
+        | Action::NextSubView
+        | Action::PrevSubView
+        | Action::SelectSubView(_)
         | Action::OpenUsageStats => {}
 
         Action::FocusPanel(p) => {
             state
                 .stats
                 .record_ui_action(&format!("panel:{}", p.short_title()));
-        }
-        Action::NextSubView | Action::PrevSubView => {
-            state.stats.record_ui_action("ui:SwitchSubView");
         }
         Action::ZoomIn | Action::ZoomOut => state.stats.record_ui_action("ui:Zoom"),
         Action::ToggleLogPanel => state.stats.record_ui_action("ui:LogDrawer"),
@@ -2076,7 +2157,7 @@ fn toggle_current_task_group(state: &mut AppState) {
 pub fn should_open_template_scaffold(state: &AppState, task: &MiseTask) -> bool {
     task.global
         && task.name == "new"
-        && !state.templates.is_empty()
+        && (!state.templates_ready() || !state.templates.is_empty())
         && task
             .usage_spec
             .as_ref()
@@ -2092,17 +2173,33 @@ pub fn open_template_scaffold(
     state: &mut AppState,
     initial_template: Option<&str>,
     background: bool,
-    return_to_generate: bool,
+    force: bool,
 ) {
-    let selected_template = initial_template
-        .and_then(|name| state.templates.iter().position(|t| t.name == name))
-        .unwrap_or(0);
+    if !state.templates_ready() {
+        state.push_toast(
+            ToastLevel::Warning,
+            "Templates not ready. Try again after loading.",
+        );
+        return;
+    }
+    let Some(selected_template) = state
+        .templates
+        .iter()
+        .position(|t| initial_template.is_none_or(|name| t.name == name))
+    else {
+        state.push_toast(
+            ToastLevel::Warning,
+            "Template unavailable. Select a template again.",
+        );
+        return;
+    };
     state.overlay = Overlay::TemplateScaffold {
         selected_template,
         project_name: TextInput::default(),
         validation: validate_scaffold_project_name(&state.workdir, ""),
         background,
-        return_to_generate,
+        force,
+        return_to_generate: initial_template.is_some(),
     };
 }
 
@@ -2425,14 +2522,45 @@ fn open_url(url: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn rerun_task(state: &mut AppState, runner: &BackgroundRunner, name: String) {
-    let Some(task) = state.tasks.iter().find(|t| t.name == name) else {
+fn rerun_task(state: &mut AppState, loader: &MiseLoader, runner: &BackgroundRunner, name: String) {
+    let Some(task) = state.tasks.iter().find(|t| t.name == name).cloned() else {
         state.push_toast(ToastLevel::Warning, "Task unavailable in this profile");
         return;
     };
-    if should_open_template_scaffold(state, task) {
-        open_template_scaffold(state, None, true, false);
+    start_task(state, loader, runner, &task, Action::TaskRunBackground);
+}
+
+fn start_task(
+    state: &mut AppState,
+    loader: &MiseLoader,
+    runner: &BackgroundRunner,
+    task: &MiseTask,
+    action: Action,
+) {
+    let background = action != Action::TaskRunForeground;
+    let force = action == Action::TaskRunForce;
+    let cached = state.task_info_cache.get(&task.name);
+    let info = cached.unwrap_or(task);
+    let unresolved = cached.is_none() && task.usage_spec.is_none() && !task.usage.trim().is_empty();
+    if !unresolved && should_open_template_scaffold(state, task) {
+        open_template_scaffold(state, None, background, force);
+    } else if unresolved
+        || action == Action::TaskRunWithArgs
+        || info
+            .usage_spec
+            .as_ref()
+            .is_some_and(|u| u.has_required_inputs())
+    {
+        let info = info.clone();
+        open_task_args_form(state, &info, background, force, loader);
     } else {
-        launch_task_execution(state, runner, name, Vec::new(), true, false);
+        launch_task_execution(
+            state,
+            runner,
+            task.name.clone(),
+            Vec::new(),
+            background,
+            force,
+        );
     }
 }

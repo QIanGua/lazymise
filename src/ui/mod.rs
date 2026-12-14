@@ -22,7 +22,6 @@ use crate::ui::widgets::{
 };
 
 /// Primary pure-rendering entrypoint for lazymise 2.0.
-/// Mutates ONLY `state.list_states`, `state.detail_scroll` viewport bounds, and `layout_map`.
 /// Strictly zero disk I/O and zero subprocess calls.
 pub fn render(frame: &mut Frame, state: &mut AppState, layout_map: &mut LayoutMap) {
     let area = frame.area();
@@ -103,6 +102,9 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout_map: &mut LayoutMa
     }
 
     overlay::render(frame, state, layout_map);
+    if let Overlay::UsageStats { scroll, .. } = &mut state.overlay {
+        *scroll = (*scroll).min(layout_map.usage_max_scroll);
+    }
 }
 
 fn render_single_sidebar_panel(
@@ -392,11 +394,19 @@ fn render_footer(frame: &mut Frame, state: &AppState, area: Rect) {
     let mut used = 0usize;
     let max_w = area.width as usize;
 
-    // On very short terminals (< 12 rows), show active toast inline in footer instead of floating card.
-    if frame.area().height < 12
+    let modal_feedback = matches!(
+        state.overlay,
+        Overlay::UsageStats { .. } | Overlay::EnvSetForm { .. } | Overlay::TemplateScaffold { .. }
+    );
+    if (frame.area().height < 12 || modal_feedback)
         && let Some(toast) = state.active_toast()
     {
-        let msg = truncate_display(&toast.message, (max_w / 2).max(12));
+        let budget = if modal_feedback {
+            max_w.saturating_sub(4)
+        } else {
+            (max_w / 2).max(12)
+        };
+        let msg = truncate_display(&toast.message, budget);
         let token = format!(" {msg} │ ");
         used += UnicodeWidthStr::width(token.as_str());
         spans.push(Span::styled(format!(" {msg} "), theme::toast(toast.level)));
@@ -993,6 +1003,7 @@ mod tests {
                 project_name: TextInput::new("my-app"),
                 validation: Ok(PathBuf::from("/tmp/demo/my-app")),
                 background: true,
+                force: false,
                 return_to_generate: false,
             },
             Overlay::JumpHints { prefix: None },
