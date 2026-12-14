@@ -61,6 +61,12 @@ fn run_isolated() -> bool {
         &script,
         r#"#!/bin/sh
 case " $* " in
+    *" run long "*|*" run build "*|*" install "*) echo "ready $*"; PATH=/bin:/usr/bin; exec sleep 10 ;;
+    *" audit --json "*) echo audit >> audits; exit 7 ;;
+    *" -E partial vars --json "*|*" -E partial trust --show "*) exit 7 ;;
+    *" -E partial config ls "*) printf '[]\n' ;;
+    *" -E partial env --paths "*) exit 0 ;;
+    *" -E partial env "*) printf '{}\n' ;;
     *" run "*) { pwd -P; printf '%s\n' "$@"; } >> calls ;;
     *" -E empty "*"env --redacted"*) printf '{}\n' ;;
     *" -E empty "*) printf '[]\n' ;;
@@ -233,6 +239,7 @@ fn seed_full_workspace(app: &mut App) {
                         short: vec!["n".into()],
                         required: false,
                         arg: None,
+                        negate: None,
                         default: None,
                     }],
                     help: None,
@@ -841,7 +848,18 @@ fn e2e_overlays_help_context_palette_registry_args_env_and_generate() {
         if command_preview == &expected && detail.contains(app.state.workdir.join("my-app").to_str().unwrap()))
     );
     assert!(app.state.dirty);
+    assert!(render_frame(&mut app, 40, 10).contains("Enlarge terminal"));
+    for code in [KeyCode::Enter, KeyCode::Char('y')] {
+        app.handle_event(key(code));
+        assert!(matches!(app.state.overlay, Overlay::Confirm { .. }));
+    }
     assert!(render_frame(&mut app, 320, 40).contains("Exact command to execute"));
+    let (outputs, events) = mpsc::channel();
+    for _ in 0..32 {
+        outputs.send(AppEvent::Tick).unwrap();
+    }
+    app.handle_batch(AppEvent::Tick, &events);
+    assert!(events.try_recv().is_err());
     assert!(!std::path::Path::new("calls").exists());
     assert!(
         app.state
@@ -913,6 +931,7 @@ fn e2e_streamlined_modals_template_scaffold_args_env_profile_registry_and_filter
                     short: vec![],
                     required: false,
                     arg: None,
+                    negate: None,
                     default: None,
                 }],
                 help: None,
@@ -1075,8 +1094,14 @@ fn e2e_streamlined_modals_template_scaffold_args_env_profile_registry_and_filter
     send_str(&mut app, "pr");
     let pf_frame = render_frame(&mut app, 120, 32);
     assert!(pf_frame.contains("prod"));
+    assert!(!pf_frame.contains("mise.prod.toml"));
     app.handle_event(key(KeyCode::Enter));
     assert_eq!(app.state.profile.as_deref(), Some("prod"));
+    assert!(app.state.task_rows.is_empty());
+    assert!(app.state.tools_vm.rows.is_empty());
+    assert!(app.state.config_vm.rows.is_empty());
+    assert!(app.state.config_vm.trust_entries.is_empty());
+    seed_full_workspace(&mut app);
 
     // 5. RegistryPicker: Esc from PickScope goes back to PickVersion (not SearchTool)
     app.state.overlay = Overlay::RegistryPicker {
@@ -1520,7 +1545,7 @@ fn e2e_verifier_regressions_palette_jump_secret_guard_daemon_and_mouse_offset() 
         matches!(&app.state.overlay, Overlay::Confirm { command_preview, .. }
         if command_preview.contains("--file mise.local.toml") && !command_preview.contains("private-content"))
     );
-    app.handle_event(update.clone());
+    app.handle_event(update);
     assert!(matches!(
         app.state.overlay,
         Overlay::EnvSetForm {
@@ -1530,7 +1555,18 @@ fn e2e_verifier_regressions_palette_jump_secret_guard_daemon_and_mouse_offset() 
     ));
     app.handle_event(ctrl('t'));
     app.handle_event(key(KeyCode::Enter));
-    app.handle_event(update);
+    app.handle_event(AppEvent::MiseData(MiseDataEvent {
+        generation,
+        domain: Domain::Env,
+        payload: MisePayload::Env {
+            extended: app.state.env_vm.raw_extended.clone(),
+            redacted_keys: BTreeSet::from(["API_TOKEN".into()]),
+            paths: vec![],
+            vars: Default::default(),
+        },
+        log_entry: None,
+    }));
+    assert!(!render_frame(&mut app, 140, 40).contains("private-content"));
     assert!(matches!(
         app.state.overlay,
         Overlay::EnvSetForm {
@@ -1542,6 +1578,7 @@ fn e2e_verifier_regressions_palette_jump_secret_guard_daemon_and_mouse_offset() 
     assert!(
         matches!(&app.state.overlay, Overlay::Confirm {title,command_preview,..} if title.contains("mise.toml") && command_preview.contains("--file mise.toml") && !command_preview.contains("private-content"))
     );
+    assert!(render_frame(&mut app, 140, 40).contains("CUSTOM_VALUE=••••••••"));
     app.handle_event(key(KeyCode::Char('y')));
     assert_eq!(
         app.state.filtered_command_log()[0].command,
@@ -1690,6 +1727,42 @@ fn review_stats_cli_project_scope_and_global_reset() {
         assert!(String::from_utf8_lossy(&failed.stderr).contains("project path is not UTF-8"));
         assert_eq!(fs::read(&path).unwrap(), original);
     }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::{ffi::OsStrExt, process::CommandExt};
+        for option in ["--json", "--reset"] {
+            let removed = root.join("removed");
+            let private = root.join("detached.json");
+            fs::write(&private, &original).unwrap();
+            fs::create_dir(&removed).unwrap();
+            let name = std::ffi::CString::new(removed.as_os_str().as_bytes()).unwrap();
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_lazymise"));
+            cmd.current_dir(removed)
+                .env_clear()
+                .env("LAZYMISE_STATS_PATH", &private)
+                .args(["stats", option]);
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::rmdir(name.as_ptr()) == 0 {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::last_os_error())
+                    }
+                });
+            }
+            let output = cmd.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            if option == "--json" {
+                let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(report["global"]["tasks"]["shared"]["count"], 2);
+            } else {
+                assert_eq!(
+                    UsageStore::load_from(&private).unwrap(),
+                    UsageStore::default()
+                );
+            }
+        }
+    }
     let output = run(&["-C", "repo", "stats", "--cwd", "--json"]);
     assert!(output.status.success());
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -1824,4 +1897,217 @@ fn review_refresh_query_counts_and_editor_log() {
     assert!(app.state.task_history_cache.is_empty());
     assert!(app.state.is_domain_loading(Domain::Daemons));
     assert!(app.state.is_domain_loading(Domain::Deps));
+}
+
+fn await_job(app: &mut App, rx: &mpsc::Receiver<AppEvent>, id: JobId, ready: Option<&str>) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let event = rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap();
+        if !matches!(event, AppEvent::Runner(_)) {
+            continue;
+        }
+        app.handle_event(event);
+        let job = &app.state.jobs[&id];
+        if let Some(cmd) = ready {
+            assert!(job.status.is_running());
+            if job.pid.is_some()
+                && job
+                    .lines
+                    .iter()
+                    .any(|l| l.text.starts_with("ready ") && l.text.ends_with(cmd))
+            {
+                return;
+            }
+        } else if !job.status.is_running() {
+            assert!(matches!(job.status, JobStatus::Killed { .. }));
+            assert!(!app.runner.is_running(id));
+            return;
+        }
+    }
+}
+
+#[test]
+fn enter_runs_tasks_and_confirmed_commands_in_background_without_leaving_tui() {
+    if run_isolated() {
+        return;
+    }
+    let (mut app, rx) = make_offline_app(Panel::Tasks);
+    app.handle_event(AppEvent::MiseData(MiseDataEvent {
+        generation: app.state.generation,
+        domain: Domain::Tasks,
+        payload: MisePayload::Tasks(vec![MiseTask {
+            name: "build".into(),
+            ..Default::default()
+        }]),
+        log_entry: None,
+    }));
+
+    // Select "build" (row 1 after group header) and press Enter -> background job, no pending_fg
+    app.state.list_states.tasks.select(Some(1));
+    app.handle_event(key(KeyCode::Enter));
+    assert!(app.state.pending_foreground().is_none());
+    let id = app.state.selected_job_id.unwrap();
+    await_job(&mut app, &rx, id, Some("run build"));
+    assert_eq!(app.state.running_jobs_count(), 1);
+    assert_eq!(app.state.task_subview, TaskSubView::Output);
+    app.runner.kill_all();
+    await_job(&mut app, &rx, id, None);
+
+    // Explicit `T` still allows interactive foreground TTY handoff
+    app.handle_event(key(KeyCode::Char('T')));
+    assert!(matches!(
+        app.state.pending_foreground(),
+        Some(ForegroundRequest::RunTask { name, .. }) if name == "build"
+    ));
+    app.state.take_foreground_request();
+
+    // Confirming `mise install` on Tools panel runs in background (no pending_fg)
+    app.handle_event(key(KeyCode::Char('2')));
+    app.handle_event(key(KeyCode::Char('i')));
+    assert!(matches!(app.state.overlay, Overlay::Confirm { .. }));
+    assert!(render_frame(&mut app, 140, 40).contains("mise install"));
+    app.handle_event(key(KeyCode::Enter));
+    assert!(app.state.pending_foreground().is_none());
+    let id = app.state.selected_job_id.unwrap();
+    await_job(&mut app, &rx, id, Some("install"));
+    assert_eq!(app.state.jobs[&id].label, "mise install");
+    app.runner.kill_all();
+    await_job(&mut app, &rx, id, None);
+    app.handle_event(key(KeyCode::Char('5')));
+    app.state.list_states.jobs.select(Some(0));
+    app.handle_event(key(KeyCode::Char('r')));
+    assert!(
+        matches!(&app.state.overlay,Overlay::Confirm{command_preview,..} if command_preview=="mise install")
+    );
+    assert_eq!(app.state.running_jobs_count(), 0);
+}
+
+#[test]
+fn running_task_in_tasks_panel_exposes_kill_in_footer_and_kills_with_k() {
+    if run_isolated() {
+        return;
+    }
+    let (mut app, rx) = make_offline_app(Panel::Tasks);
+    app.handle_event(AppEvent::MiseData(MiseDataEvent {
+        generation: app.state.generation,
+        domain: Domain::Tasks,
+        payload: MisePayload::Tasks(vec![MiseTask {
+            name: "long".into(),
+            ..Default::default()
+        }]),
+        log_entry: None,
+    }));
+
+    app.state.list_states.tasks.select(Some(1));
+    app.handle_event(key(KeyCode::Enter));
+    let id = app.state.selected_job_id.unwrap();
+    await_job(&mut app, &rx, id, Some("run long"));
+    assert_eq!(app.state.running_jobs_count(), 1);
+
+    // Footer immediately prioritizes `K:kill` while the selected task is running
+    let hints = lazymise::app::keymap::footer_hints_for_state(&app.state);
+    assert_eq!(hints.first(), Some(&("K", "kill")));
+
+    // Pressing `K` directly from Tasks panel kills the running task without switching to panel 5
+    app.handle_event(key(KeyCode::Char('K')));
+    assert!(
+        app.state
+            .active_toast()
+            .is_some_and(|t| { t.message.contains("Sent SIGTERM") })
+    );
+    assert_eq!(
+        app.state.selected_task_job().map(|j| &j.status),
+        Some(&JobStatus::Terminating)
+    );
+    await_job(&mut app, &rx, id, None);
+}
+
+#[test]
+fn review_sensitive_value_survives_key_edits_and_replay() {
+    if run_isolated() {
+        return;
+    }
+    let (mut app, _rx) = make_offline_app(Panel::Env);
+    seed_full_workspace(&mut app);
+    app.handle_event(key(KeyCode::Char('a')));
+    send_str(&mut app, "API_TOKEN");
+    app.handle_event(key(KeyCode::Tab));
+    send_str(&mut app, "private-fixture");
+    app.handle_event(key(KeyCode::Up));
+    app.handle_event(ctrl('u'));
+    assert!(!render_frame(&mut app, 140, 40).contains("private-fixture"));
+    send_str(&mut app, "COLOR");
+    app.handle_event(key(KeyCode::Enter));
+    let confirm = render_frame(&mut app, 140, 40);
+    assert!(confirm.contains("COLOR=••••••••") && confirm.contains("mise.local.toml"));
+    assert!(!confirm.contains("private-fixture"));
+    app.handle_event(key(KeyCode::Enter));
+    assert_eq!(app.state.jobs.len(), 1);
+    app.handle_event(key(KeyCode::Char('5')));
+    app.state.list_states.jobs.select(Some(0));
+    assert!(
+        app.state.filtered_command_log()[0]
+            .command
+            .contains("COLOR=••••••••")
+    );
+    app.handle_event(key(KeyCode::Char('r')));
+    assert!(matches!(app.state.overlay, Overlay::None));
+    assert_eq!(app.state.jobs.len(), 1);
+    assert!(
+        app.state
+            .active_toast()
+            .unwrap()
+            .message
+            .contains("Re-enter")
+    );
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn review_failed_subqueries_and_explicit_audit() {
+    use lazymise::app::reducer;
+    if run_isolated() {
+        return;
+    }
+    let (mut app, rx) = make_offline_app(Panel::Tools);
+    app.state.tool_subview = ToolSubView::Audit;
+    app.state.profile = Some("partial".into());
+    reducer::trigger_hot_reload(&mut app.state, &app.loader, true);
+    let mut failures = 0;
+    while app.state.domain_states.any_loading() {
+        let ev = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        if let AppEvent::MiseData(data) = &ev
+            && data.generation == app.state.generation
+            && matches!(data.domain, Domain::Env | Domain::Config)
+        {
+            let log = data.log_entry.as_ref().unwrap();
+            let suffix = if data.domain == Domain::Env {
+                "vars --json"
+            } else {
+                "trust --show"
+            };
+            assert!(log.command.ends_with(suffix), "{log:?}");
+            assert!(matches!(log.status, JobStatus::Failed { .. }));
+            failures += 1;
+        }
+        app.handle_event(ev);
+    }
+    assert_eq!(failures, 2);
+    app.state.toasts.clear();
+    assert!(render_frame(&mut app, 160, 40).contains("Security Audit Not Run Yet"));
+    assert!(!std::path::Path::new("audits").exists());
+    app.handle_event(key(KeyCode::Char('A')));
+    while app.state.is_domain_loading(Domain::Audit) {
+        app.handle_event(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+    }
+    assert_eq!(std::fs::read_to_string("audits").unwrap(), "audit\n");
+    app.handle_event(key(KeyCode::Char('a')));
+    while app.state.is_domain_loading(Domain::Registry) {
+        app.handle_event(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+    }
+    let registry = render_frame(&mut app, 160, 40);
+    assert!(registry.contains("Registry failed"));
+    assert!(!registry.contains("No registry tools matched"));
 }

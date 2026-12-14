@@ -100,6 +100,7 @@ pub struct UsageFlag {
     pub help: Option<String>,
     pub required: bool,
     pub arg: Option<Box<UsageArg>>,
+    pub negate: Option<String>,
     #[serde(default, deserialize_with = "deserialize_opt_string")]
     pub default: Option<String>,
 }

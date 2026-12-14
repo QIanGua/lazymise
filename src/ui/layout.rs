@@ -39,6 +39,7 @@ pub struct LayoutMap {
     pub log_inner: Rect,
     pub footer: Rect,
     pub overlay_area: Option<Rect>,
+    pub confirmation_visible: bool,
     pub is_narrow: bool,
 }
 
@@ -55,6 +56,7 @@ impl LayoutMap {
         self.log_inner = Rect::default();
         self.footer = Rect::default();
         self.overlay_area = None;
+        self.confirmation_visible = false;
         self.is_narrow = false;
     }
 

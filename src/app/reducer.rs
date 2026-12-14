@@ -78,10 +78,13 @@ pub fn trigger_hot_reload(state: &mut AppState, loader: &MiseLoader, warmup_tier
         request_query(state, loader, Domain::Doctor);
     }
 
-    if state.active_panel == Panel::Tools && state.tool_subview == ToolSubView::Audit {
-        request_query(state, loader, Domain::Audit);
-    }
     ensure_active_data_loaded(state, loader);
+    if let Overlay::RegistryPicker {
+        step: RegistryStep::PickVersion { selected, .. } | RegistryStep::SearchTool { selected, .. },
+    } = &mut state.overlay
+    {
+        *selected = 0;
+    }
     match &mut state.overlay {
         Overlay::RegistryPicker {
             step:
@@ -466,7 +469,7 @@ pub fn apply_action(
         }
         Action::RerunLastTask => {
             if let Some(name) = state.last_task.clone() {
-                launch_task_execution(state, runner, name, Vec::new(), true, false);
+                rerun_task(state, runner, name);
             } else {
                 state.push_toast(ToastLevel::Warning, "No previous task to re-run");
             }
@@ -526,6 +529,7 @@ pub fn apply_action(
                         vec!["watch".into(), "-t".into(), task.name.clone()],
                         format!("watch:{}", task.name),
                         Some(task.name.clone()),
+                        false,
                     );
                     state.latest_task_job.insert(task.name.clone(), job_id);
                     state.task_subview = TaskSubView::Output;
@@ -569,6 +573,7 @@ pub fn apply_action(
                 vec!["tasks".into(), "validate".into()],
                 "tasks:validate".into(),
                 None,
+                false,
             );
             state.push_toast(ToastLevel::Info, "Running `mise tasks validate`...");
         }
@@ -866,6 +871,7 @@ pub fn apply_action(
                     key: TextInput::default(),
                 },
                 value: TextInput::default(),
+                sensitive_value: false,
                 target_files,
                 target_idx,
                 target_policy: TargetFilePolicy::AutoRouted,
@@ -891,6 +897,7 @@ pub fn apply_action(
                 };
                 state.overlay = Overlay::EnvSetForm {
                     mode: EnvFormMode::Edit { fixed_key: row.key },
+                    sensitive_value: row.sensitive && !initial_val.value.is_empty(),
                     value: initial_val,
                     target_files,
                     target_idx,
@@ -904,6 +911,7 @@ pub fn apply_action(
                         key: TextInput::default(),
                     },
                     value: TextInput::default(),
+                    sensitive_value: false,
                     target_files,
                     target_idx,
                     target_policy: TargetFilePolicy::AutoRouted,
@@ -1052,6 +1060,7 @@ pub fn apply_action(
                 vec!["doctor".into(), "project".into()],
                 "doctor:project".into(),
                 None,
+                false,
             );
             state.push_toast(ToastLevel::Info, "Running `mise doctor project`...");
         }
@@ -1179,22 +1188,81 @@ pub fn apply_action(
             let Some(entry) = state.selected_command_log_entry().cloned() else {
                 return;
             };
-            if let Some(job_id) = entry.job_id
-                && let Some(rec) = state.jobs.get(&job_id)
-                && let Some(task_name) = rec.task_name.clone()
-            {
-                launch_task_execution(state, runner, task_name, Vec::new(), true, false);
+            let Some(record) = entry
+                .job_id
+                .and_then(|id| state.jobs.get(&id))
+                .filter(|record| record.command_display == entry.command)
+            else {
+                state.push_toast(ToastLevel::Warning, "Cannot re-run this log entry");
+                return;
+            };
+            if let Some(name) = record.task_name.clone() {
+                rerun_task(state, runner, name);
                 return;
             }
-            if let Ok(words) = split_shell_words(&entry.command)
-                && words.first().map(String::as_str) == Some("mise")
-                && words.len() > 1
-            {
-                let cleaned = strip_leading_dir_and_env(&words[1..]);
-                spawn_user_mise_job(state, runner, cleaned, "rerun".into(), None);
+            let args = split_shell_words(&entry.command).ok().and_then(|words| {
+                let (program, args) = words.split_first()?;
+                let args = match args {
+                    [flag, _, rest @ ..] if flag == "-E" => rest,
+                    _ => args,
+                };
+                (program == "mise"
+                    && !args.is_empty()
+                    && !record.label.starts_with("edit:")
+                    && !entry.command.contains("••••")
+                    && state.format_mise_command(args) == entry.command)
+                    .then(|| args.to_vec())
+            });
+            let Some(args) = args else {
+                state.push_toast(
+                    ToastLevel::Warning,
+                    "Cannot replay this command safely. Re-enter the command and any secret value.",
+                );
+                return;
+            };
+            let action = if args[0] == "set" {
+                let Some((target, key, value)) = (match args.as_slice() {
+                    [_, file, target, assignment] if file == "--file" => {
+                        assignment.split_once('=').map(|(k, v)| (target, k, v))
+                    }
+                    _ => None,
+                }) else {
+                    state.push_toast(ToastLevel::Warning, "Re-enter the environment variable");
+                    return;
+                };
+                if !state.env_ready() || state.env_vm.is_sensitive(key) {
+                    state.push_toast(ToastLevel::Warning, "Re-enter the environment value in Env");
+                    return;
+                }
+                ConfirmAction::SetEnv(Box::new(Overlay::EnvSetForm {
+                    mode: EnvFormMode::Edit {
+                        fixed_key: key.into(),
+                    },
+                    value: TextInput::new(value),
+                    sensitive_value: false,
+                    target_files: vec![target.clone()],
+                    target_idx: Some(0),
+                    target_policy: TargetFilePolicy::UserPinned,
+                    focus: EnvFormFocus::Value,
+                }))
             } else {
-                state.push_toast(ToastLevel::Warning, "Cannot re-run this log entry");
-            }
+                ConfirmAction::MiseCommand {
+                    args,
+                    foreground: false,
+                    reload_after: true,
+                    label: record.label.clone(),
+                }
+            };
+            state.overlay = Overlay::Confirm {
+                title: "Re-run command".into(),
+                detail: format!(
+                    "Repeat {} from {} with the scope shown below.",
+                    record.label,
+                    state.workdir.display()
+                ),
+                command_preview: entry.command,
+                action,
+            };
         }
         Action::JobCopyCommand => {
             if let Some(entry) = state.selected_command_log_entry() {
@@ -1236,6 +1304,7 @@ pub fn execute_confirmed(state: &mut AppState, action: ConfirmAction, runner: &B
             if let Overlay::EnvSetForm {
                 mode,
                 value,
+                sensitive_value,
                 target_files,
                 target_idx: Some(i),
                 ..
@@ -1243,7 +1312,7 @@ pub fn execute_confirmed(state: &mut AppState, action: ConfirmAction, runner: &B
             {
                 let args = mode.set_args(&target_files[i], &value.value);
                 let label = format!("set:{}", mode.key_str().trim());
-                spawn_user_mise_job(state, runner, args, label.clone(), None);
+                spawn_user_mise_job(state, runner, args, label.clone(), None, sensitive_value);
                 state.push_toast(
                     ToastLevel::Info,
                     format!("Running {label} in background..."),
@@ -1269,7 +1338,7 @@ pub fn execute_confirmed(state: &mut AppState, action: ConfirmAction, runner: &B
                     label,
                 });
             } else {
-                spawn_user_mise_job(state, runner, args, label.clone(), None);
+                spawn_user_mise_job(state, runner, args, label.clone(), None, false);
                 state.push_toast(
                     ToastLevel::Info,
                     format!("Running `{label}` in background..."),
@@ -1418,27 +1487,45 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent, loader: &MiseLo
             }
         }
         MisePayload::TaskInfo { task_name, task } => {
-            // If TaskArgsForm is currently open for this task with empty fields, hydrate usage_spec fields
-            // without hijacking focus if the user has already started typing in `extra_args`.
             if let Overlay::TaskArgsForm {
-                task_name: ref open_task,
-                ref mut fields,
-                ref extra_args,
-                ref mut focus,
+                task_name: open_task,
+                fields,
+                extra_args,
+                focus,
                 ..
-            } = state.overlay
+            } = &mut state.overlay
                 && open_task == &task_name
-                && fields.is_empty()
-                && let Some(spec) = &task.usage_spec
             {
-                let hydrated = build_arg_fields(spec);
-                if !hydrated.is_empty()
-                    && extra_args.value.is_empty()
-                    && *focus == ArgsFocus::ExtraArgs
-                {
-                    *focus = ArgsFocus::Field(0);
+                let mut next = task
+                    .usage_spec
+                    .as_ref()
+                    .map(build_arg_fields)
+                    .unwrap_or_default();
+                let mut active = None;
+                for (index, field) in next.iter_mut().enumerate() {
+                    if let Some((i, old)) = fields
+                        .iter()
+                        .enumerate()
+                        .find(|(_, old)| old.name == field.name && old.flag == field.flag)
+                    {
+                        field.preserve_input(old);
+                        if *focus == ArgsFocus::Field(i) {
+                            active = Some(index);
+                        }
+                    }
                 }
-                *fields = hydrated;
+                if matches!(focus, ArgsFocus::Field(_))
+                    || (fields.is_empty()
+                        && extra_args.value.is_empty()
+                        && *focus == ArgsFocus::ExtraArgs)
+                {
+                    *focus = if next.is_empty() {
+                        ArgsFocus::ExtraArgs
+                    } else {
+                        ArgsFocus::Field(active.unwrap_or(0))
+                    };
+                }
+                *fields = next;
             }
             state.task_info_cache.insert(task_name, *task);
         }
@@ -1522,15 +1609,7 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent, loader: &MiseLo
         } => {
             state.env_vm.raw_extended = extended;
             state.env_vm.redacted_keys = redacted_keys;
-            if let Overlay::EnvSetForm {
-                mode: EnvFormMode::Create { key },
-                target_policy: TargetFilePolicy::AutoRouted,
-                target_idx,
-                ..
-            } = &mut state.overlay
-            {
-                *target_idx = Some(usize::from(state.env_vm.is_sensitive(key.value.trim())));
-            }
+            state.update_env_form();
             state.env_vm.paths = paths;
             state.env_vm.vars = vars;
             state.rebuild_env();
@@ -2083,7 +2162,14 @@ fn open_task_args_form(
         .map(build_arg_fields)
         .unwrap_or_default();
 
-    if fields.is_empty() && !state.task_info_cache.contains_key(&task.name) {
+    if (fields.is_empty()
+        || state
+            .domain_states
+            .get_target(Domain::TaskInfo, Some(&task.name))
+            .error()
+            .is_some())
+        && !state.task_info_cache.contains_key(&task.name)
+    {
         request_target(state, loader, Domain::TaskInfo, &task.name);
     }
 
@@ -2142,6 +2228,7 @@ fn build_arg_fields(spec: &crate::mise::schema::TaskUsageSpec) -> Vec<ArgField> 
             help: arg.help.clone().unwrap_or_else(|| arg.usage.clone()),
             required: arg.required,
             kind,
+            edited: false,
             input,
         });
     }
@@ -2158,7 +2245,20 @@ fn build_arg_fields(spec: &crate::mise::schema::TaskUsageSpec) -> Vec<ArgField> 
                     .default
                     .as_deref()
                     .is_some_and(|d| d.eq_ignore_ascii_case("true") || d == "1");
-                (ArgFieldKind::Bool { enabled }, TextInput::default())
+                let negate = flag.negate.clone().filter(|v| {
+                    v.starts_with('-')
+                        && !v.trim_start_matches('-').is_empty()
+                        && *v != flag_tok
+                        && !v.chars().any(char::is_whitespace)
+                });
+                (
+                    ArgFieldKind::Bool {
+                        enabled,
+                        default_on: enabled,
+                        negate,
+                    },
+                    TextInput::default(),
+                )
             }
             Some(arg) if !arg.choices.is_empty() => {
                 let default_val = flag.default.as_deref().or(arg.default.as_deref());
@@ -2188,6 +2288,7 @@ fn build_arg_fields(spec: &crate::mise::schema::TaskUsageSpec) -> Vec<ArgField> 
             help: flag.help.clone().unwrap_or_else(|| flag.usage.clone()),
             required: flag.required,
             kind,
+            edited: false,
             input,
         });
     }
@@ -2251,12 +2352,13 @@ fn spawn_user_mise_job(
     args: Vec<String>,
     label: String,
     task_name: Option<String>,
+    sensitive_value: bool,
 ) -> JobId {
     state.stats.record_mise_args(&args);
     if let Some(ref t) = task_name {
         state.stats.record_task(t);
     }
-    let cmd_display = state.format_mise_command_safe(&args);
+    let cmd_display = state.format_mise_command_safe(&args, sensitive_value);
     let job_id = runner.spawn_mise_command(state.workdir.clone(), state.profile.clone(), args);
     let record = JobRecord {
         id: job_id,
@@ -2323,16 +2425,14 @@ fn open_url(url: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn strip_leading_dir_and_env(args: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        if (args[i] == "-C" || args[i] == "-E") && i + 1 < args.len() {
-            i += 2;
-            continue;
-        }
-        out.push(args[i].clone());
-        i += 1;
+fn rerun_task(state: &mut AppState, runner: &BackgroundRunner, name: String) {
+    let Some(task) = state.tasks.iter().find(|t| t.name == name) else {
+        state.push_toast(ToastLevel::Warning, "Task unavailable in this profile");
+        return;
+    };
+    if should_open_template_scaffold(state, task) {
+        open_template_scaffold(state, None, true, false);
+    } else {
+        launch_task_execution(state, runner, name, Vec::new(), true, false);
     }
-    out
 }

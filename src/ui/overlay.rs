@@ -93,6 +93,7 @@ pub fn render(frame: &mut Frame, state: &AppState, layout_map: &mut LayoutMap) {
         Overlay::EnvSetForm {
             mode,
             value,
+            sensitive_value,
             target_files,
             target_idx,
             focus,
@@ -103,6 +104,7 @@ pub fn render(frame: &mut Frame, state: &AppState, layout_map: &mut LayoutMap) {
                 state,
                 mode,
                 value,
+                *sensitive_value,
                 target_files,
                 *target_idx,
                 *focus,
@@ -970,20 +972,13 @@ fn render_profile_switcher(
 
     // Filter `candidates` in exact order used by `app/overlay.rs`.
     let filtered = filtered_profile_candidates(candidates, &input.value);
-    let name_budget = (chunks[2].width as usize).saturating_sub(28).clamp(8, 22);
+    let name_budget = (chunks[2].width as usize).saturating_sub(14).max(8);
     let items: Vec<ListItem<'static>> = filtered
         .iter()
         .map(|(cand, indices)| {
             let is_cur = (cand == "default" && state.profile.is_none())
                 || state.profile.as_deref() == Some(cand.as_str());
             let marker = if is_cur { glyphs::OK } else { " " };
-            let cfg_hint = if cand == "default" {
-                "mise.toml".to_string()
-            } else if cand.contains(',') {
-                "combined profiles".to_string()
-            } else {
-                format!("mise.{cand}.toml")
-            };
             let mut spans = vec![Span::styled(format!(" {marker} "), theme::success())];
             spans.extend(highlighted_truncated_spans(
                 cand,
@@ -995,7 +990,6 @@ fn render_profile_switcher(
             if name_w < name_budget {
                 spans.push(Span::raw(" ".repeat(name_budget - name_w)));
             }
-            spans.push(Span::styled(format!("  {cfg_hint}"), theme::muted()));
             if is_cur {
                 spans.push(Span::styled("  (active)", theme::success()));
             }
@@ -1036,10 +1030,6 @@ fn render_confirm_modal(
     layout_map: &mut LayoutMap,
 ) {
     let area = frame.area();
-    let modal = centered_rect(area, 74, 12);
-    layout_map.overlay_area = Some(modal);
-    frame.render_widget(Clear, modal);
-
     let is_destructive = matches!(action, ConfirmAction::QuitWithRunningJobs)
         || command_preview.contains("prune")
         || command_preview.contains("uninstall")
@@ -1056,37 +1046,70 @@ fn render_confirm_modal(
         (theme::warning(), format!("Confirm — {title}"))
     };
 
-    let block = modal_block(
-        &modal_title,
-        "[Enter / y] Confirm   [Esc / n] Cancel",
-        border_style,
-    );
-    let inner = block.inner(modal);
-    frame.render_widget(block, modal);
-    if inner.height == 0 || inner.width == 0 {
-        return;
-    }
-
-    let mut lines = vec![Line::from(Span::styled(
-        detail.to_string(),
-        theme::primary(),
-    ))];
-    if !command_preview.trim().is_empty() {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
+    let width = detail
+        .width()
+        .max(command_preview.width() + 3)
+        .saturating_add(2)
+        .clamp(74, u16::MAX as usize) as u16;
+    let available = centered_rect(area, width, area.height);
+    let inner_width = usize::from(available.width.saturating_sub(2));
+    let mut lines = Vec::new();
+    let mut wrap = |text: &str, style| {
+        let mut line = String::new();
+        let mut used = 0;
+        for ch in text.chars() {
+            let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if ch == '\n' || used + w > inner_width {
+                lines.push(Line::styled(std::mem::take(&mut line), style));
+                used = 0;
+            }
+            if ch != '\n' {
+                line.push(ch);
+                used += w;
+            }
+        }
+        lines.push(Line::styled(line, style));
+    };
+    wrap(detail, theme::primary());
+    if !command_preview.is_empty() {
+        wrap("", theme::muted());
+        wrap(
             "Exact command to execute:",
             theme::muted().add_modifier(Modifier::BOLD),
-        )));
-        lines.push(Line::from(vec![
-            Span::styled(" $ ", theme::accent().add_modifier(Modifier::BOLD)),
-            Span::styled(
-                command_preview.to_string(),
-                theme::warning().add_modifier(Modifier::BOLD),
-            ),
-        ]));
+        );
+        wrap(
+            &format!(" $ {command_preview}"),
+            theme::warning().add_modifier(Modifier::BOLD),
+        );
     }
-
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    let visible = lines.len() + 2 <= usize::from(available.height)
+        && lines.iter().all(|line| line.width() <= inner_width);
+    let modal = centered_rect(
+        area,
+        width,
+        (lines.len().saturating_add(2)).clamp(12, u16::MAX as usize) as u16,
+    );
+    layout_map.overlay_area = Some(modal);
+    layout_map.confirmation_visible = visible;
+    frame.render_widget(Clear, modal);
+    let footer = if visible {
+        "[Enter / y] Confirm   [Esc / n] Cancel"
+    } else {
+        "[Esc / n] Cancel"
+    };
+    let block = modal_block(&modal_title, footer, border_style);
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+    if visible {
+        frame.render_widget(Paragraph::new(lines), inner);
+    } else {
+        frame.render_widget(
+            Paragraph::new("Enlarge terminal to confirm")
+                .style(theme::warning())
+                .wrap(Wrap { trim: true }),
+            inner,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1103,7 +1126,13 @@ fn render_task_args_form(
     layout_map: &mut LayoutMap,
 ) {
     let area = frame.area();
-    let preview = match focus.build_args(fields, &extra_args.value) {
+    let preview = match focus.build_args(
+        fields,
+        &extra_args.value,
+        state
+            .domain_states
+            .get_target(Domain::TaskInfo, Some(task_name)),
+    ) {
         Ok(args) => state.format_mise_command(&crate::runner::BackgroundRunner::task_args(
             task_name.into(),
             args,
@@ -1136,6 +1165,16 @@ fn render_task_args_form(
     }
 
     let mut lines = Vec::new();
+    if let Some(err) = state
+        .domain_states
+        .get_target(Domain::TaskHistory, Some(task_name))
+        .error()
+    {
+        lines.push(Line::styled(
+            format!("History failed: {err}"),
+            theme::danger(),
+        ));
+    }
     let task_desc = state
         .task_info_cache
         .get(task_name)
@@ -1177,7 +1216,11 @@ fn render_task_args_form(
             ),
         ];
         match &field.kind {
-            ArgFieldKind::Bool { enabled } => {
+            ArgFieldKind::Bool {
+                enabled,
+                default_on,
+                negate,
+            } => {
                 let (box_str, box_style) = if *enabled {
                     ("[✓] enabled", theme::success().add_modifier(Modifier::BOLD))
                 } else {
@@ -1191,7 +1234,9 @@ fn render_task_args_form(
                         box_style
                     },
                 ));
-                if is_focused {
+                if *default_on && negate.is_none() {
+                    row_spans.push(Span::styled("  (fixed)", theme::muted()));
+                } else if is_focused {
                     row_spans.push(Span::styled("  (Space to toggle)", theme::muted()));
                 }
             }
@@ -1392,6 +1437,15 @@ fn render_registry_picker(
             );
 
             let list_area = chunks[2];
+            if let Some(err) = state.domain_error(Domain::Registry) {
+                frame.render_widget(
+                    Paragraph::new(format!("Registry failed: {err}"))
+                        .style(theme::danger())
+                        .wrap(Wrap { trim: true }),
+                    list_area,
+                );
+                return;
+            }
             if matches.is_empty() {
                 let msg = if loading {
                     format!("{} Fetching `mise registry --json`…", state.spinner_char())
@@ -1545,13 +1599,12 @@ fn render_registry_picker(
                 chunks[0].width.saturating_sub(10) as usize,
             ));
             frame.render_widget(Paragraph::new(Line::from(filter_spans)), chunks[0]);
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    "─".repeat(chunks[1].width as usize),
-                    theme::subtle(),
-                ))),
-                chunks[1],
-            );
+            let divider = if let Some(err) = state.domain_error(Domain::ToolVersions) {
+                Line::styled(format!("Versions failed: {err}"), theme::danger())
+            } else {
+                Line::styled("─".repeat(chunks[1].width as usize), theme::subtle())
+            };
+            frame.render_widget(Paragraph::new(divider), chunks[1]);
 
             // Match `app/overlay.rs` filtering 1:1.
             let needle = query.value.trim();
@@ -1629,9 +1682,14 @@ fn render_registry_picker(
             scope,
             ..
         } => {
+            let version_error = state
+                .domain_error(Domain::ToolVersions)
+                .map(|err| format!("Versions failed: {err}"));
             let block = modal_block(
                 &format!("Add `{tool}@{version}` — Step 3/3: Target Scope"),
-                "Enter / 1 / 2: confirm  ↑/↓: move  Esc: back to version",
+                version_error
+                    .as_deref()
+                    .unwrap_or("Enter / 1 / 2: confirm  ↑/↓: move  Esc: back to version"),
                 theme::border(true),
             );
             let inner = block.inner(modal);
@@ -1689,6 +1747,7 @@ fn render_env_set_form(
     state: &AppState,
     mode: &EnvFormMode,
     value: &TextInput,
+    sensitive_value: bool,
     target_files: &[String],
     target_idx: Option<usize>,
     focus: EnvFormFocus,
@@ -1719,7 +1778,7 @@ fn render_env_set_form(
     let target = target_idx.and_then(|i| target_files.get(i));
     let target_file = target.map(String::as_str).unwrap_or("Select a file");
     let key_str = mode.key_str().trim();
-    let sensitive = state.env_vm.is_sensitive(key_str);
+    let sensitive = sensitive_value || state.env_vm.is_sensitive(key_str);
 
     let mut key_row = vec![
         Span::styled(
@@ -1801,7 +1860,9 @@ fn render_env_set_form(
     ]);
 
     let mut lines = vec![Line::from(key_row), Line::from(val_row), target_row];
-    if !state.env_ready() {
+    if let Some(err) = state.domain_error(Domain::Env) {
+        lines.push(Line::styled(format!("Env failed: {err}"), theme::danger()));
+    } else if !state.env_ready() {
         lines.push(Line::from(Span::styled(
             "  Redaction data unavailable. Wait or reload before saving.",
             theme::warning(),
@@ -1816,7 +1877,8 @@ fn render_env_set_form(
     if state.env_ready()
         && let Some(target) = target
     {
-        let cmd_preview = state.format_mise_command_safe(&mode.set_args(target, &value.value));
+        let cmd_preview =
+            state.format_mise_command_safe(&mode.set_args(target, &value.value), sensitive);
         lines.push(Line::from(""));
         lines.push(Line::from(vec![
             Span::styled("  $ ", theme::accent()),

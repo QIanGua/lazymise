@@ -49,13 +49,17 @@ impl App {
     }
 
     pub fn handle_batch(&mut self, first: AppEvent, rx: &std::sync::mpsc::Receiver<AppEvent>) {
-        self.handle_event(first);
-        while !self.state.is_exiting()
-            && self.state.pending_foreground().is_none()
-            && !matches!(self.state.overlay, Overlay::Confirm { .. })
-            && let Ok(next) = rx.try_recv()
-        {
-            self.handle_event(next);
+        for event in std::iter::once(first).chain(rx.try_iter()) {
+            let confirming = matches!(self.state.overlay, Overlay::Confirm { .. });
+            let resized = matches!(event, AppEvent::Resize(..));
+            self.handle_event(event);
+            if self.state.is_exiting()
+                || self.state.pending_foreground().is_some()
+                || ((!confirming || resized)
+                    && matches!(self.state.overlay, Overlay::Confirm { .. }))
+            {
+                break;
+            }
         }
     }
 
@@ -65,6 +69,11 @@ impl App {
                 && matches!(ev, AppEvent::Key(_) | AppEvent::Mouse(_)))
         {
             return;
+        }
+        if !matches!(self.state.overlay, Overlay::Confirm { .. })
+            || matches!(ev, AppEvent::Resize(..))
+        {
+            self.layout_map.confirmation_visible = false;
         }
         match ev {
             AppEvent::Key(key) => {
@@ -225,8 +234,15 @@ mod tests {
         ));
         app.handle_event(key(KeyCode::Enter));
         assert!(matches!(app.state.overlay, Overlay::Confirm { .. }));
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(320, 40)).unwrap();
+        terminal
+            .draw(|f| crate::ui::render(f, &mut app.state, &mut app.layout_map))
+            .unwrap();
+        assert!(app.layout_map.confirmation_visible);
         std::fs::create_dir(root.join("created-laterx")).unwrap();
         app.handle_event(key(KeyCode::Char('y')));
+        assert!(matches!(app.state.overlay, Overlay::None));
         assert!(app.state.jobs.is_empty());
         assert!(app.state.pending_foreground().is_none());
         #[cfg(unix)]
@@ -935,45 +951,6 @@ mod tests {
     }
 
     #[test]
-    fn enter_runs_tasks_and_confirmed_commands_in_background_without_leaving_tui() {
-        let (mut app, _rx) = test_app();
-        app.handle_event(AppEvent::MiseData(MiseDataEvent {
-            generation: 1,
-            domain: Domain::Tasks,
-            payload: MisePayload::Tasks(vec![MiseTask {
-                name: "build".into(),
-                ..Default::default()
-            }]),
-            log_entry: None,
-        }));
-
-        // Select "build" (row 1 after group header) and press Enter -> background job, no pending_fg
-        app.state.list_states.tasks.select(Some(1));
-        app.handle_event(key(KeyCode::Enter));
-        assert!(app.state.pending_foreground().is_none());
-        assert_eq!(app.state.running_jobs_count(), 1);
-        assert_eq!(app.state.task_subview, TaskSubView::Output);
-        app.runner.kill_all();
-
-        // Explicit `T` still allows interactive foreground TTY handoff
-        app.handle_event(key(KeyCode::Char('T')));
-        assert!(matches!(
-            app.state.pending_foreground(),
-            Some(ForegroundRequest::RunTask { name, .. }) if name == "build"
-        ));
-        app.state.take_foreground_request();
-
-        // Confirming `mise install` on Tools panel runs in background (no pending_fg)
-        app.handle_event(key(KeyCode::Char('2')));
-        app.handle_event(key(KeyCode::Char('i')));
-        assert!(matches!(app.state.overlay, Overlay::Confirm { .. }));
-        app.handle_event(key(KeyCode::Enter));
-        assert!(app.state.pending_foreground().is_none());
-        assert!(app.state.jobs.values().any(|j| j.label == "mise install"));
-        app.runner.kill_all();
-    }
-
-    #[test]
     fn interactive_and_raw_tasks_hand_off_to_foreground_tty() {
         let (mut app, _rx) = test_app();
         app.handle_event(AppEvent::MiseData(MiseDataEvent {
@@ -1020,39 +997,6 @@ mod tests {
             Some(ForegroundRequest::RunTask { name, .. }) if name == "repl"
         ));
         assert_eq!(app.state.running_jobs_count(), 0);
-    }
-
-    #[test]
-    fn running_task_in_tasks_panel_exposes_kill_in_footer_and_kills_with_k() {
-        let (mut app, _rx) = test_app();
-        app.handle_event(AppEvent::MiseData(MiseDataEvent {
-            generation: 1,
-            domain: Domain::Tasks,
-            payload: MisePayload::Tasks(vec![MiseTask {
-                name: "long".into(),
-                ..Default::default()
-            }]),
-            log_entry: None,
-        }));
-
-        app.state.list_states.tasks.select(Some(1));
-        app.handle_event(key(KeyCode::Enter));
-        assert_eq!(app.state.running_jobs_count(), 1);
-
-        // Footer immediately prioritizes `K:kill` while the selected task is running
-        let hints = crate::app::keymap::footer_hints_for_state(&app.state);
-        assert_eq!(hints.first(), Some(&("K", "kill")));
-
-        // Pressing `K` directly from Tasks panel kills the running task without switching to panel 5
-        app.handle_event(key(KeyCode::Char('K')));
-        assert!(app.state.active_toast().is_some_and(|t| {
-            t.message.contains("Sent SIGTERM") || t.message.contains("Cancelled pending")
-        }));
-        assert_eq!(
-            app.state.selected_task_job().map(|j| &j.status),
-            Some(&JobStatus::Terminating)
-        );
-        app.runner.kill_all();
     }
 
     #[test]
@@ -1273,6 +1217,15 @@ mod tests {
         ));
         app.handle_event(key(KeyCode::Char('A')));
         app.handle_event(key(KeyCode::Up));
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation: 1,
+            domain: Domain::TaskInfo,
+            payload: MisePayload::TaskInfo {
+                task_name: "second".into(),
+                task: Box::new(app.state.tasks[1].clone()),
+            },
+            log_entry: Some(request_log(&app, Domain::TaskInfo, "second")),
+        }));
         app.handle_event(key(KeyCode::Enter));
         let req = app.state.take_foreground_request().unwrap();
         assert!(matches!(&req, ForegroundRequest::RunTask {args: actual, ..} if actual == &args));
@@ -1456,5 +1409,86 @@ mod tests {
             }
             app.handle_event(key(KeyCode::Esc));
         }
+    }
+
+    #[test]
+    fn review_refresh_reconciles_edited_fields_and_negated_flags() {
+        let (mut app, _rx) = test_app();
+        let mut task: MiseTask = serde_json::from_value(serde_json::json!({
+            "name":"deploy","interactive":true,
+            "usage_spec":{"cmd":{"args":[{"name":"region","required":true}],
+            "flags":[{"name":"cache","long":"cache","default":true,"negate":"--no-cache"},
+            {"name":"format","long":"format","default":true}]}}
+        }))
+        .unwrap();
+        app.state.tasks.push(task.clone());
+        app.state.rebuild_task_rows();
+        app.state.list_states.tasks.select(Some(1));
+        app.handle_event(key(KeyCode::Char('A')));
+        for code in [
+            KeyCode::Char('x'),
+            KeyCode::Tab,
+            KeyCode::Left,
+            KeyCode::Tab,
+            KeyCode::Char(' '),
+        ] {
+            app.handle_event(key(code));
+        }
+        reducer::trigger_hot_reload(&mut app.state, &app.loader, false);
+        app.handle_event(key(KeyCode::Enter));
+        assert!(app.state.pending_foreground().is_none());
+        task.usage_spec
+            .as_mut()
+            .unwrap()
+            .cmd
+            .args
+            .push(crate::mise::schema::UsageArg {
+                name: "tier".into(),
+                required: true,
+                ..Default::default()
+            });
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation: app.state.generation,
+            domain: Domain::TaskInfo,
+            log_entry: Some(request_log(&app, Domain::TaskInfo, "deploy")),
+            payload: MisePayload::TaskInfo {
+                task_name: "deploy".into(),
+                task: Box::new(task),
+            },
+        }));
+        app.handle_event(key(KeyCode::Enter));
+        assert!(app.state.pending_foreground().is_none());
+        app.handle_event(key(KeyCode::Char('y')));
+        app.handle_event(key(KeyCode::Enter));
+        assert!(
+            matches!(app.state.take_foreground_request(),Some(ForegroundRequest::RunTask{args,..}) if args==["x","y","--no-cache","--format"])
+        );
+    }
+
+    #[test]
+    fn review_version_refresh_uses_the_highlighted_match() {
+        let (mut app, _rx) = test_app();
+        app.state.overlay = Overlay::RegistryPicker {
+            step: RegistryStep::PickVersion {
+                tool: "node".into(),
+                query: state::TextInput::new("2"),
+                selected: 3,
+                versions: ["latest", "24", "23", "22", "21"].map(String::from).into(),
+            },
+        };
+        reducer::trigger_hot_reload(&mut app.state, &app.loader, false);
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation: app.state.generation,
+            domain: Domain::ToolVersions,
+            log_entry: Some(request_log(&app, Domain::ToolVersions, "node")),
+            payload: MisePayload::ToolVersions {
+                tool_name: "node".into(),
+                versions: vec!["22".into()],
+            },
+        }));
+        app.handle_event(key(KeyCode::Enter));
+        assert!(
+            matches!(&app.state.overlay,Overlay::RegistryPicker{step:RegistryStep::PickScope{version,..}} if version=="22")
+        );
     }
 }

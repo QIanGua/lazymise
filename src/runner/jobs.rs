@@ -30,23 +30,36 @@ enum JobPhase {
     /// `kill_job` / `kill_all` arrived before `Command::spawn()` completed.
     CancelledBeforeSpawn,
     /// Process group `pid` is live.
-    Running { pid: u32 },
+    Running {
+        pid: u32,
+    },
     /// `SIGTERM` has been sent and a single `SIGKILL` escalation timer is active.
-    Terminating { pid: u32 },
+    Terminating {
+        pid: u32,
+    },
+    Escalated {
+        pid: u32,
+        until: Instant,
+    },
 }
 
 impl JobPhase {
-    fn pid(self) -> Option<u32> {
-        match self {
-            JobPhase::Running { pid } | JobPhase::Terminating { pid } => Some(pid),
-            JobPhase::Spawning | JobPhase::CancelledBeforeSpawn => None,
+    fn escalate(&mut self) {
+        if let Self::Terminating { pid } = *self {
+            send_process_group_signal(pid, SignalKind::Kill);
+            *self = Self::Escalated {
+                pid,
+                until: Instant::now() + Duration::from_millis(100),
+            };
         }
     }
 
     fn was_killed(self) -> bool {
         matches!(
             self,
-            JobPhase::Terminating { .. } | JobPhase::CancelledBeforeSpawn
+            JobPhase::Terminating { .. }
+                | JobPhase::Escalated { .. }
+                | JobPhase::CancelledBeforeSpawn
         )
     }
 }
@@ -337,9 +350,11 @@ impl BackgroundRunner {
                     *phase = JobPhase::CancelledBeforeSpawn;
                     (KillOutcome::CancelledBeforeSpawn, None)
                 }
-                Some(JobPhase::Terminating { .. } | JobPhase::CancelledBeforeSpawn) => {
-                    (KillOutcome::AlreadyTerminating, None)
-                }
+                Some(
+                    JobPhase::Terminating { .. }
+                    | JobPhase::Escalated { .. }
+                    | JobPhase::CancelledBeforeSpawn,
+                ) => (KillOutcome::AlreadyTerminating, None),
                 None => (KillOutcome::NotRunning, None),
             }
         };
@@ -376,7 +391,9 @@ impl BackgroundRunner {
                         send_process_group_signal(pid, SignalKind::Term);
                     }
                     JobPhase::Spawning => *phase = JobPhase::CancelledBeforeSpawn,
-                    JobPhase::Terminating { .. } | JobPhase::CancelledBeforeSpawn => {}
+                    JobPhase::Terminating { .. }
+                    | JobPhase::Escalated { .. }
+                    | JobPhase::CancelledBeforeSpawn => {}
                 }
             }
         }
@@ -389,9 +406,9 @@ impl BackgroundRunner {
             thread::sleep(KILL_POLL_INTERVAL);
         }
 
-        if let Ok(map) = self.active_jobs.lock() {
-            for pid in map.values().filter_map(|p| p.pid()) {
-                send_process_group_signal(pid, SignalKind::Kill);
+        if let Ok(mut map) = self.active_jobs.lock() {
+            for phase in map.values_mut() {
+                phase.escalate();
             }
         }
 
@@ -429,8 +446,11 @@ fn remove_active_job(
     loop {
         let mut map = active_jobs.lock().ok()?;
         #[cfg(unix)]
-        if let Some(JobPhase::Terminating { pid }) = map.get(&job_id)
-            && unsafe { libc::kill(-(*pid as libc::pid_t), 0) } == 0
+        if let Some(pid) = match map.get(&job_id) {
+            Some(JobPhase::Terminating { pid }) => Some(*pid),
+            Some(JobPhase::Escalated { pid, until }) if Instant::now() < *until => Some(*pid),
+            _ => None,
+        } && unsafe { libc::kill(-(pid as libc::pid_t), 0) } == 0
         {
             drop(map);
             thread::sleep(KILL_POLL_INTERVAL);
@@ -485,10 +505,11 @@ fn schedule_sigkill_escalation(
             }
             thread::sleep(KILL_POLL_INTERVAL);
         }
-        if let Ok(map) = active_jobs.lock()
-            && map.get(&job_id) == Some(&JobPhase::Terminating { pid })
+        if let Ok(mut map) = active_jobs.lock()
+            && let Some(phase) = map.get_mut(&job_id)
+            && *phase == (JobPhase::Terminating { pid })
         {
-            send_process_group_signal(pid, SignalKind::Kill);
+            phase.escalate();
         }
     });
 }
@@ -863,20 +884,29 @@ mod tests {
         assert!(finished_killed, "job should report killed=true");
         assert_eq!(runner.running_count(), 0);
 
-        // Give OS a brief moment to clean up the grandchild process entry, then assert ESRCH.
-        let mut dead = false;
-        for _ in 0..20 {
-            let rc = unsafe { libc::kill(child_pid, 0) };
-            if rc != 0 {
-                dead = true;
-                break;
+        assert_child_exited(child_pid);
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::disallowed_methods)]
+    fn assert_child_exited(pid: libc::pid_t) {
+        for _ in 0..40 {
+            if unsafe { libc::kill(pid, 0) } == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                return;
+            }
+            #[cfg(target_os = "linux")]
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                && stat
+                    .rsplit_once(") ")
+                    .is_some_and(|(_, state)| state.starts_with("Z "))
+            {
+                return;
             }
             thread::sleep(Duration::from_millis(25));
         }
-        assert!(
-            dead,
-            "grandchild process {child_pid} must not survive as orphan"
-        );
+        panic!("grandchild process {pid} survived termination");
     }
 
     #[cfg(unix)]
@@ -914,11 +944,7 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(unsafe { libc::kill(child, 0) }, -1);
-            assert_eq!(
-                std::io::Error::last_os_error().raw_os_error(),
-                Some(libc::ESRCH)
-            );
+            assert_child_exited(child);
         }
     }
 
@@ -953,16 +979,7 @@ mod tests {
             // `runner` drops here and must terminate the running process group.
         }
 
-        let mut dead = false;
-        for _ in 0..20 {
-            let rc = unsafe { libc::kill(spawned_pid, 0) };
-            if rc != 0 {
-                dead = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(25));
-        }
-        assert!(dead, "process {spawned_pid} must be terminated on Drop");
+        assert_child_exited(spawned_pid);
     }
 
     #[cfg(unix)]

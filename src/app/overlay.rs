@@ -614,7 +614,15 @@ pub fn handle_overlay_key(
                     } else {
                         Some(chosen.clone())
                     };
-                    state.profile = next_profile;
+                    if state.profile != next_profile {
+                        state.tasks.clear();
+                        state.templates.clear();
+                        state.tools_vm = Default::default();
+                        state.config_vm = Default::default();
+                        state.last_task = None;
+                        state.latest_task_job.clear();
+                        state.profile = next_profile;
+                    }
                     let label = state.profile.as_deref().unwrap_or("default").to_string();
                     state.push_toast(ToastLevel::Info, format!("Switched MISE_ENV -> {label}"));
                     trigger_hot_reload(state, loader, true);
@@ -637,7 +645,7 @@ pub fn handle_overlay_key(
             command_preview,
             action,
         } => match key.code {
-            KeyCode::Char('y') | KeyCode::Enter => {
+            KeyCode::Char('y') | KeyCode::Enter if layout.confirmation_visible => {
                 execute_confirmed(state, action, runner);
             }
             KeyCode::Char('n') | KeyCode::Esc => {
@@ -707,7 +715,13 @@ pub fn handle_overlay_key(
                 KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     force = !force;
                 }
-                KeyCode::Enter => match focus.build_args(&fields, &extra_args.value) {
+                KeyCode::Enter => match focus.build_args(
+                    &fields,
+                    &extra_args.value,
+                    state
+                        .domain_states
+                        .get_target(Domain::TaskInfo, Some(&task_name)),
+                ) {
                     Ok(args) => {
                         launch_task_execution(
                             state,
@@ -728,12 +742,20 @@ pub fn handle_overlay_key(
                     ArgsFocus::Field(idx) if idx < fields.len() => {
                         let field = &mut fields[idx];
                         match &mut field.kind {
-                            ArgFieldKind::Bool { enabled } => match key.code {
-                                KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right => {
+                            ArgFieldKind::Bool {
+                                enabled,
+                                default_on,
+                                negate,
+                            } => {
+                                if matches!(
+                                    key.code,
+                                    KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right
+                                ) && (!*default_on || negate.is_some())
+                                {
                                     *enabled = !*enabled;
+                                    field.edited = true;
                                 }
-                                _ => {}
-                            },
+                            }
                             ArgFieldKind::Choice { choices, selected } => {
                                 let count = choices.len() + usize::from(!field.required);
                                 let current = selected.unwrap_or(choices.len());
@@ -742,10 +764,13 @@ pub fn handle_overlay_key(
                                     KeyCode::Right | KeyCode::Char(' ') => (current + 1) % count,
                                     _ => current,
                                 };
-                                *selected = (next < choices.len()).then_some(next);
+                                if current != next {
+                                    field.edited = true;
+                                    *selected = (next < choices.len()).then_some(next);
+                                }
                             }
                             ArgFieldKind::Text => {
-                                handle_text_input(&mut field.input, key);
+                                field.edited |= handle_text_input(&mut field.input, key);
                             }
                         }
                     }
@@ -772,6 +797,7 @@ pub fn handle_overlay_key(
                 mut selected,
             } => {
                 let matches = state.filtered_registry(&query.value);
+                selected = selected.min(matches.len().saturating_sub(1));
                 let mut next_step: Option<RegistryStep> = None;
                 match key.code {
                     KeyCode::Esc => {}
@@ -855,6 +881,7 @@ pub fn handle_overlay_key(
                         .filter(|v| v.contains(query.value.trim()))
                         .collect()
                 };
+                selected = selected.min(filtered.len().saturating_sub(1));
                 let next_step = match key.code {
                     KeyCode::Esc => RegistryStep::SearchTool {
                         query: TextInput::default(),
@@ -1034,6 +1061,7 @@ pub fn handle_overlay_key(
         Overlay::EnvSetForm {
             mut mode,
             mut value,
+            sensitive_value,
             target_files,
             mut target_idx,
             mut target_policy,
@@ -1087,7 +1115,7 @@ pub fn handle_overlay_key(
                         state.push_toast(ToastLevel::Warning, "Env redaction data unavailable. Wait for loading or reload before saving.");
                     } else if let Some(target) = target_idx.and_then(|i| target_files.get(i)) {
                         let args = mode.set_args(target, v);
-                        let preview = state.format_mise_command_safe(&args);
+                        let preview = state.format_mise_command_safe(&args, sensitive_value);
                         state.overlay = Overlay::Confirm {
                             title: format!("Set `{k}` in `{target}`"),
                             detail: format!("Writes `{k}` to `{target}` via `mise set`."),
@@ -1095,6 +1123,7 @@ pub fn handle_overlay_key(
                             action: ConfirmAction::SetEnv(Box::new(Overlay::EnvSetForm {
                                 mode,
                                 value,
+                                sensitive_value,
                                 target_files,
                                 target_idx,
                                 target_policy,
@@ -1127,19 +1156,16 @@ pub fn handle_overlay_key(
                 },
             }
             if keep_open {
-                if !mode.is_edit() && target_policy == TargetFilePolicy::AutoRouted {
-                    target_idx = Some(usize::from(
-                        state.env_vm.is_sensitive(mode.key_str().trim()),
-                    ));
-                }
                 state.overlay = Overlay::EnvSetForm {
                     mode,
                     value,
+                    sensitive_value,
                     target_files,
                     target_idx,
                     target_policy,
                     focus,
                 };
+                state.update_env_form();
             }
         }
         Overlay::GenerateMenu {

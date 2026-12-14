@@ -11,7 +11,6 @@ const STORE_VERSION: u32 = 1;
 
 /// Single feature/action/task usage counter with last-used Unix timestamp (seconds).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
 pub struct CounterEntry {
     pub count: u64,
     pub last_used_unix: u64,
@@ -35,7 +34,6 @@ impl CounterEntry {
 
 /// Aggregated usage counters for either Global or a single Project workspace.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
 pub struct ScopeStats {
     pub mise_features: BTreeMap<String, CounterEntry>,
     pub ui_actions: BTreeMap<String, CounterEntry>,
@@ -206,20 +204,28 @@ impl UsageStore {
     pub fn load_from(path: &Path) -> Result<Self> {
         #[cfg(test)]
         crate::render_contract::record_io();
-        match fs::symlink_metadata(path) {
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Self::default()),
-            Err(err) => {
-                return Err(err).with_context(|| {
-                    format!("failed to inspect usage stats at {}", path.display())
-                });
-            }
-            Ok(meta) => anyhow::ensure!(
-                meta.is_file(),
-                "expected a regular usage stats file at {}",
-                path.display()
-            ),
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
-        let raw = fs::read_to_string(path)
+        let mut file = match options.open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("failed to open usage stats at {}", path.display()));
+            }
+        };
+        anyhow::ensure!(
+            file.metadata()?.is_file(),
+            "expected a regular usage stats file at {}",
+            path.display()
+        );
+        let mut raw = String::new();
+        std::io::Read::read_to_string(&mut file, &mut raw)
             .with_context(|| format!("failed to read usage stats from {}", path.display()))?;
         let store: Self = serde_json::from_str(&raw)
             .with_context(|| format!("failed to parse usage stats JSON at {}", path.display()))?;
@@ -264,23 +270,36 @@ impl UsageStore {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
             options.share_mode(0);
         }
-        let _lock = options
+        let lock = options
             .create(true)
             .truncate(false)
             .open(&lock_path)
             .with_context(|| format!("failed to open usage stats lock for {}", path.display()))?;
+        anyhow::ensure!(
+            lock.metadata()?.is_file(),
+            "expected a regular usage stats lock"
+        );
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
-            if unsafe { libc::flock(_lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-                return Err(std::io::Error::last_os_error()).context("failed to lock usage stats");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            while unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                let err = std::io::Error::last_os_error();
+                if !matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted)
+                    || std::time::Instant::now() >= deadline
+                {
+                    return Err(err).context("failed to lock usage stats");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
         }
         let mut store = Self::load_from(path)?;
@@ -722,7 +741,21 @@ mod tests {
         assert_eq!(remaining.global, remaining.projects[t2.project_key()]);
         assert_eq!(remaining.global.total_events, 2);
         assert!(remaining.global.tasks.is_empty());
-        for invalid in ["", "{", "{}", r#"{"version":2,"projects":{},"global":{}}"#] {
+        let mut incomplete = serde_json::to_value(&remaining).unwrap();
+        incomplete["projects"][t2.project_key()]["mise_features"]["run"]
+            .as_object_mut()
+            .unwrap()
+            .remove("count");
+        let mut missing = serde_json::to_value(&remaining).unwrap();
+        missing["global"].as_object_mut().unwrap().remove("tasks");
+        for invalid in [
+            "",
+            "{",
+            "{}",
+            r#"{"version":2,"projects":{},"global":{}}"#,
+            &incomplete.to_string(),
+            &missing.to_string(),
+        ] {
             fs::write(&path, invalid).unwrap();
             t1.record_task("more");
             assert!(t1.flush().is_err());
@@ -730,6 +763,29 @@ mod tests {
             assert!(t1.reset_scope(false).is_err());
             assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_stats_rejects_busy_and_fifo_locks() {
+        use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+        let root =
+            std::env::temp_dir().join(format!("lm-lock-{}-{}", std::process::id(), now_unix()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("usage.json");
+        let lock = root.join("usage.json.lock");
+        let fifo = std::ffi::CString::new(lock.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(UsageStore::reset_at(&path, None).is_err());
+        fs::remove_file(&lock).unwrap();
+        let held = fs::File::create(&lock).unwrap();
+        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+        let start = std::time::Instant::now();
+        assert!(UsageStore::reset_at(&path, None).is_err());
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+        assert!(!path.exists());
+        drop(held);
         fs::remove_dir_all(root).unwrap();
     }
 

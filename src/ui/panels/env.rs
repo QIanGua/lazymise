@@ -12,7 +12,8 @@ use crate::ui::layout::LayoutMap;
 use crate::ui::theme::{self, glyphs};
 use crate::ui::widgets::{
     empty_state_lines, highlighted_truncated_spans, kv_line, main_subtab_block, pad_display_width,
-    panel_block, render_scrollbar, section_divider, shorten_path, truncate_display,
+    panel_block, render_domain_error, render_scrollbar, section_divider, shorten_path,
+    truncate_display,
 };
 
 const ALL_ENV_FILTERS: [EnvFilter; 6] = [
@@ -75,7 +76,9 @@ pub fn render_summary_card(
         return;
     }
 
-    let line = if loading && state.env_vm.rows.is_empty() {
+    let line = if let Some(err) = state.domain_error(Domain::Env) {
+        Line::styled(format!("Env failed: {err}"), theme::danger())
+    } else if loading && state.env_vm.rows.is_empty() {
         Line::from(Span::styled(
             format!("{} Loading environment…", state.spinner_char()),
             theme::muted(),
@@ -189,6 +192,9 @@ pub fn render_sidebar(frame: &mut Frame, state: &mut AppState, area: Rect, layou
         frame.render_widget(Paragraph::new(Line::from(pill_spans)), fa);
     }
 
+    if render_domain_error(frame, state, Domain::Env, list_area) {
+        return;
+    }
     if state.env_vm.rows.is_empty() {
         let msg = if loading {
             format!("{} Loading environment variables…", state.spinner_char())
@@ -271,6 +277,9 @@ pub fn render_main(frame: &mut Frame, state: &mut AppState, area: Rect, layout: 
 
     state.detail_scroll.viewport_height = inner.height;
 
+    if render_domain_error(frame, state, Domain::Env, inner) {
+        return;
+    }
     let lines = match state.env_subview {
         EnvSubView::Detail => build_detail_lines(state, inner.width as usize),
         EnvSubView::Paths => build_paths_lines(state, inner.width as usize),

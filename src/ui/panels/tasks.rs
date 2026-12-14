@@ -14,8 +14,8 @@ use crate::ui::layout::LayoutMap;
 use crate::ui::theme::{self, glyphs};
 use crate::ui::widgets::{
     empty_state_lines, format_duration_ms, highlight_shell_line, highlighted_truncated_spans,
-    kv_line, main_subtab_block, panel_block, render_job_output_line, render_scrollbar,
-    section_divider, shorten_path, truncate_display,
+    kv_line, main_subtab_block, panel_block, render_domain_error, render_job_output_line,
+    render_scrollbar, section_divider, shorten_path, truncate_display,
 };
 
 /// Render the collapsed accordion summary card (1-line or 3-line) for `[1] TASKS`.
@@ -77,7 +77,9 @@ pub fn render_summary_card(
         return;
     }
 
-    let summary_line = if loading && state.tasks.is_empty() {
+    let summary_line = if let Some(err) = state.domain_error(Domain::Tasks) {
+        Line::styled(format!("Tasks failed: {err}"), theme::danger())
+    } else if loading && state.tasks.is_empty() {
         Line::from(Span::styled(
             format!("{} Loading tasks…", state.spinner_char()),
             theme::muted(),
@@ -172,6 +174,9 @@ pub fn render_sidebar(frame: &mut Frame, state: &mut AppState, area: Rect, layou
         return;
     }
 
+    if render_domain_error(frame, state, Domain::Tasks, inner) {
+        return;
+    }
     if state.task_rows.is_empty() {
         let msg = if loading {
             format!("{} Loading tasks from mise…", state.spinner_char())
@@ -327,6 +332,9 @@ pub fn render_main(frame: &mut Frame, state: &mut AppState, area: Rect, layout: 
 
     state.detail_scroll.viewport_height = inner.height;
 
+    if render_domain_error(frame, state, Domain::Tasks, inner) {
+        return;
+    }
     let lines = match state.task_subview {
         TaskSubView::Spec => build_spec_lines(state, inner.width as usize),
         TaskSubView::Output => build_output_lines(state, inner.width as usize),
@@ -359,6 +367,12 @@ pub fn render_main(frame: &mut Frame, state: &mut AppState, area: Rect, layout: 
 }
 
 fn build_spec_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
+    if let Some(err) = state.domain_error(Domain::TaskInfo) {
+        return vec![Line::styled(
+            format!("Task info failed: {err}"),
+            theme::danger(),
+        )];
+    }
     let Some(task) = state.selected_task() else {
         if let Some(idx) = state.list_states.tasks.selected()
             && let Some(TaskRow::Group {

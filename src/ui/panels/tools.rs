@@ -12,7 +12,8 @@ use crate::ui::layout::LayoutMap;
 use crate::ui::theme::{self, glyphs};
 use crate::ui::widgets::{
     empty_state_lines, highlighted_truncated_spans, kv_line, main_subtab_block, pad_display_width,
-    panel_block, render_scrollbar, section_divider, shorten_path, truncate_display,
+    panel_block, render_domain_error, render_scrollbar, section_divider, shorten_path,
+    truncate_display,
 };
 
 const ALL_SCOPES: [ToolScope; 5] = [
@@ -85,7 +86,9 @@ pub fn render_summary_card(
         return;
     }
 
-    let line = if loading && state.tools_vm.rows.is_empty() {
+    let line = if let Some(err) = state.domain_error(Domain::Tools) {
+        Line::styled(format!("Tools failed: {err}"), theme::danger())
+    } else if loading && state.tools_vm.rows.is_empty() {
         Line::from(Span::styled(
             format!("{} Loading tools…", state.spinner_char()),
             theme::muted(),
@@ -210,6 +213,9 @@ pub fn render_sidebar(frame: &mut Frame, state: &mut AppState, area: Rect, layou
         frame.render_widget(Paragraph::new(Line::from(pill_spans)), sa);
     }
 
+    if render_domain_error(frame, state, Domain::Tools, list_area) {
+        return;
+    }
     if state.tools_vm.rows.is_empty() {
         let msg = if loading {
             format!("{} Loading installed tools…", state.spinner_char())
@@ -338,6 +344,11 @@ pub fn render_main(frame: &mut Frame, state: &mut AppState, area: Rect, layout: 
 
     state.detail_scroll.viewport_height = inner.height;
 
+    if state.tool_subview == ToolSubView::Details
+        && render_domain_error(frame, state, Domain::Tools, inner)
+    {
+        return;
+    }
     let lines = match state.tool_subview {
         ToolSubView::Details => build_details_lines(state, inner.width as usize),
         ToolSubView::Outdated => build_outdated_lines(state, inner.width as usize),

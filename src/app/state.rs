@@ -329,6 +329,8 @@ pub enum ArgFieldKind {
     Text,
     Bool {
         enabled: bool,
+        default_on: bool,
+        negate: Option<String>,
     },
     Choice {
         choices: Vec<String>,
@@ -344,6 +346,7 @@ pub struct ArgField {
     pub help: String,
     pub required: bool,
     pub kind: ArgFieldKind,
+    pub edited: bool,
     pub input: TextInput,
 }
 
@@ -360,8 +363,15 @@ impl ArgsFocus {
         self,
         fields: &[ArgField],
         extra: &str,
+        definition: &DomainLoadState,
     ) -> Result<Vec<String>, (Self, String)> {
         let mut args = Vec::new();
+        if definition.is_loading() {
+            return Err((self, "Loading task definition…".into()));
+        }
+        if let Some(error) = definition.error() {
+            return Err((self, format!("Task info failed: {error}")));
+        }
         let mut gap = None;
         for (i, field) in self.active_fields(fields).iter().enumerate() {
             let before = args.len();
@@ -398,10 +408,49 @@ impl ArgsFocus {
 }
 
 impl ArgField {
+    pub(super) fn preserve_input(&mut self, old: &Self) {
+        if !old.edited {
+            return;
+        }
+        match (&mut self.kind, &old.kind) {
+            (ArgFieldKind::Text, ArgFieldKind::Text) => self.input = old.input.clone(),
+            (
+                ArgFieldKind::Bool {
+                    enabled,
+                    default_on,
+                    negate,
+                },
+                ArgFieldKind::Bool { enabled: was, .. },
+            ) if *was || !*default_on || negate.is_some() => *enabled = *was,
+            (
+                ArgFieldKind::Choice { choices, selected },
+                ArgFieldKind::Choice {
+                    choices: prior,
+                    selected: old_idx,
+                },
+            ) => {
+                *selected = old_idx
+                    .and_then(|i| prior.get(i))
+                    .and_then(|v| choices.iter().position(|c| c == v));
+            }
+            _ => return,
+        }
+        self.edited = true;
+    }
+
     fn append_cli_args(&self, out: &mut Vec<String>) {
         match &self.kind {
-            ArgFieldKind::Bool { enabled } => {
+            ArgFieldKind::Bool {
+                enabled,
+                default_on,
+                negate,
+            } => {
                 if *enabled && let Some(flag) = &self.flag {
+                    out.push(flag.clone());
+                } else if !enabled
+                    && *default_on
+                    && let Some(flag) = negate
+                {
                     out.push(flag.clone());
                 }
             }
@@ -537,6 +586,7 @@ pub enum Overlay {
     EnvSetForm {
         mode: EnvFormMode,
         value: TextInput,
+        sensitive_value: bool,
         target_files: Vec<String>,
         target_idx: Option<usize>,
         target_policy: TargetFilePolicy,
@@ -1150,6 +1200,24 @@ impl AppState {
         matches!(self.domain_states.get(Domain::Env), DomainLoadState::Ready {generation} if *generation == self.generation)
     }
 
+    pub fn update_env_form(&mut self) {
+        if let Overlay::EnvSetForm {
+            mode,
+            value,
+            sensitive_value,
+            target_policy,
+            target_idx,
+            ..
+        } = &mut self.overlay
+        {
+            let sensitive_key = self.env_vm.is_sensitive(mode.key_str().trim());
+            *sensitive_value = !value.value.is_empty() && (*sensitive_value || sensitive_key);
+            if !mode.is_edit() && *target_policy == TargetFilePolicy::AutoRouted {
+                *target_idx = Some(usize::from(*sensitive_value || sensitive_key));
+            }
+        }
+    }
+
     pub fn invalidate_env_confirmation(&mut self) {
         if let Overlay::Confirm {
             action: ConfirmAction::SetEnv(form),
@@ -1162,22 +1230,18 @@ impl AppState {
 
     /// Format a `mise` CLI command for display / Command Log while redacting sensitive
     /// `mise set KEY=VAL` values so secrets never leak into modals or logs.
-    pub fn format_mise_command_safe(&self, args: &[String]) -> String {
+    pub fn format_mise_command_safe(&self, args: &[String], sensitive_value: bool) -> String {
         let is_set = args.first().map(String::as_str) == Some("set");
         if !is_set {
             return self.format_mise_command(args);
         }
-        let safe_args: Vec<String> = args
-            .iter()
-            .map(|arg| {
-                if let Some((k, _)) = arg.split_once('=')
-                    && (!self.env_ready() || self.env_vm.is_sensitive(k))
-                {
-                    return format!("{k}=••••••••");
-                }
-                arg.clone()
-            })
-            .collect();
+        let mut safe_args = args.to_vec();
+        if let Some(arg) = safe_args.last_mut()
+            && let Some((k, _)) = arg.split_once('=')
+            && (sensitive_value || !self.env_ready() || self.env_vm.is_sensitive(k))
+        {
+            *arg = format!("{k}=••••••••");
+        }
         self.format_mise_command(&safe_args)
     }
 
@@ -1420,9 +1484,11 @@ impl AppState {
                 None,
                 crate::runner::foreground::join_shell_words(argv),
             ),
-            ForegroundRequest::RunMiseCommand { args, label, .. } => {
-                (label.clone(), None, self.format_mise_command_safe(args))
-            }
+            ForegroundRequest::RunMiseCommand { args, label, .. } => (
+                label.clone(),
+                None,
+                self.format_mise_command_safe(args, false),
+            ),
         };
 
         let summary = format!("exit {code} ({:.2}s)", duration_ms as f64 / 1000.0);

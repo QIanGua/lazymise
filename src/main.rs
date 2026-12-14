@@ -165,7 +165,6 @@ fn main() -> Result<()> {
         );
     }
     let (res, mut app) = run_app(&mut terminal, app, rx, &input_handle);
-    let saved = app.state.stats.flush();
 
     input_handle.shutdown();
 
@@ -177,7 +176,7 @@ fn main() -> Result<()> {
     )?;
     terminal.show_cursor()?;
 
-    res.and(saved)
+    res.and(app.state.stats.flush())
 }
 
 #[allow(clippy::disallowed_methods)]
@@ -207,13 +206,19 @@ fn run_stats_cli(
         !reset || dir.is_none() || cwd || project.is_some(),
         "stats --reset with -C requires --cwd or --project"
     );
-    let base = project_directory(dir.unwrap_or_else(|| ".".into()))?;
+    let base = dir.map(project_directory).transpose()?;
     let project_filter = match project {
         Some(p) => {
             anyhow::ensure!(!p.as_os_str().is_empty(), "empty project directory");
-            Some(project_directory(base.join(p))?)
+            Some(project_directory(match base {
+                Some(base) => base.join(p),
+                None => p,
+            })?)
         }
-        None if cwd => Some(base),
+        None if cwd => Some(match base {
+            Some(path) => path,
+            None => project_directory(".".into())?,
+        }),
         None => None,
     };
 

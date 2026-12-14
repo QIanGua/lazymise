@@ -10,8 +10,15 @@ use crate::events::{AppEvent, CommandLogEntry, CommandSource, MiseDataEvent, Mis
 use crate::mise::{MiseClient, MiseExecOutput};
 use crate::model::template::discover_templates;
 
-fn query_result<T>(result: thread::Result<anyhow::Result<T>>) -> anyhow::Result<T> {
-    result.map_err(|_| anyhow::anyhow!("mise query thread panicked"))?
+type QueryResult<T> = Result<T, (&'static [&'static str], anyhow::Error)>;
+
+fn query_result<T>(
+    result: thread::Result<anyhow::Result<T>>,
+    args: &'static [&'static str],
+) -> QueryResult<T> {
+    result
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("mise query thread panicked")))
+        .map_err(|e| (args, e))
 }
 
 /// Non-blocking, generation-aware asynchronous loader for `mise` CLI domains.
@@ -537,21 +544,16 @@ impl MiseLoader {
     fn fetch_env(&self, generation: u64, profile: ProfileSpec) {
         let client = self.client(profile);
         let start = Instant::now();
-        let fallback_cmd = format!(
-            "mise {}",
-            client.build_args(&["env", "--json-extended"]).join(" ")
-        );
-
-        let env = thread::scope(|s| -> anyhow::Result<_> {
+        let env = thread::scope(|s| -> QueryResult<_> {
             let extended = s.spawn(|| client.env_extended_with_output());
             let redacted = s.spawn(|| client.env_redacted());
             let paths = s.spawn(|| client.env_paths());
             let vars = s.spawn(|| client.vars());
             Ok((
-                query_result(extended.join())?,
-                query_result(redacted.join())?,
-                query_result(paths.join())?,
-                query_result(vars.join())?,
+                query_result(extended.join(), &["env", "--json-extended"])?,
+                query_result(redacted.join(), &["env", "--redacted", "--json"])?,
+                query_result(paths.join(), &["env", "--paths"])?,
+                query_result(vars.join(), &["vars", "--json"])?,
             ))
         });
 
@@ -572,8 +574,12 @@ impl MiseLoader {
                     log_entry: Some(log),
                 });
             }
-            Err(err) => {
-                self.emit_error(generation, Domain::Env, fallback_cmd, start, err);
+            Err((args, err)) => {
+                let command = format!(
+                    "mise {}",
+                    crate::runner::foreground::join_shell_words(&client.build_args(args))
+                );
+                self.emit_error(generation, Domain::Env, command, start, err);
             }
         }
     }
@@ -581,15 +587,13 @@ impl MiseLoader {
     fn fetch_config(&self, generation: u64, profile: ProfileSpec) {
         let client = self.client(profile);
         let start = Instant::now();
-        let fallback_cmd = format!(
-            "mise {}",
-            client.build_args(&["config", "ls", "--json"]).join(" ")
-        );
-
-        let config = thread::scope(|s| -> anyhow::Result<_> {
+        let config = thread::scope(|s| -> QueryResult<_> {
             let files = s.spawn(|| client.config_ls_with_output());
             let trust = s.spawn(|| client.trust_show());
-            Ok((query_result(files.join())?, query_result(trust.join())?))
+            Ok((
+                query_result(files.join(), &["config", "ls", "--json"])?,
+                query_result(trust.join(), &["trust", "--show"])?,
+            ))
         });
 
         match config {
@@ -604,8 +608,12 @@ impl MiseLoader {
                     log_entry: Some(log),
                 });
             }
-            Err(err) => {
-                self.emit_error(generation, Domain::Config, fallback_cmd, start, err);
+            Err((args, err)) => {
+                let command = format!(
+                    "mise {}",
+                    crate::runner::foreground::join_shell_words(&client.build_args(args))
+                );
+                self.emit_error(generation, Domain::Config, command, start, err);
             }
         }
     }

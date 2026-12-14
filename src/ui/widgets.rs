@@ -10,11 +10,29 @@ use ratatui::widgets::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::action::ToastLevel;
+use crate::action::{Domain, ToastLevel};
 use crate::app::state::{AppState, TextInput};
 use crate::runner::ansi::{parse_ansi_line, strip_ansi};
 use crate::ui::layout::LayoutMap;
 use crate::ui::theme::{self, glyphs};
+
+pub(super) fn render_domain_error(
+    frame: &mut Frame,
+    state: &AppState,
+    domain: Domain,
+    area: Rect,
+) -> bool {
+    let Some(err) = state.domain_error(domain) else {
+        return false;
+    };
+    frame.render_widget(
+        Paragraph::new(format!("{domain} failed: {err}"))
+            .style(theme::danger())
+            .wrap(Wrap { trim: true }),
+        area,
+    );
+    true
+}
 
 /// Truncate a string cleanly to fit within `max_width` terminal display columns (CJK/emoji safe).
 pub fn truncate_display(text: &str, max_width: usize) -> String {
