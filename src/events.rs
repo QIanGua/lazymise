@@ -19,6 +19,7 @@ pub struct JobId(pub u64);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobStatus {
     Running,
+    Terminating,
     Success { duration_ms: u128 },
     Failed { code: i32, duration_ms: u128 },
     Killed { duration_ms: u128 },
@@ -26,7 +27,7 @@ pub enum JobStatus {
 
 impl JobStatus {
     pub fn is_running(&self) -> bool {
-        matches!(self, JobStatus::Running)
+        matches!(self, JobStatus::Running | JobStatus::Terminating)
     }
 }
 
@@ -92,6 +93,9 @@ pub enum RunnerEvent {
         job_id: JobId,
         pid: Option<u32>,
     },
+    Terminating {
+        job_id: JobId,
+    },
     Output {
         job_id: JobId,
         line: JobOutputLine,
@@ -151,7 +155,7 @@ pub enum MisePayload {
     Deps(Vec<DepEntry>),
     Templates(Vec<WorkspaceTemplate>),
     Error {
-        domain: Domain,
+        target: Option<String>,
         message: String,
     },
 }

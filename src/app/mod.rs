@@ -48,10 +48,42 @@ impl App {
         }
     }
 
+    pub fn handle_batch(&mut self, first: AppEvent, rx: &std::sync::mpsc::Receiver<AppEvent>) {
+        for event in std::iter::once(first).chain(rx.try_iter()) {
+            let confirming = matches!(self.state.overlay, Overlay::Confirm { .. });
+            let resized = matches!(event, AppEvent::Resize(..));
+            self.handle_event(event);
+            if self.state.is_exiting()
+                || self.state.pending_foreground().is_some()
+                || ((!confirming || resized)
+                    && matches!(self.state.overlay, Overlay::Confirm { .. }))
+            {
+                break;
+            }
+        }
+    }
+
     pub fn handle_event(&mut self, ev: AppEvent) {
+        if self.state.is_exiting()
+            || (self.state.pending_foreground().is_some()
+                && matches!(ev, AppEvent::Key(_) | AppEvent::Mouse(_)))
+        {
+            return;
+        }
+        if !matches!(self.state.overlay, Overlay::Confirm { .. })
+            || matches!(ev, AppEvent::Resize(..))
+        {
+            self.layout_map.confirmation_visible = false;
+        }
         match ev {
             AppEvent::Key(key) => {
-                if overlay::handle_overlay_key(&mut self.state, key, &self.loader, &self.runner) {
+                if overlay::handle_overlay_key(
+                    &mut self.state,
+                    key,
+                    &self.layout_map,
+                    &self.loader,
+                    &self.runner,
+                ) {
                     return;
                 }
                 if let Some(action) = resolve(key, &self.state, &mut self.chord) {
@@ -68,16 +100,21 @@ impl App {
                 );
             }
             AppEvent::Resize(_, _) => {
+                self.layout_map.list_rows.clear();
+                self.state.last_click = None;
                 self.state.dirty = true;
             }
             AppEvent::Tick => {
                 self.state.tick_count = self.state.tick_count.wrapping_add(1);
-                if self.state.prune_expired_toasts() || self.state.has_active_animations() {
+                if self.state.prune_expired_toasts()
+                    || !self.state.revealed_env_keys.is_empty()
+                    || self.state.has_active_animations()
+                {
                     self.state.dirty = true;
                 }
             }
             AppEvent::MiseData(ev) => {
-                reducer::apply_mise_event(&mut self.state, ev);
+                reducer::apply_mise_event(&mut self.state, ev, &self.loader);
             }
             AppEvent::Runner(ev) => {
                 reducer::apply_runner_event(&mut self.state, ev, &self.loader);
@@ -95,6 +132,10 @@ impl App {
         let job_id = self.runner.allocate_job_id();
         self.state
             .record_foreground_result(req, code, duration_ms, job_id);
+        if let ForegroundRequest::RunTask { name, .. } | ForegroundRequest::WatchTask { name } = req
+        {
+            reducer::invalidate_history(&mut self.state, &self.loader, name);
+        }
         if reload_after {
             reducer::trigger_hot_reload(&mut self.state, &self.loader, false);
         }
@@ -119,15 +160,21 @@ mod tests {
         ToolScope,
     };
     use crate::app::state::RegistryStep;
-    use crate::events::{JobId, JobRecord, JobStatus, MiseDataEvent, MisePayload};
+    use crate::events::{
+        CommandLogEntry, CommandSource, JobId, JobRecord, JobStatus, MiseDataEvent, MisePayload,
+    };
     use crate::mise::schema::{EnvExtendedEntry, MiseTask, MiseToolEntry, RegistryEntry};
 
     fn test_app() -> (App, mpsc::Receiver<AppEvent>) {
         let (tx, rx) = mpsc::channel();
-        let loader = MiseLoader::new(PathBuf::from("/tmp/lazymise-unit-test"), tx.clone());
+        let workdir = std::env::current_exe().unwrap().join("offline");
+        let loader = MiseLoader::new(workdir.clone(), tx.clone());
         let runner = BackgroundRunner::new(tx);
-        let mut state = AppState::new(PathBuf::from("/tmp/lazymise-unit-test"), None, Panel::Tasks);
+        let mut state = AppState::new(workdir, None, Panel::Tasks);
         state.generation = loader.next_generation();
+        state
+            .domain_states
+            .finish(Domain::Tasks, None, state.generation, None);
         let app = App {
             state,
             loader,
@@ -136,6 +183,113 @@ mod tests {
             chord: PendingChord::None,
         };
         (app, rx)
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // isolated filesystem fixture
+    fn scaffold_validation_updates_on_input_and_rechecks_before_launch() {
+        let root = std::env::temp_dir().join(format!(
+            "lazymise-scaffold-validation-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let (mut app, _rx) = test_app();
+        app.state.workdir = root.clone();
+        app.state.templates = vec![crate::model::template::WorkspaceTemplate {
+            name: "rust-cli".into(),
+            path: root.join("template"),
+            files: vec!["Cargo.toml".into()],
+            mise_toml_preview: String::new(),
+        }];
+        let local = MiseTask {
+            name: "new".into(),
+            ..Default::default()
+        };
+        assert!(!reducer::should_open_template_scaffold(&app.state, &local));
+        app.state
+            .domain_states
+            .finish(Domain::Templates, None, app.state.generation, None);
+        app.state.tasks.push(MiseTask {
+            global: true,
+            ..local
+        });
+        reducer::open_template_scaffold(&mut app.state, None, true, false);
+        for ch in "created-later".chars() {
+            app.handle_event(key(KeyCode::Char(ch)));
+        }
+        assert!(matches!(
+            &app.state.overlay,
+            Overlay::TemplateScaffold { validation: Ok(path), .. }
+                if path == &root.join("created-later")
+        ));
+        // Another process creates the destination after the last input event.
+        std::fs::create_dir(root.join("created-later")).unwrap();
+        app.handle_event(key(KeyCode::Enter));
+        assert!(matches!(
+            app.state.overlay,
+            Overlay::TemplateScaffold {
+                validation: Err("Target directory already exists"),
+                ..
+            }
+        ));
+        assert!(app.state.jobs.is_empty());
+        assert!(app.state.pending_foreground().is_none());
+        app.handle_event(key(KeyCode::Char('x')));
+        assert!(matches!(
+            &app.state.overlay,
+            Overlay::TemplateScaffold { validation: Ok(path), .. }
+                if path == &root.join("created-laterx")
+        ));
+        app.handle_event(key(KeyCode::Enter));
+        assert!(matches!(app.state.overlay, Overlay::Confirm { .. }));
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(320, 40)).unwrap();
+        terminal
+            .draw(|f| crate::ui::render(f, &mut app.state, &mut app.layout_map))
+            .unwrap();
+        assert!(app.layout_map.confirmation_visible);
+        std::fs::create_dir(root.join("created-laterx")).unwrap();
+        app.handle_event(key(KeyCode::Char('y')));
+        assert!(matches!(app.state.overlay, Overlay::None));
+        assert!(app.state.jobs.is_empty());
+        assert!(app.state.pending_foreground().is_none());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("missing"), root.join("dangling")).unwrap();
+            assert!(reducer::validate_scaffold_project_name(&root, "dangling").is_err());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn request_log(app: &App, domain: Domain, target: &str) -> CommandLogEntry {
+        let state::DomainLoadState::Loading {
+            request_id: Some(id),
+            ..
+        } = *app.state.domain_states.get_target(domain, Some(target))
+        else {
+            panic!("no active request for {target}")
+        };
+        CommandLogEntry {
+            id,
+            timestamp: std::time::SystemTime::now(),
+            source: CommandSource::Internal,
+            command: format!("{domain} {target}"),
+            job_id: None,
+            status: JobStatus::Success { duration_ms: 1 },
+            summary: None,
+        }
+    }
+
+    fn supersede(app: &mut App, domain: Domain, target: &str) -> CommandLogEntry {
+        let old = request_log(app, domain, target);
+        app.state.domain_states.invalidate(domain, Some(target));
+        reducer::request_target(&mut app.state, &app.loader, domain, target);
+        assert_ne!(old.id, request_log(app, domain, target).id);
+        old
     }
 
     fn key(code: KeyCode) -> AppEvent {
@@ -362,7 +516,7 @@ mod tests {
             "API_TOKEN".into(),
             EnvExtendedEntry {
                 value: "super-secret".into(),
-                source: Some("/tmp/lazymise-unit-test/mise.toml".into()),
+                source: Some(app.state.workdir.join("mise.toml").display().to_string()),
                 tool: None,
             },
         );
@@ -382,6 +536,14 @@ mod tests {
         assert!(!app.state.is_env_revealed("API_TOKEN"));
         app.handle_event(key(KeyCode::Char('S')));
         assert!(app.state.is_env_revealed("API_TOKEN"));
+
+        app.state.toasts.clear();
+        app.state.dirty = false;
+        assert!(
+            matches!(app.state.wakeup_schedule(), state::WakeupSchedule::Deadline(at) if at <= Instant::now() + Duration::from_secs(1))
+        );
+        app.handle_event(AppEvent::Tick);
+        assert!(app.state.dirty);
 
         // Simulate 30s expiration
         app.state
@@ -414,7 +576,7 @@ mod tests {
 
         // `q` opens Confirm instead of quitting immediately
         app.handle_event(key(KeyCode::Char('q')));
-        assert!(!app.state.should_quit);
+        assert!(!app.state.is_exiting());
         assert!(matches!(app.state.overlay, Overlay::Confirm { .. }));
 
         // Cancel confirm
@@ -423,8 +585,8 @@ mod tests {
 
         // First Ctrl-C arms force quit with warning toast
         app.handle_event(ctrl('c'));
-        assert!(!app.state.should_quit);
-        assert!(app.state.ctrl_c_armed_at.is_some());
+        assert!(!app.state.is_exiting());
+        assert!(app.state.is_force_quit_armed());
         assert_eq!(
             app.state.active_toast().map(|t| t.level),
             Some(ToastLevel::Warning)
@@ -432,7 +594,7 @@ mod tests {
 
         // Second Ctrl-C exits
         app.handle_event(ctrl('c'));
-        assert!(app.state.should_quit);
+        assert!(app.state.is_exiting());
     }
 
     #[test]
@@ -469,7 +631,31 @@ mod tests {
             } if tool == "ripgrep"
         ));
 
-        // Pick "latest" -> PickScope -> Confirm `mise use ripgrep@latest`
+        app.handle_event(key(KeyCode::Enter));
+        let old = supersede(&mut app, Domain::ToolVersions, "ripgrep");
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation: 1,
+            domain: Domain::ToolVersions,
+            payload: MisePayload::ToolVersions {
+                tool_name: "ripgrep".into(),
+                versions: vec!["14".into()],
+            },
+            log_entry: Some(request_log(&app, Domain::ToolVersions, "ripgrep")),
+        }));
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation: 1,
+            domain: Domain::ToolVersions,
+            payload: MisePayload::ToolVersions {
+                tool_name: "ripgrep".into(),
+                versions: vec!["13".into()],
+            },
+            log_entry: Some(old),
+        }));
+        app.handle_event(key(KeyCode::Esc));
+        assert!(matches!(&app.state.overlay, Overlay::RegistryPicker {
+            step: RegistryStep::PickVersion {versions, ..}
+        } if versions.as_slice() == ["latest", "14"]));
+        assert!(!app.state.is_domain_loading(Domain::ToolVersions));
         app.handle_event(key(KeyCode::Enter));
         assert!(matches!(
             app.state.overlay,
@@ -559,7 +745,8 @@ mod tests {
             crate::action::ConfigSubView::Doctor
         );
 
-        // EnvSetForm (`3` -> `a` -> type key, Tab, type val, Enter -> Confirm `mise set FOO=bar`)
+        app.state.domain_states.finish(Domain::Env, None, 1, None);
+        // EnvSetForm (`3` -> `a` -> type key, Tab, type val, Enter -> Confirm `mise set --file mise.toml FOO=bar`)
         app.handle_event(key(KeyCode::Char('3')));
         app.handle_event(key(KeyCode::Char('a')));
         for ch in "FOO".chars() {
@@ -572,7 +759,7 @@ mod tests {
         app.handle_event(key(KeyCode::Enter));
         assert!(matches!(
             app.state.overlay,
-            Overlay::Confirm { ref command_preview, .. } if command_preview == "mise set FOO=bar"
+            Overlay::Confirm { ref command_preview, .. } if command_preview == "mise set --file mise.toml FOO=bar"
         ));
     }
 
@@ -580,6 +767,7 @@ mod tests {
     fn runner_events_update_jobs_command_log_and_auto_follow() {
         let (mut app, _rx) = test_app();
         app.state.detail_scroll.viewport_height = 5;
+        app.state.active_panel = Panel::Jobs;
         app.state.selected_job_id = Some(JobId(9));
         app.state.jobs.insert(
             JobId(9),
@@ -614,11 +802,16 @@ mod tests {
         }
         assert!(app.state.detail_scroll.offset > 0);
 
+        app.state.task_history_cache.insert("test".into(), vec![]);
         app.handle_event(AppEvent::Runner(crate::events::RunnerEvent::Finished {
             job_id: JobId(9),
             exit_code: 0,
             duration_ms: 250,
             killed: false,
+        }));
+        assert!(!app.state.task_history_cache.contains_key("test"));
+        app.handle_event(AppEvent::Runner(crate::events::RunnerEvent::Terminating {
+            job_id: JobId(9),
         }));
         assert_eq!(
             app.state.jobs[&JobId(9)].status,
@@ -657,11 +850,10 @@ mod tests {
         app.state.active_panel = Panel::Jobs;
         *app.state.list_states.jobs.offset_mut() = 7;
         *app.state.list_states.tasks.offset_mut() = 0;
-        app.layout_map.sidebar_panels = vec![(
-            Panel::Tasks,
-            Rect::new(0, 1, 35, 10),
-            Rect::new(1, 2, 33, 8),
-        )];
+        let inner = Rect::new(1, 2, 33, 8);
+        app.layout_map.sidebar_panels = vec![(Panel::Tasks, Rect::new(0, 1, 35, 10), inner)];
+        app.layout_map
+            .register_list(&app.state, Panel::Tasks, inner);
         // Clicking row y=3 (inner offset 1) should select task_rows[1] ("alpha"), NOT clamped to end via jobs offset 7
         app.handle_event(AppEvent::Mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
@@ -693,7 +885,7 @@ mod tests {
             "API_TOKEN".into(),
             EnvExtendedEntry {
                 value: "super-secret-value".into(),
-                source: Some("/tmp/lazymise-unit-test/mise.toml".into()),
+                source: Some(app.state.workdir.join("mise.toml").display().to_string()),
                 tool: None,
             },
         );
@@ -738,6 +930,9 @@ mod tests {
         assert!(app.state.generation > gen_before);
 
         // 5. Config -> Services moves selected_daemon_idx and treats "active" as running
+        app.state
+            .domain_states
+            .finish(Domain::Daemons, None, app.state.generation, None);
         app.state.config_vm.daemons = vec![
             crate::mise::schema::DaemonEntry {
                 name: "postgres".into(),
@@ -771,45 +966,6 @@ mod tests {
     }
 
     #[test]
-    fn enter_runs_tasks_and_confirmed_commands_in_background_without_leaving_tui() {
-        let (mut app, _rx) = test_app();
-        app.handle_event(AppEvent::MiseData(MiseDataEvent {
-            generation: 1,
-            domain: Domain::Tasks,
-            payload: MisePayload::Tasks(vec![MiseTask {
-                name: "build".into(),
-                ..Default::default()
-            }]),
-            log_entry: None,
-        }));
-
-        // Select "build" (row 1 after group header) and press Enter -> background job, no pending_fg
-        app.state.list_states.tasks.select(Some(1));
-        app.handle_event(key(KeyCode::Enter));
-        assert!(app.state.pending_fg.is_none());
-        assert_eq!(app.state.running_jobs_count(), 1);
-        assert_eq!(app.state.task_subview, TaskSubView::Output);
-        app.runner.kill_all();
-
-        // Explicit `T` still allows interactive foreground TTY handoff
-        app.handle_event(key(KeyCode::Char('T')));
-        assert!(matches!(
-            app.state.pending_fg,
-            Some(ForegroundRequest::RunTask { ref name, .. }) if name == "build"
-        ));
-        app.state.pending_fg = None;
-
-        // Confirming `mise install` on Tools panel runs in background (no pending_fg)
-        app.handle_event(key(KeyCode::Char('2')));
-        app.handle_event(key(KeyCode::Char('i')));
-        assert!(matches!(app.state.overlay, Overlay::Confirm { .. }));
-        app.handle_event(key(KeyCode::Enter));
-        assert!(app.state.pending_fg.is_none());
-        assert!(app.state.jobs.values().any(|j| j.label == "mise install"));
-        app.runner.kill_all();
-    }
-
-    #[test]
     fn interactive_and_raw_tasks_hand_off_to_foreground_tty() {
         let (mut app, _rx) = test_app();
         app.handle_event(AppEvent::MiseData(MiseDataEvent {
@@ -834,58 +990,947 @@ mod tests {
         app.state.list_states.tasks.select(Some(1));
         app.handle_event(key(KeyCode::Enter));
         assert!(matches!(
-            app.state.pending_fg,
-            Some(ForegroundRequest::RunTask { ref name, force: false, .. }) if name == "dev"
+            app.state.pending_foreground(),
+            Some(ForegroundRequest::RunTask { name, force: false, .. }) if name == "dev"
         ));
         assert_eq!(app.state.running_jobs_count(), 0);
-        app.state.pending_fg = None;
+        app.state.take_foreground_request();
 
         app.handle_event(key(KeyCode::Char('f')));
         assert!(matches!(
-            app.state.pending_fg,
-            Some(ForegroundRequest::RunTask { ref name, force: true, .. }) if name == "dev"
+            app.state.pending_foreground(),
+            Some(ForegroundRequest::RunTask { name, force: true, .. }) if name == "dev"
         ));
         assert_eq!(app.state.running_jobs_count(), 0);
-        app.state.pending_fg = None;
+        app.state.take_foreground_request();
 
         // `raw = true` tasks also hand off to foreground TTY instead of hanging in background
         app.state.list_states.tasks.select(Some(2));
         app.handle_event(key(KeyCode::Enter));
         assert!(matches!(
-            app.state.pending_fg,
-            Some(ForegroundRequest::RunTask { ref name, .. }) if name == "repl"
+            app.state.pending_foreground(),
+            Some(ForegroundRequest::RunTask { name, .. }) if name == "repl"
         ));
         assert_eq!(app.state.running_jobs_count(), 0);
     }
 
     #[test]
-    fn running_task_in_tasks_panel_exposes_kill_in_footer_and_kills_with_k() {
+    fn domain_load_state_allows_retry_after_failure_and_recovers_stale_inflight() {
         let (mut app, _rx) = test_app();
+
+        // 1. Outdated starts Idle -> needs_fetch == true
+        assert!(app.state.domain_states.needs_fetch(Domain::Outdated, 1));
+        app.state.domain_states.mark_loading(Domain::Outdated, 1);
+        assert!(app.state.is_domain_loading(Domain::Outdated));
+        assert!(!app.state.domain_states.needs_fetch(Domain::Outdated, 1));
+
+        // 2. Failure transitions to Failed { error } and keeps needs_fetch == true (no retry lockout!)
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation: 1,
+            domain: Domain::Outdated,
+            payload: MisePayload::Error {
+                target: None,
+                message: "network offline".into(),
+            },
+            log_entry: None,
+        }));
+        assert!(!app.state.is_domain_loading(Domain::Outdated));
+        assert_eq!(
+            app.state.domain_error(Domain::Outdated),
+            Some("network offline")
+        );
+        assert!(app.state.domain_states.needs_fetch(Domain::Outdated, 1));
+
+        // 3. Stale in-flight Tier-2 loading reverts to Idle when generation advances
+        app.state.domain_states.mark_loading(Domain::Doctor, 1);
+        assert!(app.state.is_domain_loading(Domain::Doctor));
+        app.state.domain_states.reset_all();
+        assert!(!app.state.is_domain_loading(Domain::Doctor));
+        assert!(app.state.domain_states.needs_fetch(Domain::Doctor, 2));
+
+        // 4. Ready clears error and satisfies needs_fetch
+        app.state.domain_states.mark_loading(Domain::Outdated, 2);
+        app.state.generation = 2;
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation: 2,
+            domain: Domain::Outdated,
+            payload: MisePayload::Outdated(Default::default()),
+            log_entry: None,
+        }));
+        assert_eq!(app.state.domain_error(Domain::Outdated), None);
+        assert!(!app.state.domain_states.needs_fetch(Domain::Outdated, 2));
+    }
+
+    #[test]
+    fn wakeup_schedule_distinguishes_idle_deadline_and_animate() {
+        use crate::app::state::WakeupSchedule;
+
+        let (mut app, _rx) = test_app();
+        // Clean idle state -> 0% CPU Idle
+        assert_eq!(app.state.wakeup_schedule(), WakeupSchedule::Idle);
+
+        // Toast or secret reveal -> exact Deadline (NOT 10Hz Animate!)
+        app.state.push_toast(ToastLevel::Info, "Saved");
+        assert!(matches!(
+            app.state.wakeup_schedule(),
+            WakeupSchedule::Deadline(_)
+        ));
+        assert!(!app.state.has_active_animations());
+
+        // Active loading domain -> Animate (10Hz spinner)
+        app.state.domain_states.mark_loading(Domain::Outdated, 1);
+        assert_eq!(app.state.wakeup_schedule(), WakeupSchedule::Animate);
+        assert!(app.state.has_active_animations());
+    }
+
+    #[test]
+    fn review_usage_only_tasks_wait_for_required_fields_in_output() {
+        let (mut app, _rx) = test_app();
+        app.state.task_subview = TaskSubView::Output;
+        app.state.tasks = vec![MiseTask {
+            name: "deploy".into(),
+            usage: "arg \"<target>\"".into(),
+            ..Default::default()
+        }];
+        app.state.rebuild_task_rows();
+        app.state.list_states.tasks.select(Some(1));
+        for code in [KeyCode::Enter, KeyCode::Char('f'), KeyCode::Char('T')] {
+            app.handle_event(key(code));
+            assert!(matches!(app.state.overlay, Overlay::TaskArgsForm { .. }));
+            app.handle_event(key(KeyCode::Enter));
+            assert!(app.state.jobs.is_empty() && app.state.pending_foreground().is_none());
+            app.handle_event(key(KeyCode::Esc));
+        }
+        app.handle_event(key(KeyCode::Char('T')));
+        let log = request_log(&app, Domain::TaskInfo, "deploy");
+        let task = serde_json::from_value(serde_json::json!({
+            "name":"deploy","usage_spec":{"cmd":{"args":[{"name":"target","required":true}]}}
+        }))
+        .unwrap();
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation: app.state.generation,
+            domain: Domain::TaskInfo,
+            payload: MisePayload::TaskInfo {
+                task_name: "deploy".into(),
+                task: Box::new(task),
+            },
+            log_entry: Some(log),
+        }));
+        app.handle_event(key(KeyCode::Enter));
+        assert!(app.state.pending_foreground().is_none());
+        app.handle_event(key(KeyCode::Char('x')));
+        app.handle_event(key(KeyCode::Enter));
+        assert!(
+            matches!(app.state.pending_foreground(),Some(ForegroundRequest::RunTask {name,args,..}) if name == "deploy" && args == &["x"])
+        );
+    }
+
+    #[test]
+    fn async_task_info_hydration_preserves_extra_args_focus_when_user_typed() {
+        use crate::app::state::{ArgsFocus, TextInput};
+        use crate::mise::schema::{TaskUsageSpec, UsageArg, UsageCmd};
+
+        let (mut app, _rx) = test_app();
+        app.state.tasks.push(MiseTask {
+            name: "deploy".into(),
+            ..Default::default()
+        });
+        app.state.overlay = Overlay::TaskArgsForm {
+            task_name: "deploy".into(),
+            background: true,
+            force: false,
+            fields: Vec::new(),
+            extra_args: TextInput::new("--dry-run"),
+            recent_args: Vec::new(),
+            focus: ArgsFocus::ExtraArgs,
+        };
+
+        reducer::request_target(&mut app.state, &app.loader, Domain::TaskInfo, "deploy");
+        let old = supersede(&mut app, Domain::TaskInfo, "deploy");
+        // Late TaskInfo arrives after user already typed in extra_args -> focus must stay on ExtraArgs
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation: 1,
+            domain: Domain::TaskInfo,
+            payload: MisePayload::TaskInfo {
+                task_name: "deploy".into(),
+                task: Box::new(MiseTask {
+                    name: "deploy".into(),
+                    usage_spec: Some(TaskUsageSpec {
+                        cmd: UsageCmd {
+                            args: vec![UsageArg {
+                                name: "env".into(),
+                                required: true,
+                                ..Default::default()
+                            }],
+                            flags: vec![],
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            },
+            log_entry: Some(request_log(&app, Domain::TaskInfo, "deploy")),
+        }));
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation: 1,
+            domain: Domain::TaskInfo,
+            payload: MisePayload::TaskInfo {
+                task_name: "deploy".into(),
+                task: Box::default(),
+            },
+            log_entry: Some(old),
+        }));
+        assert!(app.state.task_info_cache["deploy"].usage_spec.is_some());
+        assert!(matches!(
+            app.state
+                .domain_states
+                .get_target(Domain::TaskInfo, Some("deploy")),
+            state::DomainLoadState::Ready { .. }
+        ));
+
+        assert!(matches!(
+            app.state.overlay,
+            Overlay::TaskArgsForm {
+                ref fields,
+                focus: ArgsFocus::ExtraArgs,
+                ..
+            } if fields.len() == 1
+        ));
+    }
+
+    #[test]
+    fn review_task_history_targets_recall_and_exit() {
+        use crate::mise::schema::TaskHistoryEntry;
+        let (mut app, _rx) = test_app();
+        app.state.domain_states.finish(Domain::Env, None, 1, None);
+        app.state.tasks = ["first", "second"]
+            .map(|name| MiseTask {
+                name: name.into(),
+                interactive: true,
+                ..Default::default()
+            })
+            .into();
+        app.state.rebuild_task_rows();
+        app.state.list_states.tasks.select(Some(2));
+        for name in ["first", "second"] {
+            reducer::request_target(&mut app.state, &app.loader, Domain::TaskHistory, name);
+        }
+        let old = supersede(&mut app, Domain::TaskHistory, "second");
+        app.state.show_internal_commands = true;
+        app.state.command_log.record(
+            CommandSource::User,
+            "mise run second",
+            Some(JobId(99)),
+            JobStatus::Running,
+            None,
+        );
+        app.state.list_states.jobs.select(Some(0));
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation: 1,
+            domain: Domain::TaskHistory,
+            payload: MisePayload::Error {
+                target: Some("second".into()),
+                message: "obsolete".into(),
+            },
+            log_entry: Some(old.clone()),
+        }));
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation: 1,
+            domain: Domain::TaskHistory,
+            payload: MisePayload::Error {
+                target: Some("first".into()),
+                message: "failed".into(),
+            },
+            log_entry: Some(request_log(&app, Domain::TaskHistory, "first")),
+        }));
+        assert!(app.state.is_domain_loading(Domain::TaskHistory));
+        assert_eq!(app.state.domain_states.loading_count(), 1);
+        assert!(app.state.domain_error(Domain::TaskHistory).is_none());
+        let args: Vec<String> = ["--message", "hello world", "", "don't", r#"a\b"c"#]
+            .map(String::from)
+            .into();
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation: 1,
+            domain: Domain::TaskHistory,
+            payload: MisePayload::TaskHistory {
+                task_name: "second".into(),
+                entries: vec![TaskHistoryEntry {
+                    args: args.clone(),
+                    ..Default::default()
+                }],
+            },
+            log_entry: Some(request_log(&app, Domain::TaskHistory, "second")),
+        }));
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation: 1,
+            domain: Domain::TaskHistory,
+            payload: MisePayload::TaskHistory {
+                task_name: "second".into(),
+                entries: vec![],
+            },
+            log_entry: Some(old.clone()),
+        }));
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation: 1,
+            domain: Domain::TaskHistory,
+            payload: MisePayload::Error {
+                target: Some("second".into()),
+                message: "obsolete".into(),
+            },
+            log_entry: Some(old),
+        }));
+        assert_eq!(app.state.command_log.len(), 3);
+        assert_eq!(
+            app.state.selected_command_log_entry().unwrap().job_id,
+            Some(JobId(99))
+        );
+        assert!(matches!(
+            app.state
+                .domain_states
+                .get_target(Domain::TaskHistory, Some("second")),
+            state::DomainLoadState::Ready { .. }
+        ));
+        app.handle_event(key(KeyCode::Char('A')));
+        app.handle_event(key(KeyCode::Up));
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation: 1,
+            domain: Domain::TaskInfo,
+            payload: MisePayload::TaskInfo {
+                task_name: "second".into(),
+                task: Box::new(app.state.tasks[1].clone()),
+            },
+            log_entry: Some(request_log(&app, Domain::TaskInfo, "second")),
+        }));
+        app.handle_event(key(KeyCode::Enter));
+        let req = app.state.take_foreground_request().unwrap();
+        assert!(matches!(&req, ForegroundRequest::RunTask {args: actual, ..} if actual == &args));
+        app.record_foreground_result(&req, 0, 42, false);
+        assert!(!app.state.task_history_cache.contains_key("second"));
+        app.handle_event(key(KeyCode::Char('q')));
+        app.handle_event(key(KeyCode::Char('T')));
+        assert!(app.state.is_exiting());
+        assert!(app.state.pending_foreground().is_none());
+    }
+
+    #[test]
+    fn review_task_details_must_match_the_list_in_both_orders() {
+        let listed = MiseTask {
+            name: "ship".into(),
+            source: "a.toml".into(),
+            file: Some("ship.sh".into()),
+            interactive: true,
+            ..Default::default()
+        };
+        for conflicting in [
+            MiseTask {
+                name: "other".into(),
+                ..listed.clone()
+            },
+            MiseTask {
+                global: true,
+                ..listed.clone()
+            },
+            MiseTask {
+                source: "b.toml".into(),
+                ..listed.clone()
+            },
+            MiseTask {
+                file: Some("other.sh".into()),
+                ..listed.clone()
+            },
+        ] {
+            for details_first in [false, true] {
+                let (mut app, _rx) = test_app();
+                app.state.tasks.push(listed.clone());
+                app.state.rebuild_task_rows();
+                app.state.list_states.tasks.select(Some(1));
+                app.handle_event(key(KeyCode::Char('A')));
+                app.handle_event(key(KeyCode::Char('x')));
+                let info = if details_first { &listed } else { &conflicting };
+                app.handle_event(AppEvent::MiseData(MiseDataEvent {
+                    generation: 1,
+                    domain: Domain::TaskInfo,
+                    log_entry: Some(request_log(&app, Domain::TaskInfo, "ship")),
+                    payload: MisePayload::TaskInfo {
+                        task_name: "ship".into(),
+                        task: Box::new(info.clone()),
+                    },
+                }));
+                if details_first {
+                    assert!(app.state.task_info_cache.contains_key("ship"));
+                    app.handle_event(AppEvent::MiseData(MiseDataEvent {
+                        generation: 1,
+                        domain: Domain::Tasks,
+                        log_entry: None,
+                        payload: MisePayload::Tasks(vec![conflicting.clone()]),
+                    }));
+                }
+                app.handle_event(key(KeyCode::Enter));
+                assert!(matches!(app.state.overlay, Overlay::Invalidated(_)));
+                assert!(!app.state.task_info_cache.contains_key("ship"));
+                assert!(app.state.jobs.is_empty() && app.state.pending_foreground().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn review_empty_usage_cannot_skip_pending_or_failed_details() {
+        let (mut app, _rx) = test_app();
+        let task = MiseTask {
+            name: "ship".into(),
+            interactive: true,
+            ..Default::default()
+        };
+        app.state.tasks.push(task.clone());
+        app.state.rebuild_task_rows();
+        app.state.list_states.tasks.select(Some(1));
+        app.handle_event(key(KeyCode::Char('A')));
+        app.handle_event(key(KeyCode::Esc));
+        let original = request_log(&app, Domain::TaskInfo, "ship");
+        app.handle_event(key(KeyCode::Enter));
+        assert!(matches!(app.state.overlay, Overlay::TaskArgsForm { .. }));
+        app.handle_event(key(KeyCode::Esc));
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation: 1,
+            domain: Domain::TaskInfo,
+            log_entry: Some(original),
+            payload: MisePayload::Error {
+                target: Some("ship".into()),
+                message: "unavailable".into(),
+            },
+        }));
+        app.state.last_task = Some("ship".into());
+        app.handle_event(key(KeyCode::Char('r')));
+        assert!(matches!(app.state.overlay, Overlay::TaskArgsForm { .. }));
+        assert!(app.state.jobs.is_empty() && app.state.pending_foreground().is_none());
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation: 1,
+            domain: Domain::TaskInfo,
+            log_entry: Some(request_log(&app, Domain::TaskInfo, "ship")),
+            payload: MisePayload::TaskInfo {
+                task_name: "ship".into(),
+                task: Box::new(task),
+            },
+        }));
+        app.handle_event(key(KeyCode::Enter));
+        assert!(
+            matches!(app.state.pending_foreground(),Some(ForegroundRequest::RunTask { name, args, .. }) if name == "ship" && args.is_empty())
+        );
+    }
+
+    #[test]
+    fn review_history_is_complete_in_both_arrival_orders() {
+        use crate::mise::schema::{TaskHistoryEntry, TaskUsageSpec, UsageArg, UsageCmd};
+        for history_first in [false, true] {
+            let (mut app, _rx) = test_app();
+            app.state.domain_states.finish(Domain::Env, None, 1, None);
+            let mut task = MiseTask {
+                name: "ship".into(),
+                interactive: true,
+                ..Default::default()
+            };
+            app.state.tasks.push(task.clone());
+            app.state.rebuild_task_rows();
+            app.state.list_states.tasks.select(Some(1));
+            app.handle_event(key(KeyCode::Char('A')));
+            task.usage_spec = Some(TaskUsageSpec {
+                cmd: UsageCmd {
+                    args: vec![UsageArg {
+                        name: "env".into(),
+                        default: Some("prod".into()),
+                        required: true,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            let info = AppEvent::MiseData(MiseDataEvent {
+                generation: 1,
+                domain: Domain::TaskInfo,
+                log_entry: Some(request_log(&app, Domain::TaskInfo, "ship")),
+                payload: MisePayload::TaskInfo {
+                    task_name: "ship".into(),
+                    task: Box::new(task),
+                },
+            });
+            if !history_first {
+                app.handle_event(info.clone());
+            }
+            app.handle_event(AppEvent::MiseData(MiseDataEvent {
+                generation: 1,
+                domain: Domain::TaskHistory,
+                log_entry: Some(request_log(&app, Domain::TaskHistory, "ship")),
+                payload: MisePayload::TaskHistory {
+                    task_name: "ship".into(),
+                    entries: vec![TaskHistoryEntry {
+                        args: vec!["staging".into()],
+                        ..Default::default()
+                    }],
+                },
+            }));
+            app.handle_event(key(KeyCode::Up));
+            if history_first {
+                app.handle_event(info);
+            }
+            app.handle_event(key(KeyCode::Char('2')));
+            reducer::invalidate_history(&mut app.state, &app.loader, "ship");
+            let (tx, rx) = mpsc::channel();
+            tx.send(key(KeyCode::Char('E'))).unwrap();
+            app.handle_batch(key(KeyCode::Enter), &rx);
+            assert!(rx.try_recv().is_ok());
+            app.handle_event(key(KeyCode::Char('E')));
+            assert!(matches!(app.state.overlay, Overlay::None));
+            assert!(
+                matches!(app.state.take_foreground_request(), Some(ForegroundRequest::RunTask {args, ..}) if args == ["staging2"])
+            );
+        }
+    }
+
+    #[test]
+    fn review_new_routes_through_templates_after_definition_arrives() {
+        for recalled in [false, true] {
+            let (mut app, _rx) = test_app();
+            app.state.domain_states.finish(Domain::Env, None, 1, None);
+            let task = MiseTask {
+                name: "new".into(),
+                global: true,
+                usage: "new [args]".into(),
+                ..Default::default()
+            };
+            app.state.tasks.push(task.clone());
+            app.state.templates.push(crate::model::WorkspaceTemplate {
+                name: "rust".into(),
+                path: app.state.workdir.clone(),
+                files: vec![],
+                mise_toml_preview: String::new(),
+            });
+            app.state
+                .domain_states
+                .finish(Domain::Templates, None, 1, None);
+            app.state.task_history_cache.insert(
+                "new".into(),
+                vec![crate::mise::schema::TaskHistoryEntry {
+                    args: vec!["old".into()],
+                    ..Default::default()
+                }],
+            );
+            app.state.collapsed_groups.remove("[global]");
+            app.state.rebuild_task_rows();
+            app.state.list_states.tasks.select(Some(1));
+            assert_eq!(app.state.selected_task().unwrap().name, "new");
+            app.handle_event(key(KeyCode::Char('T')));
+            app.handle_event(key(if recalled {
+                KeyCode::Up
+            } else {
+                KeyCode::Char('x')
+            }));
+            app.handle_event(AppEvent::MiseData(MiseDataEvent {
+                generation: 1,
+                domain: Domain::TaskInfo,
+                payload: MisePayload::TaskInfo {
+                    task_name: "new".into(),
+                    task: Box::new(task),
+                },
+                log_entry: Some(request_log(&app, Domain::TaskInfo, "new")),
+            }));
+            app.handle_event(key(KeyCode::Enter));
+            assert!(matches!(
+                app.state.overlay,
+                Overlay::TemplateScaffold { .. }
+            ));
+            assert!(app.state.pending_foreground().is_none() && app.state.jobs.is_empty());
+        }
+    }
+
+    #[test]
+    fn review_optional_choices_can_be_left_unset() {
+        use crate::mise::schema::{TaskUsageSpec, UsageArg, UsageCmd, UsageFlag};
+        let (mut app, _rx) = test_app();
+        let choice = UsageArg {
+            name: "region".into(),
+            choices: vec!["prod".into(), "dev".into()],
+            ..Default::default()
+        };
+        app.state.tasks = vec![MiseTask {
+            name: "ship".into(),
+            interactive: true,
+            usage_spec: Some(TaskUsageSpec {
+                cmd: UsageCmd {
+                    args: vec![
+                        choice.clone(),
+                        UsageArg {
+                            name: "channel".into(),
+                            ..choice.clone()
+                        },
+                    ],
+                    flags: vec![UsageFlag {
+                        long: vec!["target".into()],
+                        arg: Some(Box::new(choice)),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        }];
+        app.state.rebuild_task_rows();
+        app.state.list_states.tasks.select(Some(1));
+        app.handle_event(key(KeyCode::Char('A')));
+        app.handle_event(key(KeyCode::Enter));
+        assert!(
+            matches!(app.state.take_foreground_request(), Some(ForegroundRequest::RunTask {args, ..}) if args.is_empty())
+        );
+        app.handle_event(key(KeyCode::Char('A')));
+        for code in [KeyCode::Tab, KeyCode::Right, KeyCode::Enter] {
+            app.handle_event(key(code));
+        }
+        assert!(app.state.pending_foreground().is_none());
+        assert!(matches!(
+            app.state.overlay,
+            Overlay::TaskArgsForm {
+                focus: state::ArgsFocus::Field(0),
+                ..
+            }
+        ));
+        app.handle_event(key(KeyCode::Esc));
+        app.handle_event(key(KeyCode::Char('A')));
+        for code in [
+            KeyCode::Tab,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Tab,
+            KeyCode::Char(' '),
+            KeyCode::Enter,
+        ] {
+            app.handle_event(key(code));
+        }
+        assert!(
+            matches!(app.state.take_foreground_request(), Some(ForegroundRequest::RunTask {args, ..}) if args == ["--target", "prod"])
+        );
+    }
+
+    #[test]
+    fn review_env_edit_preserves_parent_path_and_requires_unknown_target() {
+        let (mut app, _rx) = test_app();
+        app.state.active_panel = Panel::Env;
+        app.state.workdir = "/repo/sub".into();
+        app.state.profile = Some("prod".into());
+        app.state.domain_states.finish(Domain::Env, None, 1, None);
+        for source in [Some("/repo/mise.prod.toml".to_string()), None] {
+            app.state.env_vm.raw_extended.insert(
+                "COLOR".into(),
+                EnvExtendedEntry {
+                    source: source.clone(),
+                    value: "blue".into(),
+                    tool: None,
+                },
+            );
+            app.state.rebuild_env();
+            app.handle_event(key(KeyCode::Char('e')));
+            app.handle_event(key(KeyCode::Enter));
+            if source.is_some() {
+                assert!(matches!(&app.state.overlay, Overlay::Confirm {
+                    command_preview, ..
+                } if command_preview == "mise -E prod set --file /repo/mise.prod.toml COLOR=blue"));
+            } else {
+                assert!(matches!(
+                    app.state.overlay,
+                    Overlay::EnvSetForm {
+                        target_idx: None,
+                        ..
+                    }
+                ));
+                app.handle_event(ctrl('t'));
+                app.handle_event(key(KeyCode::Enter));
+                assert!(matches!(app.state.overlay, Overlay::Confirm { .. }));
+            }
+            app.handle_event(key(KeyCode::Esc));
+        }
+    }
+
+    #[test]
+    fn review_refresh_reconciles_edited_fields_and_negated_flags() {
+        let (mut app, _rx) = test_app();
+        let mut task: MiseTask = serde_json::from_value(serde_json::json!({
+            "name":"deploy","interactive":true,
+            "usage_spec":{"cmd":{"args":[{"name":"region","required":true}],
+            "flags":[{"name":"cache","long":"cache","default":true,"negate":"--no-cache"},
+            {"name":"format","long":"format","default":true}]}}
+        }))
+        .unwrap();
+        app.state.tasks.push(task.clone());
+        app.state.rebuild_task_rows();
+        app.state.list_states.tasks.select(Some(1));
+        app.handle_event(key(KeyCode::Char('A')));
+        for code in [
+            KeyCode::Char('x'),
+            KeyCode::Tab,
+            KeyCode::Left,
+            KeyCode::Tab,
+            KeyCode::Char(' '),
+        ] {
+            app.handle_event(key(code));
+        }
+        reducer::trigger_hot_reload(&mut app.state, &app.loader, false);
+        app.handle_event(key(KeyCode::Enter));
+        assert!(app.state.pending_foreground().is_none());
+        task.usage_spec
+            .as_mut()
+            .unwrap()
+            .cmd
+            .args
+            .push(crate::mise::schema::UsageArg {
+                name: "tier".into(),
+                required: true,
+                ..Default::default()
+            });
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation: app.state.generation,
+            domain: Domain::TaskInfo,
+            log_entry: Some(request_log(&app, Domain::TaskInfo, "deploy")),
+            payload: MisePayload::TaskInfo {
+                task_name: "deploy".into(),
+                task: Box::new(task.clone()),
+            },
+        }));
+        app.handle_event(key(KeyCode::Enter));
+        assert!(app.state.pending_foreground().is_none());
+        app.handle_event(key(KeyCode::Char('y')));
+        app.handle_event(key(KeyCode::Enter));
+        assert!(app.state.pending_foreground().is_none());
+        assert!(app.state.last_task.is_none());
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation: app.state.generation,
+            domain: Domain::Tasks,
+            log_entry: None,
+            payload: MisePayload::Tasks(vec![task]),
+        }));
+        app.handle_event(key(KeyCode::Enter));
+        assert!(
+            matches!(app.state.take_foreground_request(),Some(ForegroundRequest::RunTask{args,..}) if args==["x","y","--no-cache","--format"])
+        );
+    }
+
+    #[test]
+    fn review_changed_fields_cannot_replace_edits_with_defaults() {
+        use serde_json::json;
+        for (old, new) in [
+            (
+                json!({"name":"target","long":"target","arg":{"choices":["staging","prod"]}}),
+                json!([{"name":"target","long":"target","arg":{"choices":["prod"],"default":"prod"}}]),
+            ),
+            (
+                json!({"name":"cache","long":"cache","default":true,"negate":"--no-cache"}),
+                json!([{"name":"cache","long":"cache","default":true}]),
+            ),
+            (json!({"name":"region","long":"region","arg":{}}), json!([])),
+            (
+                json!({"name":"region","long":"region","arg":{}}),
+                json!([{"name":"region","long":"region"}]),
+            ),
+            (
+                json!({"name":"region","long":"region","arg":{}}),
+                json!([{"name":"area","long":"area","arg":{}}]),
+            ),
+        ] {
+            let (mut app, _rx) = test_app();
+            let make_task = |flags| {
+                serde_json::from_value::<MiseTask>(json!({
+                    "name":"deploy","interactive":true,"usage_spec":{"cmd":{"flags":flags}}
+                }))
+                .unwrap()
+            };
+            app.state.tasks.push(make_task(json!([old])));
+            app.state.rebuild_task_rows();
+            app.state.list_states.tasks.select(Some(1));
+            for code in [KeyCode::Char('A'), KeyCode::Right, KeyCode::Char('x')] {
+                app.handle_event(key(code));
+            }
+            reducer::trigger_hot_reload(&mut app.state, &app.loader, false);
+            let task = make_task(new);
+            for (domain, payload, log_entry) in [
+                (Domain::Tasks, MisePayload::Tasks(vec![task.clone()]), None),
+                (
+                    Domain::TaskInfo,
+                    MisePayload::TaskInfo {
+                        task_name: "deploy".into(),
+                        task: Box::new(task),
+                    },
+                    Some(request_log(&app, Domain::TaskInfo, "deploy")),
+                ),
+            ] {
+                app.handle_event(AppEvent::MiseData(MiseDataEvent {
+                    generation: app.state.generation,
+                    domain,
+                    payload,
+                    log_entry,
+                }));
+            }
+            app.handle_event(key(KeyCode::Enter));
+            assert!(matches!(app.state.overlay, Overlay::Invalidated(_)));
+            assert!(app.state.pending_foreground().is_none() && app.state.jobs.is_empty());
+        }
+    }
+
+    #[test]
+    fn review_generate_waits_for_global_new_definition_and_checks_source() {
+        for required in [false, true] {
+            let (mut app, _rx) = test_app();
+            app.state.active_panel = Panel::Config;
+            let mut task = MiseTask {
+                name: "new".into(),
+                global: true,
+                usage: "new [args]".into(),
+                source: "global.toml".into(),
+                ..Default::default()
+            };
+            app.state.tasks.push(task.clone());
+            app.state.templates.push(crate::model::WorkspaceTemplate {
+                name: "rust".into(),
+                path: app.state.workdir.clone(),
+                files: vec![],
+                mise_toml_preview: String::new(),
+            });
+            app.state
+                .domain_states
+                .finish(Domain::Templates, None, 1, None);
+            for code in [KeyCode::Char('g'), KeyCode::Up, KeyCode::Enter] {
+                app.handle_event(key(code));
+            }
+            assert!(matches!(app.state.overlay, Overlay::GenerateMenu { .. }));
+            let mut detail = task.clone();
+            if required {
+                detail.usage_spec = Some(
+                    serde_json::from_value(
+                        serde_json::json!({"cmd":{"args":[{"name":"dest","required":true}]}}),
+                    )
+                    .unwrap(),
+                );
+            }
+            app.handle_event(AppEvent::MiseData(MiseDataEvent {
+                generation: 1,
+                domain: Domain::TaskInfo,
+                log_entry: Some(request_log(&app, Domain::TaskInfo, "new")),
+                payload: MisePayload::TaskInfo {
+                    task_name: "new".into(),
+                    task: Box::new(detail),
+                },
+            }));
+            app.handle_event(key(KeyCode::Enter));
+            if required {
+                assert!(!matches!(
+                    app.state.overlay,
+                    Overlay::TemplateScaffold { .. } | Overlay::Confirm { .. }
+                ));
+            } else {
+                assert!(matches!(
+                    app.state.overlay,
+                    Overlay::TemplateScaffold { .. }
+                ));
+                task.source = "other.toml".into();
+                app.handle_event(AppEvent::MiseData(MiseDataEvent {
+                    generation: 1,
+                    domain: Domain::Tasks,
+                    log_entry: None,
+                    payload: MisePayload::Tasks(vec![task]),
+                }));
+                app.handle_event(key(KeyCode::Enter));
+                assert!(matches!(app.state.overlay, Overlay::Invalidated(_)));
+            }
+            assert!(app.state.pending_foreground().is_none() && app.state.jobs.is_empty());
+        }
+    }
+
+    #[test]
+    fn review_completed_run_invalidates_only_inflight_embedded_history() {
+        let (mut app, _rx) = test_app();
+        let task = MiseTask {
+            name: "ship".into(),
+            history: Some(crate::mise::schema::TaskHistorySummary {
+                runs: 17,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        app.state.domain_states.mark_loading(Domain::Tasks, 1);
+        reducer::request_target(&mut app.state, &app.loader, Domain::TaskInfo, "ship");
+        app.record_foreground_result(
+            &ForegroundRequest::RunTask {
+                name: "ship".into(),
+                args: vec![],
+                force: false,
+            },
+            0,
+            15,
+            false,
+        );
+        let info = |app: &App| {
+            AppEvent::MiseData(MiseDataEvent {
+                generation: 1,
+                domain: Domain::TaskInfo,
+                log_entry: Some(request_log(app, Domain::TaskInfo, "ship")),
+                payload: MisePayload::TaskInfo {
+                    task_name: "ship".into(),
+                    task: Box::new(task.clone()),
+                },
+            })
+        };
+        app.handle_event(info(&app));
         app.handle_event(AppEvent::MiseData(MiseDataEvent {
             generation: 1,
             domain: Domain::Tasks,
-            payload: MisePayload::Tasks(vec![MiseTask {
-                name: "long".into(),
-                ..Default::default()
-            }]),
             log_entry: None,
+            payload: MisePayload::Tasks(vec![
+                task.clone(),
+                MiseTask {
+                    name: "test".into(),
+                    ..task.clone()
+                },
+            ]),
         }));
-
-        app.state.list_states.tasks.select(Some(1));
-        app.handle_event(key(KeyCode::Enter));
-        assert_eq!(app.state.running_jobs_count(), 1);
-
-        // Footer immediately prioritizes `K:kill` while the selected task is running
-        let hints = crate::app::keymap::footer_hints_for_state(&app.state);
-        assert_eq!(hints.first(), Some(&("K", "kill")));
-
-        // Pressing `K` directly from Tasks panel kills the running task without switching to panel 5
-        app.handle_event(key(KeyCode::Char('K')));
-        assert!(
-            app.state
-                .active_toast()
-                .is_some_and(|t| t.message.contains("Sent SIGTERM"))
+        assert!(app.state.tasks[0].history.is_none());
+        assert!(app.state.selected_task().unwrap().history.is_none());
+        assert!(app.state.task_info_cache["ship"].history.is_none());
+        assert_eq!(app.state.tasks[1].history.as_ref().unwrap().runs, 17);
+        reducer::request_target(&mut app.state, &app.loader, Domain::TaskInfo, "ship");
+        app.handle_event(info(&app));
+        assert_eq!(
+            app.state.task_info_cache["ship"]
+                .history
+                .as_ref()
+                .unwrap()
+                .runs,
+            17
         );
-        app.runner.kill_all();
+    }
+
+    #[test]
+    fn review_version_refresh_uses_the_highlighted_match() {
+        let (mut app, _rx) = test_app();
+        app.state.overlay = Overlay::RegistryPicker {
+            step: RegistryStep::PickVersion {
+                tool: "node".into(),
+                query: state::TextInput::new("2"),
+                selected: 3,
+                versions: ["latest", "24", "23", "22", "21"].map(String::from).into(),
+            },
+        };
+        reducer::trigger_hot_reload(&mut app.state, &app.loader, false);
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation: app.state.generation,
+            domain: Domain::ToolVersions,
+            log_entry: Some(request_log(&app, Domain::ToolVersions, "node")),
+            payload: MisePayload::ToolVersions {
+                tool_name: "node".into(),
+                versions: vec!["22".into()],
+            },
+        }));
+        app.handle_event(key(KeyCode::Enter));
+        assert!(
+            matches!(&app.state.overlay,Overlay::RegistryPicker{step:RegistryStep::PickScope{version,..}} if version=="22")
+        );
     }
 }

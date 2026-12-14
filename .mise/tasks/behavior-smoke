@@ -186,7 +186,8 @@ def non_tty(env, nested):
 
 
 with tempfile.TemporaryDirectory(prefix="lazymise-pty-") as temp:
-    home = Path(temp)
+    home = Path(temp).resolve()
+    temp = str(home)
     (home / "mise.toml").write_text("# smoke fixture\n")
     fake = home / "mise"
     (home / "python3").symlink_to(sys.executable)

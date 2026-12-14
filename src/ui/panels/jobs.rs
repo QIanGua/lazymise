@@ -25,6 +25,7 @@ pub fn render_sidebar(frame: &mut Frame, state: &mut AppState, area: Rect, layou
         && (state.focus == FocusArea::Sidebar || state.focus == FocusArea::Log);
     let inner = render_jobs_list(frame, state, area, focused, false);
     layout.register_sidebar_panel(Panel::Jobs, area, inner);
+    layout.register_list(state, Panel::Jobs, inner);
 }
 
 /// Render the bottom `[5] COMMAND LOG & JOBS` drawer (`@` cycles hidden / 4-row / 10-row).
@@ -37,6 +38,7 @@ pub fn render_log_drawer(
 ) {
     let inner = render_jobs_list(frame, state, area, focused, true);
     layout.log_inner = inner;
+    layout.register_list(state, Panel::Jobs, inner);
 }
 
 /// Render the right main pane when `[5] JOBS & LOG` is active: full ANSI output or command metadata.
@@ -237,7 +239,6 @@ fn build_job_detail_lines(state: &AppState, width: usize) -> Vec<Line<'static>> 
 
     let resolved_job = selected_entry
         .and_then(|e| e.job_id)
-        .or(state.selected_job_id)
         .and_then(|id| state.jobs.get(&id));
 
     if let Some(job) = resolved_job {
@@ -246,6 +247,11 @@ fn build_job_detail_lines(state: &AppState, width: usize) -> Vec<Line<'static>> 
             JobStatus::Running => (
                 format!("{} RUNNING", state.spinner_char()),
                 theme::accent().add_modifier(Modifier::BOLD),
+                format_duration_ms(job.started_at.elapsed().as_millis()),
+            ),
+            JobStatus::Terminating => (
+                "⏹ KILLING".to_string(),
+                theme::warning().add_modifier(Modifier::BOLD),
                 format_duration_ms(job.started_at.elapsed().as_millis()),
             ),
             JobStatus::Success { duration_ms } => (
@@ -364,6 +370,14 @@ fn format_entry_status(
                 .map(|j| format_duration_ms(j.started_at.elapsed().as_millis()))
                 .unwrap_or_else(|| "…".to_string());
             (format!("{spinner} RUN"), theme::accent(), dur)
+        }
+        JobStatus::Terminating => {
+            let dur = entry
+                .job_id
+                .and_then(|id| state.jobs.get(&id))
+                .map(|j| format_duration_ms(j.started_at.elapsed().as_millis()))
+                .unwrap_or_else(|| "…".to_string());
+            ("⏹ KILL".to_string(), theme::warning(), dur)
         }
         JobStatus::Success { duration_ms } => (
             format!("{} 0", glyphs::OK),

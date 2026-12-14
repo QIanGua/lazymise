@@ -1,6 +1,8 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 
 use crate::action::{FocusArea, LogPanelMode, Panel, ScreenMode};
+use crate::app::reducer::{PanelTarget, row_target};
+use crate::app::state::AppState;
 
 /// Threshold below which the workbench degrades to a single-pane narrow layout.
 pub const NARROW_WIDTH_THRESHOLD: u16 = 96;
@@ -37,8 +39,12 @@ pub struct LayoutMap {
     pub main_subtabs: Vec<(usize, Rect)>,
     pub log_area: Rect,
     pub log_inner: Rect,
+    pub(crate) list_rows: Vec<(Rect, PanelTarget)>,
     pub footer: Rect,
     pub overlay_area: Option<Rect>,
+    pub toast_area: Option<Rect>,
+    pub confirmation_visible: bool,
+    pub usage_max_scroll: u16,
     pub is_narrow: bool,
 }
 
@@ -53,13 +59,49 @@ impl LayoutMap {
         self.main_subtabs.clear();
         self.log_area = Rect::default();
         self.log_inner = Rect::default();
+        self.list_rows.clear();
         self.footer = Rect::default();
         self.overlay_area = None;
+        self.toast_area = None;
+        self.confirmation_visible = false;
+        self.usage_max_scroll = 0;
         self.is_narrow = false;
     }
 
     pub fn register_sidebar_panel(&mut self, panel: Panel, outer: Rect, inner_list: Rect) {
         self.sidebar_panels.push((panel, outer, inner_list));
+    }
+
+    pub(crate) fn register_list(&mut self, state: &AppState, panel: Panel, area: Rect) {
+        if !matches!(
+            state.overlay,
+            crate::app::state::Overlay::None | crate::app::state::Overlay::JumpHints { .. }
+        ) {
+            return;
+        }
+        let offset = state.list_states.get(panel).offset();
+        let logs = (panel == Panel::Jobs).then(|| state.filtered_command_log());
+        for row in 0..area.height {
+            let index = offset + usize::from(row);
+            let target = match &logs {
+                Some(entries) => entries.get(index).map(|e| PanelTarget::Log(e.source, e.id)),
+                None => row_target(state, panel, index),
+            };
+            let Some(target) = target else { break };
+            self.list_rows
+                .push((Rect::new(area.x, area.y + row, area.width, 1), target));
+        }
+    }
+
+    pub(crate) fn drawn_row_target(&self, col: u16, row: u16) -> Option<&PanelTarget> {
+        if self.toast_area.is_some_and(|r| Self::contains(r, col, row)) {
+            return None;
+        }
+        self.list_rows
+            .iter()
+            .rev()
+            .find(|(area, _)| Self::contains(*area, col, row))
+            .map(|(_, target)| target)
     }
 
     pub fn contains(rect: Rect, col: u16, row: u16) -> bool {
@@ -74,6 +116,11 @@ impl LayoutMap {
     pub fn hit_test(&self, col: u16, row: u16, list_scroll_offset: usize) -> Option<HitTarget> {
         if let Some(ov) = self.overlay_area
             && Self::contains(ov, col, row)
+        {
+            return Some(HitTarget::Overlay);
+        }
+        if let Some(toast) = self.toast_area
+            && Self::contains(toast, col, row)
         {
             return Some(HitTarget::Overlay);
         }

@@ -146,13 +146,17 @@ pub struct EnvViewModel {
 }
 
 impl EnvViewModel {
+    pub fn is_sensitive(&self, key: &str) -> bool {
+        self.redacted_keys.contains(key) || EnvRow::is_sensitive_key(key)
+    }
+
     pub fn rebuild(&mut self, workdir: &Path, scope: EnvFilter, filter: &str) {
         let needle = filter.trim();
         let mut scored_rows: Vec<(EnvRow, i32)> = Vec::new();
 
         for (key, entry) in &self.raw_extended {
             let officially_redacted = self.redacted_keys.contains(key);
-            let sensitive = officially_redacted || EnvRow::is_sensitive_key(key);
+            let sensitive = self.is_sensitive(key);
             let source_kind =
                 classify_source(workdir, entry.source.as_deref(), entry.tool.as_deref());
 
@@ -210,7 +214,7 @@ impl EnvViewModel {
     pub fn redacted_count(&self) -> usize {
         self.raw_extended
             .keys()
-            .filter(|k| self.redacted_keys.contains(*k) || EnvRow::is_sensitive_key(k))
+            .filter(|k| self.is_sensitive(k))
             .count()
     }
 
@@ -223,7 +227,7 @@ impl EnvViewModel {
         };
         for (key, entry) in &self.raw_extended {
             stats.total += 1;
-            if self.redacted_keys.contains(key) || EnvRow::is_sensitive_key(key) {
+            if self.is_sensitive(key) {
                 stats.redacted += 1;
             }
             match classify_source(workdir, entry.source.as_deref(), entry.tool.as_deref()) {

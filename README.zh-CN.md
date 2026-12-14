@@ -67,9 +67,9 @@
 - **`MISE_ENV` 配置档切换（`E`）**：自动发现工作区中的 `mise.<env>.toml` 配置档（支持逗号组合如 `dev,local`），顶部实时展示 `ENV:[profile]` 徽章，并在所有查询与执行命令中一致注入 `-E <profile>`。
 - **内置工具注册表搜索与安装（`2` → `a`）**：在内存中模糊搜索 `mise` 1,079+ 官方工具，异步加载 `mise ls-remote` 版本列表，选择项目或全局作用域并在确认精确 `mise use` 命令后执行。
 - **供应链安全与锁文件治理**：集成 OSV.dev 漏洞审计（`mise audit --json`）、一键升级受影响工具（`mise upgrade --vulnerable`）、预览 `mise lock --dry-run` 差异并在确认后更新 `mise.lock`。
-- **任务工作流与 Monorepo 支持**：按 `Enter` 默认在后台非阻塞执行（保持在 TUI 界面内，右上角实时展示执行状态并流式渲染 ANSI 输出），亦支持按 `T` 移交前台交互式 TTY（带 RAII 终端恢复与 `$EDITOR` shell 词法解析）、`#USAGE`（`usage_spec`）参数表单（`A`）、`--force` 强制执行（`f`）、后台 `mise watch`（`w`，自动检测 `watchexec`）、`mise tasks validate`（`v`）、隐藏任务切换（`H`）及 Monorepo `--all` 发现（`M`）。
-- **环境变量治理**：合并 `mise env --redacted --json` 与启发式敏感词检测；默认脱敏隐藏敏感值，按 `S` 临时明文显示（30 秒后自动重新隐藏），复制敏感值前发出提示，并支持 `mise set` / `mise unset` 增删改。
-- **配置治理与脚手架生成**：内联展示 `mise config explain` 诊断、结构化 `mise doctor` 仪表盘、可搜索的 `mise settings`、实验性 `[daemons]` 与 `[deps]` 管理，以及统一的 `g` 脚手架生成弹窗（覆盖全部 7 个官方 `mise generate` 目标与 `$MISE_TEMPLATES_DIR` / `~/.config/mise/templates` 自定义模板）。
+- **任务工作流与 Monorepo 支持**：按 `Enter` 默认在后台非阻塞执行（保持在 TUI 界面内，右上角实时展示执行状态并流式渲染 ANSI 输出），亦支持按 `T` 移交前台交互式 TTY（带 RAII 终端恢复与 `$EDITOR` shell 词法解析）、交互式 `#USAGE`（`usage_spec`）参数表单（`A`，支持布尔开关、枚举选项切换与历史参数回溯）、`--force` 强制执行（`f`）、后台 `mise watch`（`w`，自动检测 `watchexec`）、`mise tasks validate`（`v`）、隐藏任务切换（`H`）及 Monorepo `--all` 发现（`M`）。
+- **环境变量治理**：合并 `mise env --redacted --json` 与启发式敏感词检测；默认脱敏隐藏敏感值，按 `S` 临时明文显示（30 秒后自动重新隐藏），复制敏感值前发出提示，并支持 `mise set` / `mise unset` 增删改（自动选中原配置文件，新增敏感键时自动指向 `mise.local.toml`）。
+- **配置治理与脚手架生成**：内联展示 `mise config explain` 诊断、结构化 `mise doctor` 仪表盘、可搜索的 `mise settings`、实验性 `[daemons]` 与 `[deps]` 管理，以及可视化的 **Template Scaffold** 模板脚手架弹窗（运行全局 `new` 任务或通过 `g` 菜单进入，支持边输入项目名边用 `↑/↓` 切换模板、实时预览模板文件树、即时校验目标目录，同时覆盖全部 7 个官方 `mise generate` 目标）。
 - **多作业进程组管理与 ANSI 渲染**：独立 `JobId` 隔离、Unix 进程组级终止（`SIGTERM` → `SIGKILL`，退出时自动清理并防误关运行中作业）、`\r` 进度条原地覆写，以及零依赖 16/256/TrueColor ANSI SGR 渲染。
 - **安全的版本级卸载与配置移除区分（`d`）**：在 `[2] TOOLS` 中，对非激活、未引用或待清理的旧版本按 `d` 仅执行 `mise uninstall <tool>@<version>`，不会误改 `mise.toml`；对活跃的已配置工具按 `d` 才执行 `mise unuse <tool>`，并在确认弹窗中明确显示受影响的配置文件路径。
 - **零记忆负担的交互发现与上下文 80/20 底部提示栏**：单一真相来源（Single Source of Truth）键位注册表驱动动态底部提示栏，随当前面板、子视图和光标选中项实时切换高频操作（用 `│` 分隔上下文操作与全局快捷键，窄屏自动保底 `x:menu ?:help q:quit`），同时提供可搜索执行的 `?` 帮助、上下文 `x` 操作菜单、`:` / `Ctrl-p` 命令面板与完整鼠标交互（点击面板/子标签/配置档徽章、双击主操作、悬停滚轮滚动）。
@@ -96,6 +96,7 @@ lazymise -E dev                   # 以 MISE_ENV=dev 启动（长选项：--env�
 lazymise -E dev,local -t tools    # 以组合配置档启动并直接聚焦 Tools 面板
 lazymise --tab config             # 启动后聚焦 Config & Health（兼容旧别名：--tab templates）
 lazymise --tab jobs               # 启动后聚焦 Command Log & Jobs
+lazymise stats                    # 查看全局与按项目维度的功能使用频次统计（支持 --cwd、--project <DIR>、--json、--reset）
 ```
 
 | 参数 | 可选值 / 默认值 | 说明 |
@@ -131,6 +132,7 @@ lazymise --tab jobs               # 启动后聚焦 Command Log & Jobs
 | `r` | 重新运行上次任务（或在 Jobs 面板中重跑选中命令） <!-- key:RerunLastTask --> |
 | `?` | 打开可搜索的快捷键帮助（按 `Enter` 直接执行高亮操作） <!-- key:OpenHelp --> |
 | `q` / `Ctrl-c` | 退出（有后台作业运行时 `q` 会二次确认；3 秒内连按两次 `Ctrl-c` 强制退出） <!-- key:Quit,ForceQuit --> |
+| `;` | Avy 风格跳转提示（`a` / `s` / `d` / `f` 子视图、`1`–`5` 面板、`e` 环境配置档、用一或两个字母跳转到可见行） <!-- key:OpenJumpHints --> |
 
 ### 面板 `[1]` Tasks
 
@@ -148,7 +150,7 @@ lazymise --tab jobs               # 启动后聚焦 Command Log & Jobs
 | `e` | 在 `$EDITOR`（回退 `$VISUAL`，默认 `nvim`）中编辑任务源文件 <!-- key:TaskEditSource --> |
 | `y` | 复制 `mise run <task>` 命令到剪贴板 <!-- key:TaskCopyCommand --> |
 | `F` | 在 `Output` 视图切换自动滚底跟踪 <!-- key:TaskToggleAutoFollow --> |
-| `K` | 优先终止选中任务最近一次作业的进程组（若仍在运行）。否则依次取选中日志条目的作业、先前选中的作业、最近仍在运行的作业；仅当目标仍在运行时发送信号 <!-- key:JobKillSelected --> |
+| `K` | 仅当选中任务的最近一次作业仍在运行时，终止该作业的进程组 <!-- key:JobKillSelected --> |
 
 ### 面板 `[2]` Tools
 
@@ -199,7 +201,7 @@ lazymise --tab jobs               # 启动后聚焦 Command Log & Jobs
 | 快捷键 | 操作 |
 | --- | --- |
 | `Enter` | 在主详情区查看选中作业的完整输出 <!-- key:JobInspect --> |
-| `K` | 依次取选中日志条目的作业、先前选中的作业、最近仍在运行的作业；仅当目标仍在运行时终止其进程组 <!-- key:JobKillSelected --> |
+| `K` | 仅当选中日志条目关联的作业仍在运行时，终止该作业的进程组 <!-- key:JobKillSelected --> |
 | `r` | 在后台重新运行选中命令 <!-- key:JobRerunSelected --> |
 | `y` | 复制精确 CLI 命令到剪贴板 <!-- key:JobCopyCommand --> |
 | `c` | 清空已完成的命令日志条目 <!-- key:JobClearFinished --> |

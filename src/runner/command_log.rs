@@ -36,11 +36,17 @@ impl CommandLog {
             self.next_id = self.next_id.max(entry.id + 1);
         }
         let id = entry.id;
-        if self.entries.len() >= self.max_entries {
-            self.entries.pop_back();
-        }
         self.entries.push_front(entry);
+        self.trim();
         id
+    }
+
+    fn trim(&mut self) {
+        if self.entries.len() > self.max_entries
+            && let Some(index) = self.entries.iter().rposition(|e| !e.status.is_running())
+        {
+            self.entries.remove(index);
+        }
     }
 
     /// Convenience helper to create and insert a `CommandLogEntry` timestamped with `SystemTime::now()`.
@@ -66,6 +72,7 @@ impl CommandLog {
     pub fn update_job_status(&mut self, job_id: JobId, status: JobStatus) {
         if let Some(entry) = self.entries.iter_mut().find(|e| e.job_id == Some(job_id)) {
             entry.status = status;
+            self.trim();
         }
     }
 
@@ -75,6 +82,7 @@ impl CommandLog {
             if summary.is_some() {
                 entry.summary = summary;
             }
+            self.trim();
             true
         } else {
             false
@@ -156,6 +164,42 @@ mod tests {
             cmds,
             vec!["mise run task-5", "mise run task-4", "mise run task-3"]
         );
+    }
+
+    #[test]
+    fn live_job_ids_survive_capacity_pressure_until_finished() {
+        let mut log = CommandLog::new(1);
+        let first = log.record(
+            CommandSource::User,
+            "mise watch -t a",
+            Some(JobId(1)),
+            JobStatus::Terminating,
+            None,
+        );
+        log.record(
+            CommandSource::User,
+            "mise run b",
+            Some(JobId(2)),
+            JobStatus::Running,
+            None,
+        );
+        log.record(
+            CommandSource::Internal,
+            "mise tasks ls",
+            None,
+            JobStatus::Success { duration_ms: 1 },
+            None,
+        );
+        assert_eq!(
+            log.filtered(false)
+                .iter()
+                .map(|e| e.job_id)
+                .collect::<Vec<_>>(),
+            [Some(JobId(2)), Some(JobId(1))]
+        );
+        assert!(log.update_by_id(first, JobStatus::Killed { duration_ms: 5 }, None));
+        assert_eq!(log.len(), 1);
+        assert_eq!(log.filtered(false)[0].job_id, Some(JobId(2)));
     }
 
     #[test]

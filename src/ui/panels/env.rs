@@ -24,6 +24,51 @@ const ALL_ENV_FILTERS: [EnvFilter; 6] = [
     EnvFilter::Redacted,
 ];
 
+fn env_badge(state: &AppState) -> Vec<Span<'static>> {
+    if state.domain_error(Domain::Env).is_some() {
+        return vec![Span::styled("(failed) ", theme::danger())];
+    }
+    if !state.env_ready() {
+        return vec![Span::styled(
+            if state.is_domain_loading(Domain::Env) {
+                "(loading) "
+            } else {
+                "(pending) "
+            },
+            theme::muted(),
+        )];
+    }
+    let stats = state.env_vm.stats(&state.workdir);
+
+    let mut badge_spans = vec![Span::styled(format!("({}", stats.total), theme::muted())];
+    if stats.redacted > 0 {
+        badge_spans.push(Span::styled(
+            format!(" {} {}{}", glyphs::BULLET, glyphs::LOCK, stats.redacted),
+            theme::warning(),
+        ));
+    }
+    badge_spans.push(Span::styled(") ", theme::muted()));
+    badge_spans
+}
+
+fn render_env_status(frame: &mut Frame, state: &AppState, area: Rect) -> bool {
+    if state.env_ready() {
+        return false;
+    }
+    let line = if let Some(err) = state.domain_error(Domain::Env) {
+        Line::styled(format!("Env failed: {err}"), theme::danger())
+    } else if state.is_domain_loading(Domain::Env) {
+        Line::styled(
+            format!("{} Loading environment…", state.spinner_char()),
+            theme::muted(),
+        )
+    } else {
+        Line::styled("Environment not loaded", theme::muted())
+    };
+    frame.render_widget(Paragraph::new(line).wrap(Wrap { trim: true }), area);
+    true
+}
+
 /// Render the collapsed accordion summary card (1-line or 3-line) for `[3] ENV`.
 pub fn render_summary_card(
     frame: &mut Frame,
@@ -37,23 +82,7 @@ pub fn render_summary_card(
     }
     layout.register_sidebar_panel(Panel::Env, area, Rect::default());
 
-    let stats = state.env_vm.stats(&state.workdir);
-    let loading = state.loading_domains.contains(&Domain::Env);
-
-    let mut badge_spans = vec![Span::styled(format!("({}", stats.total), theme::muted())];
-    if stats.redacted > 0 {
-        badge_spans.push(Span::styled(
-            format!(" {} {}{}", glyphs::BULLET, glyphs::LOCK, stats.redacted),
-            theme::warning(),
-        ));
-    }
-    if loading {
-        badge_spans.push(Span::styled(
-            format!(" {} {}", glyphs::BULLET, state.spinner_char()),
-            theme::accent(),
-        ));
-    }
-    badge_spans.push(Span::styled(") ", theme::muted()));
+    let badge_spans = env_badge(state);
 
     if one_line || area.height < 3 {
         let mut spans = vec![
@@ -75,12 +104,10 @@ pub fn render_summary_card(
         return;
     }
 
-    let line = if loading && state.env_vm.rows.is_empty() {
-        Line::from(Span::styled(
-            format!("{} Loading environment…", state.spinner_char()),
-            theme::muted(),
-        ))
-    } else if state.env_vm.rows.is_empty() {
+    if render_env_status(frame, state, inner) {
+        return;
+    }
+    let line = if state.env_vm.rows.is_empty() {
         Line::from(Span::styled("No environment variables", theme::muted()))
     } else {
         let mut spans = Vec::new();
@@ -116,26 +143,8 @@ pub fn render_sidebar(frame: &mut Frame, state: &mut AppState, area: Rect, layou
     }
 
     let focused = state.active_panel == Panel::Env && state.focus == FocusArea::Sidebar;
-    let stats = state.env_vm.stats(&state.workdir);
-    let loading = state.loading_domains.contains(&Domain::Env);
-
-    let mut title_spans = vec![
-        Span::styled(" [3] ENV ", theme::panel_title(focused)),
-        Span::styled(format!("({}", stats.total), theme::muted()),
-    ];
-    if stats.redacted > 0 {
-        title_spans.push(Span::styled(
-            format!(" {} {}{}", glyphs::BULLET, glyphs::LOCK, stats.redacted),
-            theme::warning(),
-        ));
-    }
-    if loading {
-        title_spans.push(Span::styled(
-            format!(" {} {}", glyphs::BULLET, state.spinner_char()),
-            theme::accent(),
-        ));
-    }
-    title_spans.push(Span::styled(") ", theme::muted()));
+    let mut title_spans = vec![Span::styled(" [3] ENV ", theme::panel_title(focused))];
+    title_spans.extend(env_badge(state));
 
     let right_title = if !state.filters.env.is_empty() {
         Some(Line::from(vec![Span::styled(
@@ -189,10 +198,11 @@ pub fn render_sidebar(frame: &mut Frame, state: &mut AppState, area: Rect, layou
         frame.render_widget(Paragraph::new(Line::from(pill_spans)), fa);
     }
 
+    if render_env_status(frame, state, list_area) {
+        return;
+    }
     if state.env_vm.rows.is_empty() {
-        let msg = if loading {
-            format!("{} Loading environment variables…", state.spinner_char())
-        } else if !state.filters.env.is_empty() {
+        let msg = if !state.filters.env.is_empty() {
             format!("No env vars match '/{}'.", state.filters.env)
         } else {
             format!(
@@ -236,6 +246,7 @@ pub fn render_sidebar(frame: &mut Frame, state: &mut AppState, area: Rect, layou
     let total_rows = items.len();
     let list = List::new(items).highlight_style(theme::selected(focused));
     frame.render_stateful_widget(list, list_area, &mut state.list_states.env);
+    layout.register_list(state, Panel::Env, list_area);
 
     render_scrollbar(
         frame,
@@ -271,6 +282,9 @@ pub fn render_main(frame: &mut Frame, state: &mut AppState, area: Rect, layout: 
 
     state.detail_scroll.viewport_height = inner.height;
 
+    if render_env_status(frame, state, inner) {
+        return;
+    }
     let lines = match state.env_subview {
         EnvSubView::Detail => build_detail_lines(state, inner.width as usize),
         EnvSubView::Paths => build_paths_lines(state, inner.width as usize),

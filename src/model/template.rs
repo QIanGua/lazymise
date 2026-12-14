@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -12,6 +13,99 @@ pub struct WorkspaceTemplate {
     pub mise_toml_preview: String,
 }
 
+#[derive(Debug, Default)]
+struct TreeNode {
+    dirs: BTreeMap<String, TreeNode>,
+    files: BTreeSet<String>,
+}
+
+impl TreeNode {
+    fn insert(&mut self, rel_path: &str) {
+        let parts: Vec<&str> = rel_path
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.is_empty() {
+            return;
+        }
+        let mut cur = self;
+        for dir in &parts[..parts.len() - 1] {
+            cur = cur.dirs.entry((*dir).to_string()).or_default();
+        }
+        let leaf = parts[parts.len() - 1];
+        // Hide placeholder `.gitkeep` files while preserving their parent directory in the tree
+        if leaf != ".gitkeep" {
+            cur.files.insert(leaf.to_string());
+        }
+    }
+
+    fn render(&self, prefix: &str, out: &mut Vec<(String, bool)>) {
+        let total = self.dirs.len() + self.files.len();
+        let mut idx = 0usize;
+
+        for (dir_name, child) in &self.dirs {
+            idx += 1;
+            let is_last = idx == total;
+            let branch = if is_last { "└── " } else { "├── " };
+            // Collapse single-child directory chains (e.g. `packages/core/`, `data/raw/`, `.mise/tasks/`)
+            let mut label = dir_name.clone();
+            let mut node = child;
+            while node.files.is_empty() && node.dirs.len() == 1 {
+                let (next_name, next_node) = node.dirs.iter().next().unwrap();
+                label.push('/');
+                label.push_str(next_name);
+                node = next_node;
+            }
+            out.push((format!("{prefix}{branch}{label}/"), true));
+            let next_prefix = format!("{prefix}{}", if is_last { "    " } else { "│   " });
+            node.render(&next_prefix, out);
+        }
+
+        for file_name in &self.files {
+            idx += 1;
+            let is_last = idx == total;
+            let branch = if is_last { "└── " } else { "├── " };
+            out.push((format!("{prefix}{branch}{file_name}"), false));
+        }
+    }
+}
+
+impl WorkspaceTemplate {
+    /// Render a clean `tree`-style project root layout from `self.files`.
+    /// Returns `(line_text, is_directory)` pairs with directories first and `.gitkeep` noise collapsed.
+    pub fn render_tree_lines(&self) -> Vec<(String, bool)> {
+        let mut root = TreeNode::default();
+        for rel in &self.files {
+            root.insert(rel);
+        }
+        let mut out = Vec::new();
+        root.render("", &mut out);
+        out
+    }
+
+    /// Compact one-line summary of top-level directories and files (for menu previews).
+    pub fn top_level_summary(&self) -> String {
+        let mut dirs = BTreeSet::new();
+        let mut files = BTreeSet::new();
+        for rel in &self.files {
+            let mut parts = rel.split(['/', '\\']).filter(|s| !s.is_empty());
+            let Some(first) = parts.next() else {
+                continue;
+            };
+            if parts.next().is_some() {
+                dirs.insert(format!("{first}/"));
+            } else if first != ".gitkeep" {
+                files.insert(first);
+            }
+        }
+        dirs.iter()
+            .map(String::as_str)
+            .chain(files)
+            .collect::<Vec<_>>()
+            .join("  ")
+    }
+}
+
 /// Official `mise generate <target>` catalog entry for the `g` Generate & Scaffold modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MiseGenerateTarget {
@@ -20,6 +114,7 @@ pub struct MiseGenerateTarget {
     pub description: &'static str,
     pub default_args: &'static [&'static str],
     pub command_preview: &'static str,
+    pub output_hint: &'static str,
 }
 
 /// All supported official `mise generate` subcommands.
@@ -30,6 +125,7 @@ pub const OFFICIAL_GENERATE_TARGETS: &[MiseGenerateTarget] = &[
         description: "Generate a starter mise.toml configuration file",
         default_args: &["generate", "config"],
         command_preview: "mise generate config",
+        output_hint: "mise.toml",
     },
     MiseGenerateTarget {
         subcommand: "devcontainer",
@@ -37,6 +133,7 @@ pub const OFFICIAL_GENERATE_TARGETS: &[MiseGenerateTarget] = &[
         description: "Generate .devcontainer/devcontainer.json with mise",
         default_args: &["generate", "devcontainer"],
         command_preview: "mise generate devcontainer",
+        output_hint: ".devcontainer/devcontainer.json",
     },
     MiseGenerateTarget {
         subcommand: "github-action",
@@ -44,6 +141,7 @@ pub const OFFICIAL_GENERATE_TARGETS: &[MiseGenerateTarget] = &[
         description: "Generate a CI workflow using jdx/mise-action",
         default_args: &["generate", "github-action"],
         command_preview: "mise generate github-action",
+        output_hint: ".github/workflows/ (CI workflow)",
     },
     MiseGenerateTarget {
         subcommand: "git-pre-commit",
@@ -51,6 +149,7 @@ pub const OFFICIAL_GENERATE_TARGETS: &[MiseGenerateTarget] = &[
         description: "Generate a git pre-commit hook running mise tasks",
         default_args: &["generate", "git-pre-commit"],
         command_preview: "mise generate git-pre-commit",
+        output_hint: ".git/hooks/pre-commit",
     },
     MiseGenerateTarget {
         subcommand: "task-docs",
@@ -58,6 +157,7 @@ pub const OFFICIAL_GENERATE_TARGETS: &[MiseGenerateTarget] = &[
         description: "Generate Markdown documentation for project tasks",
         default_args: &["generate", "task-docs"],
         command_preview: "mise generate task-docs",
+        output_hint: "Markdown task docs (stdout / README)",
     },
     MiseGenerateTarget {
         subcommand: "task-stubs",
@@ -65,6 +165,7 @@ pub const OFFICIAL_GENERATE_TARGETS: &[MiseGenerateTarget] = &[
         description: "Generate standalone executable stubs for mise tasks",
         default_args: &["generate", "task-stubs"],
         command_preview: "mise generate task-stubs",
+        output_hint: "bin/ executable task stubs",
     },
     MiseGenerateTarget {
         subcommand: "tool-stub",
@@ -72,6 +173,7 @@ pub const OFFICIAL_GENERATE_TARGETS: &[MiseGenerateTarget] = &[
         description: "Generate a lazy tool stub file",
         default_args: &["generate", "tool-stub"],
         command_preview: "mise generate tool-stub",
+        output_hint: "lazy tool stub script",
     },
 ];
 
@@ -83,7 +185,8 @@ pub fn official_generate_targets() -> &'static [MiseGenerateTarget] {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScaffoldKind {
     MiseGenerate {
-        subcommand: String,
+        command_preview: &'static str,
+        output_hint: &'static str,
         args: Vec<String>,
     },
     WorkspaceTemplate {
@@ -97,7 +200,6 @@ pub enum ScaffoldKind {
 pub struct ScaffoldEntry {
     pub label: String,
     pub description: String,
-    pub command_preview: String,
     pub kind: ScaffoldKind,
 }
 
@@ -109,9 +211,9 @@ pub fn build_scaffold_catalog(custom_templates: &[WorkspaceTemplate]) -> Vec<Sca
         items.push(ScaffoldEntry {
             label: format!("mise generate {}", target.subcommand),
             description: target.description.to_string(),
-            command_preview: target.command_preview.to_string(),
             kind: ScaffoldKind::MiseGenerate {
-                subcommand: target.subcommand.to_string(),
+                command_preview: target.command_preview,
+                output_hint: target.output_hint,
                 args: target
                     .default_args
                     .iter()
@@ -125,7 +227,6 @@ pub fn build_scaffold_catalog(custom_templates: &[WorkspaceTemplate]) -> Vec<Sca
         items.push(ScaffoldEntry {
             label: format!("template: {}", tpl.name),
             description: format!("Custom workspace template ({} files)", tpl.files.len()),
-            command_preview: format!("mise run new {} <name>", tpl.name),
             kind: ScaffoldKind::WorkspaceTemplate {
                 template_name: tpl.name.clone(),
                 path: tpl.path.clone(),
@@ -157,6 +258,12 @@ pub fn discover_templates_in(base: &Path) -> Vec<WorkspaceTemplate> {
         return Vec::new();
     };
 
+    let mut shared_files = Vec::new();
+    let shared_dir = base.join("_shared");
+    if shared_dir.is_dir() {
+        collect_rel_files(&shared_dir, &shared_dir, &mut shared_files);
+    }
+
     let mut templates = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
@@ -168,9 +275,10 @@ pub fn discover_templates_in(base: &Path) -> Vec<WorkspaceTemplate> {
             continue;
         }
 
-        let mut files = Vec::new();
+        let mut files = shared_files.clone();
         collect_rel_files(&path, &path, &mut files);
         files.sort();
+        files.dedup();
 
         let mise_toml_preview = read_preview_bounded(&path.join("mise.toml"))
             .unwrap_or_else(|| "(no mise.toml in template)".to_string());
@@ -283,5 +391,46 @@ mod tests {
         assert_eq!(catalog.last().unwrap().label, "template: rust-cli");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn renders_clean_project_root_tree_collapsing_gitkeep_and_single_child_dirs() {
+        let tpl = WorkspaceTemplate {
+            name: "research".into(),
+            path: PathBuf::from("/tmp/templates/research"),
+            files: vec![
+                ".gitignore".into(),
+                ".mise/tasks/tidy".into(),
+                "AGENTS.md".into(),
+                "data/raw/.gitkeep".into(),
+                "data/raw/.gitkeep".into(),
+                "mise.toml".into(),
+                "docs/.gitkeep".into(),
+                "mise.toml".into(),
+            ],
+            mise_toml_preview: String::new(),
+        };
+
+        let tree: Vec<String> = tpl
+            .render_tree_lines()
+            .into_iter()
+            .map(|(l, _)| l)
+            .collect();
+        assert_eq!(
+            tree,
+            vec![
+                "├── .mise/tasks/",
+                "│   └── tidy",
+                "├── data/raw/",
+                "├── docs/",
+                "├── .gitignore",
+                "├── AGENTS.md",
+                "└── mise.toml",
+            ]
+        );
+        assert_eq!(
+            tpl.top_level_summary(),
+            ".mise/  data/  docs/  .gitignore  AGENTS.md  mise.toml"
+        );
     }
 }

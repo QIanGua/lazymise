@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use clap::{Parser, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::action::Panel;
 
@@ -44,6 +44,35 @@ pub struct Cli {
     /// Initial panel to focus
     #[arg(short, long, value_enum, default_value_t = StartTab::Tasks)]
     pub tab: StartTab,
+
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand, PartialEq, Eq)]
+pub enum Command {
+    /// View local mise & lazymise usage frequency analytics (global or per-project)
+    Stats {
+        /// Show stats for a specific project directory (defaults to global; pass `.` for cwd)
+        #[arg(short = 'p', long = "project", conflicts_with = "cwd")]
+        project: Option<PathBuf>,
+
+        /// Show stats for the current working directory
+        #[arg(long = "cwd")]
+        cwd: bool,
+
+        /// Number of top entries per section
+        #[arg(short = 'n', long = "top", default_value_t = 10)]
+        top: usize,
+
+        /// Output raw JSON for external analysis
+        #[arg(long = "json")]
+        json: bool,
+
+        /// Reset stored usage statistics (current project when --project/--cwd is set, else all)
+        #[arg(long = "reset")]
+        reset: bool,
+    },
 }
 
 #[cfg(test)]

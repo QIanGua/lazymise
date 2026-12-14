@@ -14,8 +14,8 @@ use crate::ui::layout::LayoutMap;
 use crate::ui::theme::{self, glyphs};
 use crate::ui::widgets::{
     empty_state_lines, highlight_toml_line, highlighted_truncated_spans, kv_line,
-    main_subtab_block, pad_display_width, panel_block, render_scrollbar, section_divider,
-    shorten_path, truncate_display,
+    main_subtab_block, pad_display_width, panel_block, render_domain_error, render_scrollbar,
+    section_divider, shorten_path, truncate_display,
 };
 
 /// Render the collapsed accordion summary card (1-line or 3-line) for `[4] CONFIG & HEALTH`.
@@ -32,8 +32,11 @@ pub fn render_summary_card(
     layout.register_sidebar_panel(Panel::Config, area, Rect::default());
 
     let stats = state.config_vm.stats();
-    let loading = state.loading_domains.contains(&Domain::Config)
-        || state.loading_domains.contains(&Domain::Doctor);
+    let current_doctor = state.config_vm.doctor.is_some()
+        && !state.is_domain_loading(Domain::Doctor)
+        && state.domain_error(Domain::Doctor).is_none();
+    let loading =
+        state.is_domain_loading(Domain::Config) || state.is_domain_loading(Domain::Doctor);
 
     let mut badge_spans = vec![Span::styled(
         format!("({}", stats.total_files),
@@ -60,7 +63,7 @@ pub fn render_summary_card(
             ),
             theme::warning(),
         ));
-    } else if stats.doctor_errors == 0 && state.config_vm.doctor.is_some() {
+    } else if stats.doctor_errors == 0 && current_doctor {
         badge_spans.push(Span::styled(
             format!(" {} {}", glyphs::BULLET, glyphs::OK),
             theme::success(),
@@ -97,7 +100,9 @@ pub fn render_summary_card(
         return;
     }
 
-    let line = if let Some(first) = state.config_vm.rows.first() {
+    let line = if let Some(err) = state.domain_error(Domain::Config) {
+        Line::styled(format!("Config failed: {err}"), theme::danger())
+    } else if let Some(first) = state.config_vm.rows.first() {
         let fname = std::path::Path::new(&first.entry.path)
             .file_name()
             .and_then(|s| s.to_str())
@@ -124,7 +129,7 @@ pub fn render_summary_card(
                     theme::warning(),
                 ));
             }
-        } else if state.config_vm.doctor.is_some() {
+        } else if current_doctor {
             spans.push(Span::styled(
                 format!("  {} healthy", glyphs::OK),
                 theme::success(),
@@ -150,7 +155,7 @@ pub fn render_sidebar(frame: &mut Frame, state: &mut AppState, area: Rect, layou
 
     let focused = state.active_panel == Panel::Config && state.focus == FocusArea::Sidebar;
     let stats = state.config_vm.stats();
-    let loading = state.loading_domains.contains(&Domain::Config);
+    let loading = state.is_domain_loading(Domain::Config);
 
     let mut title_spans = vec![
         Span::styled(" [4] CONFIG & HEALTH ", theme::panel_title(focused)),
@@ -204,6 +209,9 @@ pub fn render_sidebar(frame: &mut Frame, state: &mut AppState, area: Rect, layou
         return;
     }
 
+    if render_domain_error(frame, state, Domain::Config, inner) {
+        return;
+    }
     if state.config_vm.rows.is_empty() {
         let msg = if loading {
             format!("{} Loading config hierarchy…", state.spinner_char())
@@ -280,6 +288,7 @@ pub fn render_sidebar(frame: &mut Frame, state: &mut AppState, area: Rect, layou
     let total_rows = items.len();
     let list = List::new(items).highlight_style(theme::selected(focused));
     frame.render_stateful_widget(list, inner, &mut state.list_states.config);
+    layout.register_list(state, Panel::Config, inner);
 
     render_scrollbar(
         frame,
@@ -315,6 +324,11 @@ pub fn render_main(frame: &mut Frame, state: &mut AppState, area: Rect, layout: 
 
     state.detail_scroll.viewport_height = inner.height;
 
+    if state.config_subview == ConfigSubView::File
+        && render_domain_error(frame, state, Domain::Config, inner)
+    {
+        return;
+    }
     let lines = match state.config_subview {
         ConfigSubView::File => build_file_lines(state, inner.width as usize),
         ConfigSubView::Doctor => build_doctor_lines(state, inner.width as usize),
@@ -382,6 +396,12 @@ fn build_file_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
         ));
     }
 
+    if let Some(err) = state.domain_error(Domain::ConfigExplain) {
+        lines.push(Line::styled(
+            format!("Config explain failed: {err}"),
+            theme::danger(),
+        ));
+    }
     let diags = state.config_vm.cached_diagnostics_for(&row.entry.path);
     let mut diags_by_line: HashMap<u32, Vec<&ConfigExplainItem>> = HashMap::new();
     for d in diags {
@@ -468,11 +488,19 @@ fn build_file_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
 fn build_doctor_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
     let mut lines = vec![section_divider("MISE DOCTOR HEALTH DASHBOARD", width)];
 
-    if state.loading_domains.contains(&Domain::Doctor) {
+    if state.is_domain_loading(Domain::Doctor) {
         lines.push(Line::from(Span::styled(
             format!("  {} Running `mise doctor --json`…", state.spinner_char()),
             theme::accent(),
         )));
+        return lines;
+    } else if let Some(err) = state.domain_error(Domain::Doctor) {
+        lines.extend(empty_state_lines(
+            &format!("{} Doctor Check Failed", glyphs::FAIL),
+            err,
+            Some("Press `D` to retry `mise doctor --json`."),
+        ));
+        return lines;
     }
 
     let Some(summary) = state.config_vm.doctor_summary() else {
@@ -631,7 +659,14 @@ fn build_settings_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
         width,
     )];
 
-    if state.loading_domains.contains(&Domain::Settings) && state.config_vm.settings.is_empty() {
+    if let Some(err) = state.domain_error(Domain::Settings) {
+        lines.push(Line::styled(
+            format!("Settings failed: {err}"),
+            theme::danger(),
+        ));
+        return lines;
+    }
+    if state.is_domain_loading(Domain::Settings) && state.config_vm.settings.is_empty() {
         lines.push(Line::from(Span::styled(
             format!(
                 "  {} Loading `mise settings ls --json-extended`…",
@@ -723,10 +758,27 @@ fn build_settings_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
 
 fn build_services_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    let has_daemons = !state.config_vm.daemons.is_empty();
-    let has_deps = !state.config_vm.deps.is_empty();
-
-    if !has_daemons && !has_deps {
+    let unavailable = |domain| {
+        if let Some(err) = state.domain_error(domain) {
+            Some(Line::styled(
+                format!("{domain} unavailable: {err}"),
+                theme::warning(),
+            ))
+        } else if state.is_domain_loading(domain) {
+            Some(Line::styled(format!("Loading {domain}…"), theme::muted()))
+        } else if !state.domain_ready(domain) {
+            Some(Line::styled(format!("{domain} not loaded"), theme::muted()))
+        } else {
+            None
+        }
+    };
+    let daemons = unavailable(Domain::Daemons);
+    let deps = unavailable(Domain::Deps);
+    if daemons.is_none()
+        && deps.is_none()
+        && state.config_vm.daemons.is_empty()
+        && state.config_vm.deps.is_empty()
+    {
         lines.push(section_divider("DAEMONS & PROJECT DEPS", width));
         lines.extend(empty_state_lines(
             "No `[daemons]` or `[deps]` Configured",
@@ -736,71 +788,78 @@ fn build_services_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
         return lines;
     }
 
-    lines.push(section_divider(
-        &format!("DAEMONS ({})", state.config_vm.daemons.len()),
-        width,
-    ));
-    if !has_daemons {
-        lines.push(Line::from(Span::styled(
-            "  No daemons configured.",
-            theme::muted(),
-        )));
+    if let Some(message) = daemons {
+        lines.push(message);
     } else {
-        for (idx, daemon) in state.config_vm.daemons.iter().enumerate() {
-            let is_selected = idx == state.selected_daemon_idx;
-            let running = daemon.status.eq_ignore_ascii_case("running")
-                || daemon.status.eq_ignore_ascii_case("active")
-                || daemon.status.eq_ignore_ascii_case("started");
-            let (glyph, gstyle) = if running {
-                (glyphs::RUNNING, theme::success())
-            } else {
-                (glyphs::IDLE, theme::muted())
-            };
-            let pid_str = daemon.pid.map(|p| format!("  pid:{p}")).unwrap_or_default();
-            lines.push(Line::from(vec![
-                Span::styled(
-                    if is_selected { "▸ " } else { "  " },
-                    if is_selected {
-                        theme::label()
-                    } else {
-                        theme::muted()
-                    },
-                ),
-                Span::styled(format!("{glyph} "), gstyle),
-                Span::styled(
-                    pad_display_width(&daemon.name, 18),
-                    if is_selected {
-                        theme::label()
-                    } else {
-                        theme::section_header()
-                    },
-                ),
-                Span::styled(format!(" {:<10}", daemon.status), gstyle),
-                Span::styled(pid_str, theme::muted()),
-                if let Some(url) = &daemon.url {
-                    Span::styled(format!("  {url}"), theme::accent())
+        lines.push(section_divider(
+            &format!("DAEMONS ({})", state.config_vm.daemons.len()),
+            width,
+        ));
+        if state.config_vm.daemons.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "  No daemons configured.",
+                theme::muted(),
+            )));
+        } else {
+            for (idx, daemon) in state.config_vm.daemons.iter().enumerate() {
+                let is_selected = idx == state.selected_daemon_idx;
+                let running = daemon.status.eq_ignore_ascii_case("running")
+                    || daemon.status.eq_ignore_ascii_case("active")
+                    || daemon.status.eq_ignore_ascii_case("started");
+                let (glyph, gstyle) = if running {
+                    (glyphs::RUNNING, theme::success())
                 } else {
-                    Span::raw("")
-                },
-            ]));
-            if let Some(cmd) = &daemon.command {
-                lines.push(Line::from(Span::styled(
-                    format!(
-                        "      $ {}",
-                        truncate_display(cmd, width.saturating_sub(10))
+                    (glyphs::IDLE, theme::muted())
+                };
+                let pid_str = daemon.pid.map(|p| format!("  pid:{p}")).unwrap_or_default();
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        if is_selected { "▸ " } else { "  " },
+                        if is_selected {
+                            theme::label()
+                        } else {
+                            theme::muted()
+                        },
                     ),
-                    theme::muted(),
-                )));
+                    Span::styled(format!("{glyph} "), gstyle),
+                    Span::styled(
+                        pad_display_width(&daemon.name, 18),
+                        if is_selected {
+                            theme::label()
+                        } else {
+                            theme::section_header()
+                        },
+                    ),
+                    Span::styled(format!(" {:<10}", daemon.status), gstyle),
+                    Span::styled(pid_str, theme::muted()),
+                    if let Some(url) = &daemon.url {
+                        Span::styled(format!("  {url}"), theme::accent())
+                    } else {
+                        Span::raw("")
+                    },
+                ]));
+                if let Some(cmd) = &daemon.command {
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "      $ {}",
+                            truncate_display(cmd, width.saturating_sub(10))
+                        ),
+                        theme::muted(),
+                    )));
+                }
             }
         }
     }
-
     lines.push(Line::from(""));
+    if let Some(message) = deps {
+        lines.push(message);
+        return lines;
+    }
     lines.push(section_divider(
         &format!("PROJECT DEPS ({})", state.config_vm.deps.len()),
         width,
     ));
-    if !has_deps {
+    if state.config_vm.deps.is_empty() {
         lines.push(Line::from(Span::styled(
             "  No deps providers configured.",
             theme::muted(),

@@ -22,7 +22,6 @@ use crate::ui::widgets::{
 };
 
 /// Primary pure-rendering entrypoint for lazymise 2.0.
-/// Mutates ONLY `state.list_states`, `state.detail_scroll` viewport bounds, and `layout_map`.
 /// Strictly zero disk I/O and zero subprocess calls.
 pub fn render(frame: &mut Frame, state: &mut AppState, layout_map: &mut LayoutMap) {
     let area = frame.area();
@@ -99,10 +98,13 @@ pub fn render(frame: &mut Frame, state: &mut AppState, layout_map: &mut LayoutMa
 
     // Floating top-right toast card when no modal overlay is covering the viewport.
     if matches!(state.overlay, Overlay::None) && area.height >= 12 {
-        render_toast_overlay(frame, area, state);
+        layout_map.toast_area = render_toast_overlay(frame, area, state);
     }
 
     overlay::render(frame, state, layout_map);
+    if let Overlay::UsageStats { scroll, .. } = &mut state.overlay {
+        *scroll = (*scroll).min(layout_map.usage_max_scroll);
+    }
 }
 
 fn render_single_sidebar_panel(
@@ -294,14 +296,14 @@ fn render_header(
 fn build_header_right_spans(state: &AppState) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
 
-    if !state.loading_domains.is_empty() {
+    if state.domain_states.any_loading() {
         let names: Vec<String> = state
-            .loading_domains
-            .iter()
+            .domain_states
+            .loading_domains()
             .take(2)
-            .map(ToString::to_string)
+            .map(|d| d.to_string())
             .collect();
-        let extra = state.loading_domains.len().saturating_sub(2);
+        let extra = state.domain_states.loading_count().saturating_sub(2);
         let label = if extra > 0 {
             format!("[{} {}, +{}]", state.spinner_char(), names.join(","), extra)
         } else {
@@ -377,7 +379,7 @@ fn build_header_job_status_span(state: &AppState, compact: bool) -> Option<Span<
         JobStatus::Killed { .. } => {
             Some(Span::styled(format!("[⊘ {name} killed]"), theme::warning()))
         }
-        JobStatus::Running => None,
+        JobStatus::Running | JobStatus::Terminating => None,
     }
 }
 
@@ -392,11 +394,23 @@ fn render_footer(frame: &mut Frame, state: &AppState, area: Rect) {
     let mut used = 0usize;
     let max_w = area.width as usize;
 
-    // On very short terminals (< 12 rows), show active toast inline in footer instead of floating card.
-    if frame.area().height < 12
+    let modal_feedback = matches!(
+        state.overlay,
+        Overlay::UsageStats { .. }
+            | Overlay::EnvSetForm { .. }
+            | Overlay::TemplateScaffold { .. }
+            | Overlay::GenerateMenu { .. }
+            | Overlay::TaskArgsForm { .. }
+    );
+    if (frame.area().height < 12 || modal_feedback)
         && let Some(toast) = state.active_toast()
     {
-        let msg = truncate_display(&toast.message, (max_w / 2).max(12));
+        let budget = if modal_feedback {
+            max_w.saturating_sub(4)
+        } else {
+            (max_w / 2).max(12)
+        };
+        let msg = truncate_display(&toast.message, budget);
         let token = format!(" {msg} │ ");
         used += UnicodeWidthStr::width(token.as_str());
         spans.push(Span::styled(format!(" {msg} "), theme::toast(toast.level)));
@@ -482,12 +496,12 @@ mod tests {
 
     use super::*;
     use crate::action::{
-        Action, ConfigSubView, EnvSubView, LogPanelMode, TaskSubView, ToastLevel, ToolScope,
-        ToolSubView,
+        Action, ConfigSubView, Domain, EnvSubView, LogPanelMode, TaskSubView, ToastLevel,
+        ToolScope, ToolSubView,
     };
     use crate::app::state::{
-        ArgField, ConfirmAction, GenerateItem, GenerateKind, MenuItem, Overlay, RegistryStep,
-        TextInput,
+        ArgField, ArgsFocus, ConfirmAction, EnvFormFocus, EnvFormMode, GenerateItem, GenerateKind,
+        InstallScope, MenuItem, Overlay, RegistryStep, TargetFilePolicy, TextInput,
     };
     use crate::events::{CommandSource, JobId, JobOutputLine, JobRecord, JobStatus};
     use crate::mise::schema::{
@@ -733,6 +747,11 @@ mod tests {
             description: "Enable experimental features".to_string(),
             source: Some("~/.config/mise/config.toml".to_string()),
         }];
+        for domain in [Domain::Daemons, Domain::Deps, Domain::Env] {
+            state
+                .domain_states
+                .finish(domain, None, state.generation, None);
+        }
         state.config_vm.daemons = vec![DaemonEntry {
             name: "postgres".to_string(),
             status: "running".to_string(),
@@ -936,40 +955,46 @@ mod tests {
                     flag: Some("--env".to_string()),
                     help: "Target environment".to_string(),
                     required: true,
+                    edited: false,
+                    kind: crate::app::state::ArgFieldKind::Text,
                     input: TextInput::new("staging"),
                 }],
                 extra_args: TextInput::new("--dry-run"),
-                focused_field: 0,
+                recent_args: vec!["--verbose".to_string()],
+                focus: ArgsFocus::Field(0),
             },
             Overlay::RegistryPicker {
-                query: TextInput::new("rg"),
-                selected: 0,
-                step: RegistryStep::SearchTool,
-            },
-            Overlay::RegistryPicker {
-                query: TextInput::default(),
-                selected: 0,
-                step: RegistryStep::PickVersion {
-                    tool: "ripgrep".to_string(),
-                    versions: vec!["14.1.1".to_string()],
-                    loading: false,
+                step: RegistryStep::SearchTool {
+                    query: TextInput::new("rg"),
+                    selected: 0,
                 },
             },
             Overlay::RegistryPicker {
-                query: TextInput::default(),
-                selected: 0,
+                step: RegistryStep::PickVersion {
+                    tool: "ripgrep".to_string(),
+                    query: TextInput::default(),
+                    selected: 0,
+                    versions: vec!["14.1.1".to_string()],
+                },
+            },
+            Overlay::RegistryPicker {
                 step: RegistryStep::PickScope {
                     tool: "ripgrep".to_string(),
                     version: "latest".to_string(),
+                    versions: vec!["latest".to_string(), "14.1.1".to_string()],
+                    scope: InstallScope::Project,
                 },
             },
             Overlay::EnvSetForm {
-                key: TextInput::new("API_SECRET"),
+                mode: EnvFormMode::Create {
+                    key: TextInput::new("API_SECRET"),
+                },
                 value: TextInput::new("super-secret"),
+                sensitive_value: true,
                 target_files: vec!["mise.toml".to_string(), "mise.local.toml".to_string()],
-                target_idx: 1,
-                focused_field: 1,
-                is_edit: false,
+                target_idx: Some(1),
+                target_policy: TargetFilePolicy::AutoRouted,
+                focus: EnvFormFocus::Value,
             },
             Overlay::GenerateMenu {
                 items: vec![GenerateItem {
@@ -977,21 +1002,36 @@ mod tests {
                     description: "Starter mise.toml".to_string(),
                     command_preview: "mise generate config".to_string(),
                     kind: GenerateKind::MiseGenerate {
+                        output_hint: "mise.toml",
                         args: vec!["generate".to_string(), "config".to_string()],
                     },
                 }],
                 selected: 0,
-                template_name_input: None,
             },
-            Overlay::GenerateMenu {
-                items: vec![],
-                selected: 0,
-                template_name_input: Some(("rust-cli".to_string(), TextInput::new("my-app"))),
+            Overlay::TemplateScaffold {
+                selected_template: 0,
+                project_name: TextInput::new("my-app"),
+                validation: Ok(PathBuf::from("/tmp/demo/my-app")),
+                background: true,
+                force: false,
+                return_to_generate: false,
+            },
+            Overlay::JumpHints { prefix: None },
+            Overlay::JumpHints { prefix: Some('m') },
+            Overlay::UsageStats {
+                scope: crate::app::state::StatsScope::Global,
+                scroll: 0,
             },
         ];
 
         for ov in overlays {
             let mut state = sample_rich_state();
+            state.templates = vec![crate::model::template::WorkspaceTemplate {
+                name: "rust-cli".into(),
+                path: PathBuf::from("/nonexistent/templates/rust-cli"),
+                files: vec!["Cargo.toml".into()],
+                mise_toml_preview: String::new(),
+            }];
             state.overlay = ov;
 
             let (_, wide_layout) = render_to_string(&mut state, 140, 40);
@@ -1061,5 +1101,54 @@ mod tests {
         let (wide_fail, _) = render_to_string(&mut state, 140, 40);
         let fail_header = wide_fail.lines().next().unwrap_or("");
         assert!(fail_header.contains("[✗ build exit 2]"));
+    }
+
+    #[test]
+    fn review_diagnostics_do_not_show_stale_success() {
+        let mut state = sample_rich_state();
+        state.active_panel = Panel::Config;
+        state.config_subview = ConfigSubView::Doctor;
+        state.config_vm.doctor = Some(DoctorReport::default());
+        state.domain_states.mark_loading(Domain::Doctor, 1);
+        let (loading, _) = render_to_string(&mut state, 140, 40);
+        assert!(loading.contains("Running `mise doctor"));
+        assert!(!loading.contains("HEALTHY"));
+        state
+            .domain_states
+            .finish(Domain::Doctor, None, 1, Some("check unavailable".into()));
+        let (failed, _) = render_to_string(&mut state, 140, 40);
+        assert!(failed.contains("Doctor Check Failed"));
+        assert!(!failed.contains("HEALTHY"));
+        state.active_panel = Panel::Tools;
+        state.tools_vm.outdated.clear();
+        state.tools_vm.audit = Some(AuditReport::default());
+        state.tools_vm.lock_preview = Some(String::new());
+        for (domain, view, success) in [
+            (
+                Domain::LockDryRun,
+                ToolSubView::Lock,
+                "Lockfile is already up to date",
+            ),
+            (
+                Domain::Audit,
+                ToolSubView::Audit,
+                "No known vulnerabilities",
+            ),
+            (
+                Domain::Outdated,
+                ToolSubView::Outdated,
+                "All Checked Tools Are Up To Date",
+            ),
+        ] {
+            state.tool_subview = view;
+            state.domain_states.mark_loading(domain, 1);
+            let (frame, _) = render_to_string(&mut state, 140, 40);
+            assert!(!frame.contains(success));
+            state
+                .domain_states
+                .finish(domain, None, 1, Some("unavailable".into()));
+            let (frame, _) = render_to_string(&mut state, 140, 40);
+            assert!(!frame.contains(success));
+        }
     }
 }

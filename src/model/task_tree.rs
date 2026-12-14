@@ -48,6 +48,10 @@ pub fn is_monorepo_group_key(key: &str) -> bool {
     key.starts_with("//")
 }
 
+pub(crate) fn task_in_scope(task: &MiseTask, hidden: bool, monorepo: bool) -> bool {
+    (hidden || !task.hide) && (monorepo || !is_monorepo_task(task))
+}
+
 /// Returns true if a task belongs to a monorepo subpackage (`//...`).
 pub fn is_monorepo_task(task: &MiseTask) -> bool {
     task.name.starts_with("//")
@@ -345,10 +349,7 @@ where
     let mut grouped: BTreeMap<String, Vec<(MiseTask, Vec<usize>, i32)>> = BTreeMap::new();
 
     for task in tasks {
-        if task.hide && !show_hidden {
-            continue;
-        }
-        if !include_monorepo_subpackages && is_monorepo_task(task) {
+        if !task_in_scope(task, show_hidden, include_monorepo_subpackages) {
             continue;
         }
         let leaf = task_leaf_name(task);

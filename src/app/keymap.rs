@@ -251,6 +251,14 @@ fn key_registry() -> &'static KeyRegistry {
         let normal = vec![
             binding(
                 Global,
+                Action::OpenJumpHints,
+                vec![ch(';')],
+                "jump",
+                "Avy-style jump hints for sub-views, panels, and visible rows",
+                true,
+            ),
+            binding(
+                Global,
                 Action::FocusPanel(Panel::Tasks),
                 vec![ch('1')],
                 "panel",
@@ -1813,6 +1821,13 @@ pub fn palette_items(state: &AppState, query: &str) -> Vec<MenuItem> {
         .collect();
     curated.sort_by_key(|(order, _)| *order);
     let mut items: Vec<MenuItem> = curated.into_iter().map(|(_, item)| item).collect();
+    items.push(MenuItem {
+        key_hint: String::new(),
+        label: "Usage Stats (Frequency)".into(),
+        description: "View most-used mise features, tasks & UI workflows (Global / Project)".into(),
+        action: Action::OpenUsageStats,
+        command_preview: Some("lazymise stats".into()),
+    });
 
     // Append current panel's contextual items that aren't duplicated by action
     for item in panel_items(state, panel) {

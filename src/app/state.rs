@@ -18,6 +18,7 @@ use crate::model::task_tree::{ScriptCache, TaskRow, TaskTree};
 use crate::model::template::{ScaffoldKind, WorkspaceTemplate, build_scaffold_catalog};
 use crate::model::tools::{RegistryMatch, ToolViewModel, filter_registry_entries};
 use crate::runner::CommandLog;
+use crate::stats::UsageTracker;
 
 /// Default auto-re-mask duration for revealed secrets in the Env panel.
 pub const SECRET_REVEAL_TTL: Duration = Duration::from_secs(30);
@@ -196,25 +197,150 @@ pub enum ConfirmAction {
         reload_after: bool,
         label: String,
     },
+    SetEnv(Box<Overlay>),
     QuitWithRunningJobs,
+    ResetStats(StatsScope),
     ScaffoldTemplate {
         template: String,
         name: String,
+        background: bool,
+        force: bool,
     },
 }
 
-/// Interactive step inside the Registry fuzzy search & install modal.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Target installation scope in the Registry Picker wizard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InstallScope {
+    #[default]
+    Project,
+    Global,
+}
+
+impl InstallScope {
+    pub fn toggle(self) -> Self {
+        match self {
+            InstallScope::Project => InstallScope::Global,
+            InstallScope::Global => InstallScope::Project,
+        }
+    }
+}
+
+/// Step-scoped state machine inside the Registry fuzzy search & install modal.
+/// Each variant owns only the fields meaningful in that step.
+#[derive(Debug, Clone)]
 pub enum RegistryStep {
-    SearchTool,
+    SearchTool {
+        query: TextInput,
+        selected: usize,
+    },
     PickVersion {
         tool: String,
+        query: TextInput,
+        selected: usize,
         versions: Vec<String>,
-        loading: bool,
     },
     PickScope {
         tool: String,
         version: String,
+        versions: Vec<String>,
+        scope: InstallScope,
+    },
+}
+
+/// Explicit focus target inside `Overlay::TaskArgsForm`.
+/// Replaces `focused_field: usize` sentinel arithmetic and protects against async focus drift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArgsFocus {
+    Field(usize),
+    ExtraArgs,
+    History(Option<usize>),
+}
+
+/// Explicit focus target inside `Overlay::EnvSetForm` (replaces raw `0 | 1 | 2` indices).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvFormFocus {
+    Key,
+    Value,
+    TargetFile,
+}
+
+/// Explicit create vs edit mode inside `Overlay::EnvSetForm`.
+#[derive(Debug, Clone)]
+pub enum EnvFormMode {
+    Create { key: TextInput },
+    Edit { fixed_key: String, masked: bool },
+}
+
+impl EnvFormMode {
+    pub fn key_str(&self) -> &str {
+        match self {
+            EnvFormMode::Create { key } => &key.value,
+            EnvFormMode::Edit { fixed_key, .. } => fixed_key,
+        }
+    }
+
+    pub fn set_args(&self, target: &str, value: &str) -> Vec<String> {
+        vec![
+            "set".into(),
+            "--file".into(),
+            target.into(),
+            format!("{}={value}", self.key_str().trim()),
+        ]
+    }
+
+    pub fn needs_value(&self) -> bool {
+        matches!(self, Self::Edit { masked: true, .. })
+    }
+
+    pub fn is_edit(&self) -> bool {
+        matches!(self, EnvFormMode::Edit { .. })
+    }
+
+    pub fn next_focus(&self, current: EnvFormFocus) -> EnvFormFocus {
+        match (self, current) {
+            (EnvFormMode::Create { .. }, EnvFormFocus::Key) => EnvFormFocus::Value,
+            (EnvFormMode::Create { .. }, EnvFormFocus::Value) => EnvFormFocus::TargetFile,
+            (EnvFormMode::Create { .. }, EnvFormFocus::TargetFile) => EnvFormFocus::Key,
+            (EnvFormMode::Edit { .. }, EnvFormFocus::Value) => EnvFormFocus::TargetFile,
+            (EnvFormMode::Edit { .. }, EnvFormFocus::TargetFile | EnvFormFocus::Key) => {
+                EnvFormFocus::Value
+            }
+        }
+    }
+
+    pub fn prev_focus(&self, current: EnvFormFocus) -> EnvFormFocus {
+        match (self, current) {
+            (EnvFormMode::Create { .. }, EnvFormFocus::Key) => EnvFormFocus::TargetFile,
+            (EnvFormMode::Create { .. }, EnvFormFocus::Value) => EnvFormFocus::Key,
+            (EnvFormMode::Create { .. }, EnvFormFocus::TargetFile) => EnvFormFocus::Value,
+            (EnvFormMode::Edit { .. }, EnvFormFocus::Value) => EnvFormFocus::TargetFile,
+            (EnvFormMode::Edit { .. }, EnvFormFocus::TargetFile | EnvFormFocus::Key) => {
+                EnvFormFocus::Value
+            }
+        }
+    }
+}
+
+/// Whether the `EnvSetForm` target file is still auto-routed or explicitly pinned by the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TargetFilePolicy {
+    #[default]
+    AutoRouted,
+    UserPinned,
+}
+
+/// Interactive input control kind for a `TaskArgsForm` field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArgFieldKind {
+    Text,
+    Bool {
+        enabled: bool,
+        default_on: bool,
+        negate: Option<String>,
+    },
+    Choice {
+        choices: Vec<String>,
+        selected: Option<usize>,
     },
 }
 
@@ -225,7 +351,233 @@ pub struct ArgField {
     pub flag: Option<String>,
     pub help: String,
     pub required: bool,
+    pub kind: ArgFieldKind,
+    pub edited: bool,
     pub input: TextInput,
+}
+
+impl ArgsFocus {
+    pub fn detach_history(&mut self) {
+        if let Self::History(index) = self {
+            *index = None;
+        }
+    }
+
+    pub fn leave_history(&mut self, fields: &[ArgField], extra: &mut TextInput) {
+        if matches!(self, Self::History(_)) {
+            *extra = TextInput::default();
+            *self = if fields.is_empty() {
+                Self::ExtraArgs
+            } else {
+                Self::Field(0)
+            };
+        }
+    }
+
+    pub fn active_fields<'a>(self, fields: &'a [ArgField], extra: &str) -> &'a [ArgField] {
+        if matches!(self, Self::History(_)) && !extra.trim().is_empty() {
+            &[]
+        } else {
+            fields
+        }
+    }
+
+    pub fn build_args(
+        self,
+        fields: &[ArgField],
+        extra: &str,
+        state: &AppState,
+        name: &str,
+    ) -> Result<Vec<String>, (Self, String)> {
+        let definition = state.domain_states.get_target(Domain::TaskInfo, Some(name));
+        let mut args = Vec::new();
+        if definition.is_loading() {
+            return Err((self, "Loading task definition…".into()));
+        }
+        if let Some(error) = definition.error() {
+            return Err((self, format!("Task info failed: {error}")));
+        }
+        if state
+            .current_task(name)
+            .is_some_and(|task| state.task_definition_unresolved(task))
+        {
+            return Err((self, "Task definition unavailable. Reopen the form.".into()));
+        }
+        if matches!(self, Self::History(_)) && !state.argument_metadata_ready(name) {
+            return Err((
+                self,
+                "Cannot verify argument privacy. Wait for task and Env data.".into(),
+            ));
+        }
+        let mut gap = None;
+        for (i, field) in self.active_fields(fields, extra).iter().enumerate() {
+            let before = args.len();
+            field.append_cli_args(&mut args);
+            if args.len() == before {
+                if field.required {
+                    return Err((
+                        Self::Field(i),
+                        format!("Required argument '{}' cannot be empty", field.name),
+                    ));
+                }
+                if field.flag.is_none() {
+                    gap.get_or_insert(i);
+                }
+            } else if field.flag.is_none()
+                && let Some(first) = gap
+            {
+                return Err((
+                    Self::Field(first),
+                    format!("Fill '{}' before '{}'", fields[first].name, field.name),
+                ));
+            }
+        }
+        let on_error = if matches!(self, Self::History(_)) {
+            self
+        } else {
+            Self::ExtraArgs
+        };
+        args.extend(
+            crate::runner::split_shell_words(extra)
+                .map_err(|_| (on_error, "Unterminated quote in arguments".into()))?,
+        );
+        if args.iter().any(|arg| arg.contains("••••")) {
+            return Err((on_error, "Re-enter sensitive arguments".into()));
+        }
+        Ok(args)
+    }
+}
+
+impl ArgField {
+    pub(super) fn preserve_input(&mut self, old: &Self) -> bool {
+        if !old.edited {
+            return true;
+        }
+        match (&mut self.kind, &old.kind) {
+            (ArgFieldKind::Text, ArgFieldKind::Text) => self.input = old.input.clone(),
+            (
+                ArgFieldKind::Bool {
+                    enabled,
+                    default_on,
+                    negate,
+                },
+                ArgFieldKind::Bool { enabled: was, .. },
+            ) if *was || !*default_on || negate.is_some() => *enabled = *was,
+            (
+                ArgFieldKind::Choice { choices, selected },
+                ArgFieldKind::Choice {
+                    choices: prior,
+                    selected: old_idx,
+                },
+            ) => {
+                *selected = old_idx
+                    .and_then(|i| prior.get(i))
+                    .and_then(|v| choices.iter().position(|c| c == v));
+                if selected.is_none() && (old_idx.is_some() || self.required) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        self.edited = true;
+        true
+    }
+
+    fn append_cli_args(&self, out: &mut Vec<String>) {
+        match &self.kind {
+            ArgFieldKind::Bool {
+                enabled,
+                default_on,
+                negate,
+            } => {
+                if *enabled && let Some(flag) = &self.flag {
+                    out.push(flag.clone());
+                } else if !enabled
+                    && *default_on
+                    && let Some(flag) = negate
+                {
+                    out.push(flag.clone());
+                }
+            }
+            ArgFieldKind::Choice { choices, selected } => {
+                if let Some(val) = selected.and_then(|i| choices.get(i)) {
+                    if let Some(flag) = &self.flag {
+                        out.push(flag.clone());
+                    }
+                    out.push(val.clone());
+                }
+            }
+            ArgFieldKind::Text => {
+                let val = self.input.value.trim();
+                if !val.is_empty() {
+                    if let Some(flag) = &self.flag {
+                        out.push(flag.clone());
+                    }
+                    out.push(val.to_string());
+                }
+            }
+        }
+    }
+}
+
+/// Target reachable via Avy/Ace-Window-style Jump Hints (`;`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JumpTarget {
+    Panel(Panel),
+    SubView(usize),
+    ProfileSwitcher,
+    ListRow {
+        panel: Panel,
+        focus: FocusArea,
+        row_index: usize,
+    },
+}
+
+/// On-screen jump hint label (1-char or prefix-free 2-char Avy code) and anchor coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JumpHint {
+    pub first: char,
+    pub second: Option<char>,
+    pub col: u16,
+    pub row: u16,
+    pub target: JumpTarget,
+    pub visible: bool,
+}
+
+impl JumpHint {
+    pub fn matches_prefix(self, prefix: Option<char>) -> bool {
+        match prefix {
+            None => true,
+            Some(p) => self.first == p && self.second.is_some(),
+        }
+    }
+}
+
+/// Scope tab inside the TUI Usage Stats modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StatsScope {
+    #[default]
+    Global,
+    CurrentProject,
+    Projects,
+}
+
+impl StatsScope {
+    pub fn next(self) -> Self {
+        match self {
+            StatsScope::Global => StatsScope::CurrentProject,
+            StatsScope::CurrentProject => StatsScope::Projects,
+            StatsScope::Projects => StatsScope::Global,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            StatsScope::Global => StatsScope::Projects,
+            StatsScope::CurrentProject => StatsScope::Global,
+            StatsScope::Projects => StatsScope::CurrentProject,
+        }
+    }
 }
 
 /// Active modal overlay state.
@@ -233,6 +585,15 @@ pub struct ArgField {
 pub enum Overlay {
     #[default]
     None,
+    Invalidated(&'static str),
+    InvalidatedEnv(Box<Overlay>),
+    JumpHints {
+        prefix: Option<char>,
+    },
+    UsageStats {
+        scope: StatsScope,
+        scroll: u16,
+    },
     Help {
         query: TextInput,
         selected: usize,
@@ -267,25 +628,32 @@ pub enum Overlay {
         force: bool,
         fields: Vec<ArgField>,
         extra_args: TextInput,
-        focused_field: usize,
+        recent_args: Vec<String>,
+        focus: ArgsFocus,
     },
     RegistryPicker {
-        query: TextInput,
-        selected: usize,
         step: RegistryStep,
     },
     EnvSetForm {
-        key: TextInput,
+        mode: EnvFormMode,
         value: TextInput,
+        sensitive_value: bool,
         target_files: Vec<String>,
-        target_idx: usize,
-        focused_field: usize, // 0=key, 1=value, 2=target_file
-        is_edit: bool,
+        target_idx: Option<usize>,
+        target_policy: TargetFilePolicy,
+        focus: EnvFormFocus,
     },
     GenerateMenu {
         items: Vec<GenerateItem>,
         selected: usize,
-        template_name_input: Option<(String, TextInput)>,
+    },
+    TemplateScaffold {
+        selected_template: usize,
+        project_name: TextInput,
+        validation: Result<PathBuf, &'static str>,
+        background: bool,
+        force: bool,
+        return_to_generate: bool,
     },
 }
 
@@ -297,10 +665,15 @@ pub struct GenerateItem {
     pub kind: GenerateKind,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GenerateKind {
-    MiseGenerate { args: Vec<String> },
-    WorkspaceTemplate { template_name: String },
+    MiseGenerate {
+        args: Vec<String>,
+        output_hint: &'static str,
+    },
+    WorkspaceTemplate {
+        template_name: String,
+    },
 }
 
 /// Foreground terminal handoff request executed by `main.rs` via `TerminalGuard`.
@@ -316,6 +689,8 @@ pub enum ForegroundRequest {
     },
     EditFile {
         path: PathBuf,
+        argv: Vec<String>,
+        display_argv: Vec<String>,
     },
     RunMiseCommand {
         args: Vec<String>,
@@ -389,13 +764,219 @@ impl PanelFilters {
     }
 }
 
+/// Explicit lifecycle state for an asynchronous `mise` domain fetch.
+///
+/// Replaces the uncoordinated `(loading_domains, requested_domains)` sets so that:
+/// - Failed domains never silently lock out future retries
+/// - Superseded in-flight requests revert to `Idle` on generation bump
+/// - UI panels can distinguish `Idle` vs `Loading` (SWR) vs `Ready` vs `Failed`
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum DomainLoadState {
+    #[default]
+    Idle,
+    Loading {
+        generation: u64,
+        request_id: Option<u64>,
+        stale_summaries: BTreeSet<String>,
+        has_stale_data: bool,
+    },
+    Ready {
+        generation: u64,
+    },
+    Failed {
+        generation: u64,
+        error: String,
+        has_stale_data: bool,
+    },
+}
+
+impl DomainLoadState {
+    pub fn is_loading(&self) -> bool {
+        matches!(self, DomainLoadState::Loading { .. })
+    }
+
+    pub fn has_data(&self) -> bool {
+        matches!(
+            self,
+            DomainLoadState::Ready { .. }
+                | DomainLoadState::Loading {
+                    has_stale_data: true,
+                    ..
+                }
+                | DomainLoadState::Failed {
+                    has_stale_data: true,
+                    ..
+                }
+        )
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        match self {
+            DomainLoadState::Failed { error, .. } => Some(error.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// Per-domain explicit async loading state machine table.
+#[derive(Debug, Default, Clone)]
+pub struct DomainStates {
+    inner: BTreeMap<(Domain, Option<String>), DomainLoadState>,
+}
+
+impl DomainStates {
+    pub fn get(&self, domain: Domain) -> &DomainLoadState {
+        self.get_target(domain, None)
+    }
+
+    pub fn get_target(&self, domain: Domain, target: Option<&str>) -> &DomainLoadState {
+        self.inner
+            .get(&(domain, target.map(str::to_owned)))
+            .unwrap_or(&DomainLoadState::Idle)
+    }
+
+    pub fn is_loading(&self, domain: Domain) -> bool {
+        self.get(domain).is_loading()
+    }
+
+    pub fn any_loading(&self) -> bool {
+        self.inner.values().any(DomainLoadState::is_loading)
+    }
+
+    pub fn loading_count(&self) -> usize {
+        self.inner.values().filter(|s| s.is_loading()).count()
+    }
+
+    pub fn loading_domains(&self) -> impl Iterator<Item = Domain> + '_ {
+        self.inner
+            .iter()
+            .filter(|(_, st)| st.is_loading())
+            .map(|((d, _), _)| *d)
+    }
+
+    pub fn invalidate(&mut self, domain: Domain, target: Option<&str>) {
+        self.inner.remove(&(domain, target.map(str::to_owned)));
+    }
+
+    pub fn needs_fetch(&self, domain: Domain, current_gen: u64) -> bool {
+        match self.get(domain) {
+            DomainLoadState::Idle | DomainLoadState::Failed { .. } => true,
+            DomainLoadState::Loading { generation, .. } | DomainLoadState::Ready { generation } => {
+                *generation < current_gen
+            }
+        }
+    }
+
+    pub fn mark_loading(&mut self, domain: Domain, generation: u64) {
+        self.start(domain, None, generation, None);
+    }
+
+    pub fn start(
+        &mut self,
+        domain: Domain,
+        target: Option<&str>,
+        generation: u64,
+        request_id: Option<u64>,
+    ) {
+        let has_stale_data = self.get_target(domain, target).has_data();
+        self.inner.insert(
+            (domain, target.map(str::to_owned)),
+            DomainLoadState::Loading {
+                generation,
+                request_id,
+                stale_summaries: BTreeSet::new(),
+                has_stale_data,
+            },
+        );
+    }
+
+    pub(super) fn invalidate_task_summary(&mut self, name: &str) {
+        for key in [
+            (Domain::Tasks, None),
+            (Domain::TaskInfo, Some(name.to_owned())),
+        ] {
+            if let Some(DomainLoadState::Loading {
+                stale_summaries, ..
+            }) = self.inner.get_mut(&key)
+            {
+                stale_summaries.insert(name.to_owned());
+            }
+        }
+    }
+
+    pub fn finish(
+        &mut self,
+        domain: Domain,
+        target: Option<&str>,
+        generation: u64,
+        error: Option<String>,
+    ) -> DomainLoadState {
+        let next = match error {
+            Some(error) => DomainLoadState::Failed {
+                generation,
+                error,
+                has_stale_data: self.get_target(domain, target).has_data(),
+            },
+            None => DomainLoadState::Ready { generation },
+        };
+        self.inner
+            .insert((domain, target.map(str::to_owned)), next)
+            .unwrap_or_default()
+    }
+
+    pub fn clear_loading(&mut self) {
+        for st in self.inner.values_mut() {
+            if st.is_loading() {
+                *st = DomainLoadState::Idle;
+            }
+        }
+    }
+
+    pub fn reset_all(&mut self) {
+        self.inner.clear();
+    }
+}
+
+/// Explicit double-Ctrl-C force-quit arming state when background jobs are running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QuitGuard {
+    #[default]
+    Idle,
+    Armed {
+        expires_at: Instant,
+    },
+}
+
+/// Top-level session lifecycle phase.
+/// Makes `Active`, `ForegroundHandoff`, and `Exiting` strictly mutually exclusive.
+#[derive(Debug, Clone, Default)]
+pub enum SessionPhase {
+    #[default]
+    Active,
+    ForegroundHandoff(ForegroundRequest),
+    Exiting,
+}
+
+/// Event-loop wakeup strategy separating 10Hz spinner animation from exact timer deadlines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeupSchedule {
+    /// Active spinners or running background jobs require 10Hz ticks.
+    Animate,
+    /// Only timed expirations (toasts, secret reveal TTL, Ctrl-C guard) are pending:
+    /// sleep until the exact earliest deadline instead of polling at 10Hz.
+    Deadline(Instant),
+    /// Truly idle: block with 0% CPU until an input, resize, or async event arrives.
+    Idle,
+}
+
 /// Central read/write state of lazymise 2.0.
 /// `ui::render` reads fields and mutates ONLY `list_states` and `detail_scroll.viewport_height/content_len`.
 pub struct AppState {
     pub workdir: PathBuf,
     pub profile: ProfileSpec,
     pub generation: u64,
-    pub should_quit: bool,
+    pub session: SessionPhase,
+    pub quit_guard: QuitGuard,
     pub dirty: bool,
     pub tick_count: u64,
 
@@ -415,12 +996,9 @@ pub struct AppState {
     pub auto_follow: bool,
 
     // Async loading status & feedback
-    pub loading_domains: BTreeSet<Domain>,
+    pub domain_states: DomainStates,
     pub toasts: Vec<Toast>,
-    pub pending_fg: Option<ForegroundRequest>,
-    pub ctrl_c_armed_at: Option<Instant>,
-    pub last_click: Option<(Instant, u16, u16)>,
-    pub requested_domains: BTreeSet<Domain>,
+    pub(super) last_click: Option<super::mouse::ListClick>,
 
     // Panel 1: Tasks
     pub tasks: Vec<MiseTask>,
@@ -455,17 +1033,22 @@ pub struct AppState {
     pub command_log: CommandLog,
     pub show_internal_commands: bool,
     pub selected_job_id: Option<JobId>,
+
+    // Local usage frequency analytics (in-memory delta + optional disk persistence)
+    pub stats: UsageTracker,
 }
 
 impl AppState {
     pub fn new(workdir: PathBuf, profile: ProfileSpec, initial_panel: Panel) -> Self {
         let mut collapsed_groups = BTreeSet::new();
         collapsed_groups.insert("[global]".to_string());
+        let stats = UsageTracker::in_memory(&workdir);
         Self {
             workdir,
             profile: profile.filter(|s| !s.trim().is_empty()),
             generation: 0,
-            should_quit: false,
+            session: SessionPhase::Active,
+            quit_guard: QuitGuard::Idle,
             dirty: true,
             tick_count: 0,
             active_panel: initial_panel,
@@ -485,12 +1068,9 @@ impl AppState {
             list_states: PanelListStates::default(),
             detail_scroll: ScrollState::default(),
             auto_follow: true,
-            loading_domains: BTreeSet::new(),
+            domain_states: DomainStates::default(),
             toasts: Vec::new(),
-            pending_fg: None,
-            ctrl_c_armed_at: None,
             last_click: None,
-            requested_domains: BTreeSet::new(),
             tasks: Vec::new(),
             show_hidden_tasks: false,
             monorepo_all_tasks: false,
@@ -515,6 +1095,7 @@ impl AppState {
             command_log: CommandLog::default(),
             show_internal_commands: false,
             selected_job_id: None,
+            stats,
         }
     }
 
@@ -536,66 +1117,452 @@ impl AppState {
         self.toasts.retain(|t| t.expires_at > now);
         let expired_secrets_before = self.revealed_env_keys.len();
         self.revealed_env_keys.retain(|_, exp| *exp > now);
-        let expired_ctrl_c = self
-            .ctrl_c_armed_at
-            .is_some_and(|at| now.saturating_duration_since(at) > FORCE_QUIT_WINDOW);
+        let expired_ctrl_c = matches!(
+            self.quit_guard,
+            QuitGuard::Armed { expires_at } if expires_at <= now
+        );
         if expired_ctrl_c {
-            self.ctrl_c_armed_at = None;
+            self.quit_guard = QuitGuard::Idle;
         }
         self.toasts.len() != before
             || self.revealed_env_keys.len() != expired_secrets_before
             || expired_ctrl_c
     }
 
+    pub fn is_exiting(&self) -> bool {
+        matches!(self.session, SessionPhase::Exiting)
+    }
+
+    pub fn request_exit(&mut self) {
+        self.session = SessionPhase::Exiting;
+    }
+
+    pub fn request_foreground(&mut self, req: ForegroundRequest) {
+        if matches!(self.session, SessionPhase::Active) {
+            self.session = SessionPhase::ForegroundHandoff(req);
+        }
+    }
+
+    pub fn pending_foreground(&self) -> Option<&ForegroundRequest> {
+        match &self.session {
+            SessionPhase::ForegroundHandoff(req) => Some(req),
+            _ => None,
+        }
+    }
+
+    pub fn take_foreground_request(&mut self) -> Option<ForegroundRequest> {
+        match std::mem::replace(&mut self.session, SessionPhase::Active) {
+            SessionPhase::ForegroundHandoff(req) => Some(req),
+            other => {
+                self.session = other;
+                None
+            }
+        }
+    }
+
+    pub fn is_force_quit_armed(&self) -> bool {
+        matches!(
+            self.quit_guard,
+            QuitGuard::Armed { expires_at } if expires_at > Instant::now()
+        )
+    }
+
     pub fn active_toast(&self) -> Option<&Toast> {
         self.toasts.last()
+    }
+
+    pub fn update_job_status(&mut self, id: JobId, status: JobStatus) -> Option<&JobRecord> {
+        let job = self.jobs.get_mut(&id)?;
+        if !job.status.is_running() {
+            return None;
+        }
+        job.status = status.clone();
+        self.update_log(|state| state.command_log.update_job_status(id, status));
+        self.jobs.get(&id)
     }
 
     pub fn running_jobs_count(&self) -> usize {
         self.jobs.values().filter(|j| j.status.is_running()).count()
     }
 
+    pub fn is_domain_loading(&self, domain: Domain) -> bool {
+        self.active_load(domain).is_loading()
+    }
+
+    pub fn domain_error(&self, domain: Domain) -> Option<&str> {
+        self.active_load(domain).error()
+    }
+
+    fn active_load(&self, domain: Domain) -> &DomainLoadState {
+        let target = match domain {
+            Domain::TaskInfo | Domain::TaskDeps | Domain::TaskHistory => {
+                self.selected_task().map(|t| t.name.as_str())
+            }
+            Domain::ToolDetail => self.selected_tool().map(|t| t.name.as_str()),
+            Domain::ToolVersions => match &self.overlay {
+                Overlay::RegistryPicker {
+                    step:
+                        RegistryStep::PickVersion { tool, .. } | RegistryStep::PickScope { tool, .. },
+                } => Some(tool.as_str()),
+                _ => None,
+            },
+            _ => None,
+        };
+        self.domain_states.get_target(domain, target)
+    }
+
+    pub fn wakeup_schedule(&self) -> WakeupSchedule {
+        if self.domain_states.any_loading() || self.running_jobs_count() > 0 {
+            return WakeupSchedule::Animate;
+        }
+        let mut earliest: Option<Instant> = None;
+        let mut consider = |t: Instant| {
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(t),
+                None => t,
+            });
+        };
+        for toast in &self.toasts {
+            consider(toast.expires_at);
+        }
+        let now = Instant::now();
+        for &exp in self.revealed_env_keys.values() {
+            let remaining = exp.saturating_duration_since(now);
+            consider(
+                exp - Duration::from_secs(
+                    remaining.saturating_sub(Duration::from_nanos(1)).as_secs(),
+                ),
+            );
+        }
+        if let QuitGuard::Armed { expires_at } = self.quit_guard {
+            consider(expires_at);
+        }
+        match earliest {
+            Some(at) => WakeupSchedule::Deadline(at),
+            None => WakeupSchedule::Idle,
+        }
+    }
+
     pub fn has_active_animations(&self) -> bool {
-        !self.loading_domains.is_empty()
-            || self.running_jobs_count() > 0
-            || !self.toasts.is_empty()
-            || !self.revealed_env_keys.is_empty()
-            || self.ctrl_c_armed_at.is_some()
+        matches!(self.wakeup_schedule(), WakeupSchedule::Animate)
+    }
+
+    pub fn domain_ready(&self, domain: Domain) -> bool {
+        matches!(self.domain_states.get(domain), DomainLoadState::Ready { generation } if *generation == self.generation)
+    }
+
+    pub fn templates_ready(&self) -> bool {
+        self.domain_ready(Domain::Templates)
+    }
+
+    pub fn current_task(&self, name: &str) -> Option<&MiseTask> {
+        if !self.domain_ready(Domain::Tasks) {
+            return None;
+        }
+        self.tasks.iter().find(|task| {
+            task.name == name
+                && crate::model::task_tree::task_in_scope(
+                    task,
+                    self.show_hidden_tasks,
+                    self.monorepo_all_tasks,
+                )
+        })
+    }
+
+    pub fn task_requires_tty(&self, name: &str) -> bool {
+        self.tasks
+            .iter()
+            .filter(|t| t.name == name)
+            .chain(self.task_info_cache.get(name))
+            .any(|t| t.interactive || t.raw)
+    }
+
+    pub fn sensitive_arg_key(&self, name: &str) -> bool {
+        let key = name.trim_start_matches('-');
+        self.env_vm.is_sensitive(key)
+            || self
+                .env_vm
+                .is_sensitive(&key.replace('-', "_").to_ascii_uppercase())
+    }
+
+    pub fn task_definition_unresolved(&self, task: &MiseTask) -> bool {
+        let info = self
+            .domain_states
+            .get_target(Domain::TaskInfo, Some(&task.name));
+        info.is_loading()
+            || info.error().is_some()
+            || (task.usage_spec.is_none()
+                && !self.task_info_cache.contains_key(&task.name)
+                && !task.usage.trim().is_empty())
+    }
+
+    pub fn argument_metadata_ready(&self, name: &str) -> bool {
+        let definition = self.domain_states.get_target(Domain::TaskInfo, Some(name));
+        self.env_ready()
+            && !definition.is_loading()
+            && definition.error().is_none()
+            && self.current_task(name).is_some_and(|task| {
+                task.usage_spec.is_some() || self.task_info_cache.contains_key(name)
+            })
+    }
+
+    pub fn sensitive_task_args(&self, name: &str, args: &[String]) -> bool {
+        !args.is_empty()
+            && (!self.argument_metadata_ready(name) || self.known_sensitive_args(name, args))
+    }
+
+    fn known_sensitive_args(&self, name: &str, args: &[String]) -> bool {
+        if args.is_empty() {
+            return false;
+        }
+        if args.iter().any(|arg| {
+            arg.contains("••••")
+                || arg.split_once('=').map_or_else(
+                    || arg.starts_with('-') && self.sensitive_arg_key(arg),
+                    |(key, value)| {
+                        self.sensitive_arg_key(key)
+                            || value
+                                .split_once('=')
+                                .is_some_and(|(key, _)| self.sensitive_arg_key(key))
+                    },
+                )
+        }) {
+            return true;
+        }
+        self.tasks
+            .iter()
+            .filter(|t| t.name == name)
+            .chain(self.task_info_cache.get(name))
+            .filter_map(|t| t.usage_spec.as_ref())
+            .any(|spec| {
+                spec.cmd
+                    .args
+                    .iter()
+                    .any(|a| self.sensitive_arg_key(&a.name))
+                    || spec.cmd.flags.iter().any(|f| {
+                        (self.sensitive_arg_key(&f.name)
+                            || f.long
+                                .iter()
+                                .chain(&f.short)
+                                .any(|key| self.sensitive_arg_key(key))
+                            || f.arg
+                                .as_ref()
+                                .is_some_and(|a| self.sensitive_arg_key(&a.name)))
+                            && args.iter().any(|arg| {
+                                let key = arg.split('=').next().unwrap_or_default();
+                                key.strip_prefix("--") == Some(f.name.as_str())
+                                    || f.long
+                                        .iter()
+                                        .any(|l| key.strip_prefix("--") == Some(l.as_str()))
+                                    || f.short.iter().any(|s| {
+                                        key.strip_prefix('-').is_some_and(|k| k.starts_with(s))
+                                    })
+                            })
+                    })
+            })
+    }
+
+    pub fn known_sensitive_field(&self, name: &str, field: &ArgField) -> bool {
+        let mut args = Vec::new();
+        field.append_cli_args(&mut args);
+        if args.is_empty()
+            && let Some(flag) = &field.flag
+        {
+            args.push(flag.clone());
+        }
+        self.sensitive_arg_key(&field.name) || self.known_sensitive_args(name, &args)
+    }
+
+    pub(super) fn known_sensitive_input(&self, name: &str, input: &str) -> bool {
+        self.known_sensitive_args(name, &crate::runner::foreground::draft_shell_words(input).0)
+    }
+
+    pub(super) fn protect_task_draft(&mut self) {
+        if let Overlay::TaskArgsForm {
+            task_name,
+            fields,
+            extra_args,
+            ..
+        } = &self.overlay
+            && (fields
+                .iter()
+                .any(|field| self.known_sensitive_field(task_name, field))
+                || self.known_sensitive_input(task_name, &extra_args.value))
+        {
+            self.overlay =
+                Overlay::Invalidated("Argument metadata changed. Re-enter sensitive arguments.");
+        }
+    }
+
+    pub fn mask_task_input(&self, name: &str, input: &str) -> bool {
+        !input.is_empty()
+            && !crate::runner::split_shell_words(input)
+                .is_ok_and(|args| !self.sensitive_task_args(name, &args))
+    }
+
+    pub fn can_recall_args(&self, name: &str, entry: &str) -> bool {
+        crate::runner::split_shell_words(entry)
+            .is_ok_and(|args| !args.is_empty() && !self.known_sensitive_args(name, &args))
+    }
+
+    pub fn task_display_args(&self, name: &str, args: &[String], force: bool) -> Vec<String> {
+        let scaffold = name == "new"
+            && self.env_ready()
+            && self.templates_ready()
+            && !self.known_sensitive_args(name, args)
+            && matches!(args, [template, _] if self.templates.iter().any(|t| &t.name == template))
+            && self
+                .current_task(name)
+                .is_some_and(|task| crate::app::reducer::should_open_template_scaffold(self, task));
+        let safe = if !scaffold && self.sensitive_task_args(name, args) {
+            vec!["••••••••".into()]
+        } else {
+            args.to_vec()
+        };
+        crate::runner::BackgroundRunner::task_args(name.into(), safe, force)
+    }
+
+    pub fn scaffold_command(&self, template: &str, name: &str, force: bool) -> String {
+        use crate::runner::BackgroundRunner;
+        let args =
+            BackgroundRunner::task_args("new".into(), vec![template.into(), name.into()], force);
+        let full = BackgroundRunner::build_mise_args(&self.workdir, &self.profile, &args);
+        format!(
+            "mise {}",
+            crate::runner::foreground::join_shell_words(&full)
+        )
     }
 
     pub fn format_mise_command(&self, args: &[String]) -> String {
         let mut parts = vec!["mise".to_string()];
-        if let Some(env_name) = self.profile.as_deref().filter(|s| !s.trim().is_empty()) {
-            parts.push("-E".to_string());
-            parts.push(env_name.to_string());
+        if let Some(profile) = self
+            .profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            parts.extend(["-E".to_string(), profile.to_string()]);
         }
-        parts.extend(args.iter().cloned());
-        parts.join(" ")
+        parts.extend_from_slice(args);
+        crate::runner::foreground::join_shell_words(&parts)
+    }
+
+    pub fn env_ready(&self) -> bool {
+        self.domain_ready(Domain::Env)
+    }
+
+    pub fn env_save_error(
+        &self,
+        mode: &EnvFormMode,
+        value: &str,
+        sensitive: bool,
+    ) -> Option<&'static str> {
+        if mode.needs_value() || value.contains("••••") {
+            Some("Enter a new value or press Ctrl-u to explicitly clear it")
+        } else if !self.env_ready() {
+            Some("Env redaction data unavailable. Wait for loading or reload before saving.")
+        } else if sensitive && !value.is_empty() && !self.env_vm.is_sensitive(mode.key_str().trim())
+        {
+            Some("Clear the sensitive value and re-enter it for this key")
+        } else {
+            None
+        }
+    }
+
+    pub fn update_env_form(&mut self) {
+        let form = match &mut self.overlay {
+            Overlay::InvalidatedEnv(form) => form.as_mut(),
+            other => other,
+        };
+        if let Overlay::EnvSetForm {
+            mode,
+            sensitive_value,
+            target_policy,
+            target_idx,
+            ..
+        } = form
+        {
+            let sensitive_key = self.env_vm.is_sensitive(mode.key_str().trim());
+            *sensitive_value |= sensitive_key;
+            if !mode.is_edit() && *target_policy == TargetFilePolicy::AutoRouted {
+                *target_idx = Some(usize::from(*sensitive_value));
+            }
+        }
+    }
+
+    pub fn invalidate_env_confirmation(&mut self) {
+        if let Overlay::Confirm {
+            action: ConfirmAction::SetEnv(form),
+            ..
+        } = &mut self.overlay
+        {
+            self.overlay = Overlay::InvalidatedEnv(std::mem::take(form));
+        }
     }
 
     /// Format a `mise` CLI command for display / Command Log while redacting sensitive
     /// `mise set KEY=VAL` values so secrets never leak into modals or logs.
-    pub fn format_mise_command_safe(&self, args: &[String]) -> String {
+    pub fn format_mise_command_safe(&self, args: &[String], sensitive_value: bool) -> String {
         let is_set = args.first().map(String::as_str) == Some("set");
         if !is_set {
             return self.format_mise_command(args);
         }
-        let safe_args: Vec<String> = args
-            .iter()
-            .map(|arg| {
-                if let Some((k, _)) = arg.split_once('=')
-                    && (crate::model::env::EnvRow::is_sensitive_key(k)
-                        || self.env_vm.redacted_keys.contains(k))
-                {
-                    return format!("{k}=••••••••");
-                }
-                arg.clone()
-            })
-            .collect();
+        let mut safe_args = args.to_vec();
+        if let Some(arg) = safe_args.last_mut()
+            && let Some((k, value)) = arg.split_once('=')
+            && !value.is_empty()
+            && (sensitive_value || !self.env_ready() || self.env_vm.is_sensitive(k))
+        {
+            *arg = format!("{k}=••••••••");
+        }
         self.format_mise_command(&safe_args)
     }
 
-    pub fn rebuild_task_rows(&mut self) {
+    pub(crate) fn redact_editor_program(&self, program: &str) -> String {
+        self.redact_editor_token(program)
+    }
+
+    pub(crate) fn redact_editor_args(&self, args: &[String]) -> Vec<String> {
+        let mut out = Vec::with_capacity(args.len());
+        let mut redact_next = false;
+        for arg in args {
+            if redact_next {
+                out.push("••••••••".to_string());
+                redact_next = false;
+                continue;
+            }
+            if arg.starts_with('-') && !arg.contains('=') && self.sensitive_arg_key(arg) {
+                out.push(arg.clone());
+                redact_next = true;
+                continue;
+            }
+            out.push(self.redact_editor_token(arg));
+        }
+        out
+    }
+
+    fn redact_editor_token(&self, token: &str) -> String {
+        let Some((key, value)) = token.split_once('=') else {
+            return token.to_string();
+        };
+        if value.is_empty() {
+            return token.to_string();
+        }
+        let key_sensitive =
+            self.sensitive_arg_key(key) || (!key.starts_with('-') && !self.env_ready());
+        if key_sensitive {
+            return format!("{key}=••••••••");
+        }
+        if let Some((inner_key, inner_val)) = value.split_once('=')
+            && !inner_val.is_empty()
+            && (self.sensitive_arg_key(inner_key) || !self.env_ready())
+        {
+            return format!("{key}={inner_key}=••••••••");
+        }
+        token.to_string()
+    }
+
+    pub(super) fn build_task_rows(&self) -> Vec<TaskRow> {
         let mut tree = TaskTree {
             collapsed: self.collapsed_groups.iter().cloned().collect(),
             show_hidden: self.show_hidden_tasks,
@@ -603,7 +1570,11 @@ impl AppState {
             rows: Vec::new(),
         };
         tree.rebuild(&self.tasks, &self.filters.tasks);
-        self.task_rows = tree.rows;
+        tree.rows
+    }
+
+    pub fn rebuild_task_rows(&mut self) {
+        self.task_rows = self.build_task_rows();
         self.clamp_panel_selection(Panel::Tasks);
         self.preload_selected_content();
     }
@@ -644,6 +1615,24 @@ impl AppState {
         }
         if let Some(cfg) = self.selected_config().cloned() {
             self.config_vm.preload_file(PathBuf::from(cfg.entry.path));
+        }
+    }
+
+    pub(super) fn update_log(&mut self, change: impl FnOnce(&mut Self)) {
+        let selected = self.selected_command_log_entry().map(|e| (e.source, e.id));
+        change(self);
+        let index = selected.and_then(|key| {
+            self.filtered_command_log()
+                .iter()
+                .position(|e| (e.source, e.id) == key)
+        });
+        if selected.is_some() {
+            self.list_states.jobs.select(index);
+        } else {
+            self.clamp_panel_selection(Panel::Jobs);
+        }
+        if self.active_panel == Panel::Jobs || self.focus == FocusArea::Log {
+            self.selected_job_id = self.selected_command_log_entry().and_then(|e| e.job_id);
         }
     }
 
@@ -729,18 +1718,9 @@ impl AppState {
     }
 
     pub fn selected_job_record(&self) -> Option<&JobRecord> {
-        if let Some(id) = self.selected_job_id
-            && let Some(rec) = self.jobs.get(&id)
-        {
-            return Some(rec);
-        }
-        if let Some(entry) = self.selected_command_log_entry()
-            && let Some(job_id) = entry.job_id
-            && let Some(rec) = self.jobs.get(&job_id)
-        {
-            return Some(rec);
-        }
-        self.selected_task_job()
+        self.selected_command_log_entry()
+            .and_then(|entry| entry.job_id)
+            .and_then(|id| self.jobs.get(&id))
     }
 
     pub fn is_env_revealed(&self, key: &str) -> bool {
@@ -752,7 +1732,7 @@ impl AppState {
     pub fn env_reveal_remaining_secs(&self, key: &str) -> Option<u64> {
         let exp = self.revealed_env_keys.get(key)?;
         let now = Instant::now();
-        (*exp > now).then(|| exp.saturating_duration_since(now).as_secs().max(1))
+        (*exp > now).then(|| exp.duration_since(now).as_secs_f64().ceil() as u64)
     }
 
     pub fn filtered_registry(&self, query: &str) -> Vec<RegistryMatch> {
@@ -786,9 +1766,18 @@ impl AppState {
             .map(|entry| GenerateItem {
                 label: entry.label,
                 description: entry.description,
-                command_preview: entry.command_preview,
+                command_preview: match &entry.kind {
+                    ScaffoldKind::WorkspaceTemplate { template_name, .. } => {
+                        self.scaffold_command(template_name, "<name>", false)
+                    }
+                    ScaffoldKind::MiseGenerate {
+                        command_preview, ..
+                    } => (*command_preview).into(),
+                },
                 kind: match entry.kind {
-                    ScaffoldKind::MiseGenerate { args, .. } => GenerateKind::MiseGenerate { args },
+                    ScaffoldKind::MiseGenerate {
+                        args, output_hint, ..
+                    } => GenerateKind::MiseGenerate { args, output_hint },
                     ScaffoldKind::WorkspaceTemplate { template_name, .. } => {
                         GenerateKind::WorkspaceTemplate { template_name }
                     }
@@ -811,15 +1800,7 @@ impl AppState {
         };
         let (label, task_name, command_display) = match req {
             ForegroundRequest::RunTask { name, args, force } => {
-                let mut cmd = vec!["run".to_string()];
-                if *force {
-                    cmd.push("--force".to_string());
-                }
-                cmd.push(name.clone());
-                if !args.is_empty() {
-                    cmd.push("--".to_string());
-                    cmd.extend(args.iter().cloned());
-                }
+                let cmd = self.task_display_args(name, args, *force);
                 (
                     format!("task:{name}"),
                     Some(name.clone()),
@@ -831,14 +1812,18 @@ impl AppState {
                 Some(name.clone()),
                 self.format_mise_command(&["watch".to_string(), "-t".to_string(), name.clone()]),
             ),
-            ForegroundRequest::EditFile { path } => (
+            ForegroundRequest::EditFile {
+                path, display_argv, ..
+            } => (
                 format!("edit:{}", path.display()),
                 None,
-                format!("$EDITOR {}", path.display()),
+                crate::runner::foreground::join_shell_words(display_argv),
             ),
-            ForegroundRequest::RunMiseCommand { args, label, .. } => {
-                (label.clone(), None, self.format_mise_command_safe(args))
-            }
+            ForegroundRequest::RunMiseCommand { args, label, .. } => (
+                label.clone(),
+                None,
+                self.format_mise_command_safe(args, false),
+            ),
         };
 
         let summary = format!("exit {code} ({:.2}s)", duration_ms as f64 / 1000.0);
@@ -860,14 +1845,15 @@ impl AppState {
         if let Some(t) = task_name {
             self.latest_task_job.insert(t, job_id);
         }
-        self.command_log.record(
-            CommandSource::User,
-            command_display,
-            Some(job_id),
-            status,
-            Some(summary.clone()),
-        );
-        self.clamp_panel_selection(Panel::Jobs);
+        self.update_log(|state| {
+            state.command_log.record(
+                CommandSource::User,
+                command_display,
+                Some(job_id),
+                status,
+                Some(summary.clone()),
+            );
+        });
 
         let level = if code == 0 {
             ToastLevel::Success

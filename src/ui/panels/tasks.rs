@@ -14,8 +14,8 @@ use crate::ui::layout::LayoutMap;
 use crate::ui::theme::{self, glyphs};
 use crate::ui::widgets::{
     empty_state_lines, format_duration_ms, highlight_shell_line, highlighted_truncated_spans,
-    kv_line, main_subtab_block, panel_block, render_job_output_line, render_scrollbar,
-    section_divider, shorten_path, truncate_display,
+    kv_line, main_subtab_block, panel_block, render_domain_error, render_job_output_line,
+    render_scrollbar, section_divider, shorten_path, truncate_display,
 };
 
 /// Render the collapsed accordion summary card (1-line or 3-line) for `[1] TASKS`.
@@ -33,7 +33,7 @@ pub fn render_summary_card(
 
     let total = state.tasks.len();
     let running = running_task_count(state);
-    let loading = state.loading_domains.contains(&Domain::Tasks);
+    let loading = state.is_domain_loading(Domain::Tasks);
 
     if one_line || area.height < 3 {
         let mut spans = vec![
@@ -77,7 +77,9 @@ pub fn render_summary_card(
         return;
     }
 
-    let summary_line = if loading && state.tasks.is_empty() {
+    let summary_line = if let Some(err) = state.domain_error(Domain::Tasks) {
+        Line::styled(format!("Tasks failed: {err}"), theme::danger())
+    } else if loading && state.tasks.is_empty() {
         Line::from(Span::styled(
             format!("{} Loading tasks…", state.spinner_char()),
             theme::muted(),
@@ -124,7 +126,7 @@ pub fn render_sidebar(frame: &mut Frame, state: &mut AppState, area: Rect, layou
     let focused = state.active_panel == Panel::Tasks && state.focus == FocusArea::Sidebar;
     let total = state.tasks.len();
     let running = running_task_count(state);
-    let loading = state.loading_domains.contains(&Domain::Tasks);
+    let loading = state.is_domain_loading(Domain::Tasks);
 
     let mut title_spans = vec![
         Span::styled(" [1] TASKS ", theme::panel_title(focused)),
@@ -172,6 +174,9 @@ pub fn render_sidebar(frame: &mut Frame, state: &mut AppState, area: Rect, layou
         return;
     }
 
+    if render_domain_error(frame, state, Domain::Tasks, inner) {
+        return;
+    }
     if state.task_rows.is_empty() {
         let msg = if loading {
             format!("{} Loading tasks from mise…", state.spinner_char())
@@ -282,6 +287,7 @@ pub fn render_sidebar(frame: &mut Frame, state: &mut AppState, area: Rect, layou
     let total_rows = items.len();
     let list = List::new(items).highlight_style(theme::selected(focused));
     frame.render_stateful_widget(list, inner, &mut state.list_states.tasks);
+    layout.register_list(state, Panel::Tasks, inner);
 
     render_scrollbar(
         frame,
@@ -327,6 +333,9 @@ pub fn render_main(frame: &mut Frame, state: &mut AppState, area: Rect, layout: 
 
     state.detail_scroll.viewport_height = inner.height;
 
+    if render_domain_error(frame, state, Domain::Tasks, inner) {
+        return;
+    }
     let lines = match state.task_subview {
         TaskSubView::Spec => build_spec_lines(state, inner.width as usize),
         TaskSubView::Output => build_output_lines(state, inner.width as usize),
@@ -359,6 +368,12 @@ pub fn render_main(frame: &mut Frame, state: &mut AppState, area: Rect, layout: 
 }
 
 fn build_spec_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
+    if let Some(err) = state.domain_error(Domain::TaskInfo) {
+        return vec![Line::styled(
+            format!("Task info failed: {err}"),
+            theme::danger(),
+        )];
+    }
     let Some(task) = state.selected_task() else {
         if let Some(idx) = state.list_states.tasks.selected()
             && let Some(TaskRow::Group {
@@ -587,6 +602,11 @@ fn build_output_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
             theme::accent().add_modifier(Modifier::BOLD),
             format_duration_ms(job.started_at.elapsed().as_millis()),
         ),
+        JobStatus::Terminating => (
+            "⏹ KILLING".to_string(),
+            theme::warning().add_modifier(Modifier::BOLD),
+            format_duration_ms(job.started_at.elapsed().as_millis()),
+        ),
         JobStatus::Success { duration_ms } => (
             format!("{} EXIT 0", glyphs::OK),
             theme::success().add_modifier(Modifier::BOLD),
@@ -665,8 +685,7 @@ fn build_deps_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
         section_divider("DEPENDENCY GRAPH", width),
     ];
 
-    if state.loading_domains.contains(&Domain::TaskDeps)
-        && !state.task_deps_cache.contains_key(&task.name)
+    if state.is_domain_loading(Domain::TaskDeps) && !state.task_deps_cache.contains_key(&task.name)
     {
         lines.push(Line::from(Span::styled(
             format!(
@@ -679,6 +698,10 @@ fn build_deps_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
         return lines;
     }
 
+    if let Some(error) = state.domain_error(Domain::TaskDeps) {
+        lines.push(Line::from(Span::styled(error.to_owned(), theme::danger())));
+        return lines;
+    }
     if let Some(tree_lines) = state.task_deps_cache.get(&task.name)
         && !tree_lines.is_empty()
     {
@@ -768,7 +791,7 @@ fn build_history_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
     lines.push(Line::from(""));
     lines.push(section_divider("RECENT EXECUTIONS", width));
 
-    if state.loading_domains.contains(&Domain::TaskHistory)
+    if state.is_domain_loading(Domain::TaskHistory)
         && !state.task_history_cache.contains_key(&task.name)
     {
         lines.push(Line::from(Span::styled(
@@ -778,6 +801,10 @@ fn build_history_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
         return lines;
     }
 
+    if let Some(error) = state.domain_error(Domain::TaskHistory) {
+        lines.push(Line::from(Span::styled(error.to_owned(), theme::danger())));
+        return lines;
+    }
     let Some(entries) = state.task_history_cache.get(&task.name) else {
         lines.push(Line::from(Span::styled(
             "  No detailed history records loaded yet.",
@@ -828,8 +855,10 @@ fn build_history_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
         let dur = format_duration_ms(entry.duration_ms as u128);
         let args = if entry.args.is_empty() {
             "—".to_string()
+        } else if state.sensitive_task_args(&task.name, &entry.args) {
+            "••••••••".to_string()
         } else {
-            entry.args.join(" ")
+            crate::runner::foreground::join_shell_words(&entry.args)
         };
 
         lines.push(Line::from(vec![
@@ -857,6 +886,7 @@ fn task_status_glyph(state: &AppState, task: &MiseTask) -> (String, ratatui::sty
     {
         return match job.status {
             JobStatus::Running => (state.spinner_char().to_string(), theme::accent()),
+            JobStatus::Terminating => ("⏹".to_string(), theme::warning()),
             JobStatus::Success { .. } => (glyphs::OK.to_string(), theme::success()),
             JobStatus::Failed { .. } => (glyphs::FAIL.to_string(), theme::danger()),
             JobStatus::Killed { .. } => (glyphs::PRUNE.to_string(), theme::warning()),
@@ -883,7 +913,7 @@ fn task_duration_badge(state: &AppState, task: &MiseTask) -> Option<String> {
         && let Some(job) = state.jobs.get(job_id)
     {
         let ms = match job.status {
-            JobStatus::Running => job.started_at.elapsed().as_millis(),
+            JobStatus::Running | JobStatus::Terminating => job.started_at.elapsed().as_millis(),
             JobStatus::Success { duration_ms }
             | JobStatus::Failed { duration_ms, .. }
             | JobStatus::Killed { duration_ms } => duration_ms,
