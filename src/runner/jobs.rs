@@ -40,29 +40,21 @@ enum JobPhase {
     Terminating {
         pid: u32,
     },
-    Escalated {
-        pid: u32,
-        until: Instant,
-    },
+    Escalated,
 }
 
 impl JobPhase {
     fn escalate(&mut self) {
         if let Self::Terminating { pid } = *self {
             send_process_group_signal(pid, SignalKind::Kill);
-            *self = Self::Escalated {
-                pid,
-                until: Instant::now() + Duration::from_millis(100),
-            };
+            *self = Self::Escalated;
         }
     }
 
     fn was_killed(self) -> bool {
         matches!(
             self,
-            JobPhase::Terminating { .. }
-                | JobPhase::Escalated { .. }
-                | JobPhase::CancelledBeforeSpawn
+            JobPhase::Terminating { .. } | JobPhase::Escalated | JobPhase::CancelledBeforeSpawn
         )
     }
 }
@@ -246,7 +238,7 @@ impl BackgroundRunner {
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(err) => {
-                    remove_active_job(&active_jobs, job_id);
+                    remove_active_job(&active_jobs, job_id, None);
                     let _ = tx.send(AppEvent::Runner(RunnerEvent::Started { job_id, pid: None }));
                     let _ = tx.send(AppEvent::Runner(RunnerEvent::Output {
                         job_id,
@@ -297,7 +289,7 @@ impl BackgroundRunner {
             }
 
             let finished = AtomicBool::new(false);
-            let exit_code = thread::scope(|scope| {
+            let (exit_code, final_phase) = thread::scope(|scope| {
                 if let Some(out) = child.stdout.take() {
                     scope.spawn(|| {
                         stream_pipe(
@@ -324,12 +316,39 @@ impl BackgroundRunner {
                         )
                     });
                 }
+                #[cfg(unix)]
+                let exited = loop {
+                    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+                    if unsafe {
+                        libc::waitid(
+                            libc::P_PID,
+                            pid as _,
+                            info.as_mut_ptr(),
+                            libc::WEXITED | libc::WNOWAIT,
+                        )
+                    } == 0
+                    {
+                        break true;
+                    }
+                    if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                        break false;
+                    }
+                };
+                #[cfg(not(unix))]
+                let exited = false;
+                let phase = if exited {
+                    remove_active_job(&active_jobs, job_id, Some(pid))
+                } else {
+                    None
+                };
                 let code = child.wait().map(exit_status_code).unwrap_or(1);
                 finished.store(true, Ordering::Release);
-                code
+                (
+                    code,
+                    phase.or_else(|| remove_active_job(&active_jobs, job_id, None)),
+                )
             });
 
-            let final_phase = remove_active_job(&active_jobs, job_id);
             let was_killed = final_phase.is_some_and(JobPhase::was_killed);
 
             let _ = tx.send(AppEvent::Runner(RunnerEvent::Finished {
@@ -363,7 +382,7 @@ impl BackgroundRunner {
                 }
                 Some(
                     JobPhase::Terminating { .. }
-                    | JobPhase::Escalated { .. }
+                    | JobPhase::Escalated
                     | JobPhase::CancelledBeforeSpawn,
                 ) => (KillOutcome::AlreadyTerminating, None),
                 None => (KillOutcome::NotRunning, None),
@@ -403,7 +422,7 @@ impl BackgroundRunner {
                     }
                     JobPhase::Spawning => *phase = JobPhase::CancelledBeforeSpawn,
                     JobPhase::Terminating { .. }
-                    | JobPhase::Escalated { .. }
+                    | JobPhase::Escalated
                     | JobPhase::CancelledBeforeSpawn => {}
                 }
             }
@@ -453,19 +472,26 @@ impl Drop for BackgroundRunner {
 fn remove_active_job(
     active_jobs: &Arc<Mutex<HashMap<JobId, JobPhase>>>,
     job_id: JobId,
+    exited_leader: Option<u32>,
 ) -> Option<JobPhase> {
+    let deadline = Instant::now() + SIGKILL_GRACE;
     loop {
         let mut map = active_jobs.lock().ok()?;
-        #[cfg(unix)]
-        if let Some(pid) = match map.get(&job_id) {
-            Some(JobPhase::Terminating { pid }) => Some(*pid),
-            Some(JobPhase::Escalated { pid, until }) if Instant::now() < *until => Some(*pid),
-            _ => None,
-        } && unsafe { libc::kill(-(pid as libc::pid_t), 0) } == 0
-        {
-            drop(map);
-            thread::sleep(KILL_POLL_INTERVAL);
-            continue;
+        if let Some(phase) = map.get_mut(&job_id) {
+            match *phase {
+                JobPhase::Running { pid } if exited_leader == Some(pid) => {
+                    send_process_group_signal(pid, SignalKind::Kill);
+                }
+                JobPhase::Terminating { pid } if exited_leader == Some(pid) => {
+                    if Instant::now() < deadline {
+                        drop(map);
+                        thread::sleep(KILL_POLL_INTERVAL);
+                        continue;
+                    }
+                    phase.escalate();
+                }
+                _ => {}
+            }
         }
         return map.remove(&job_id);
     }
@@ -1020,6 +1046,38 @@ if sys.argv[1] == "stop":
                     _ => {}
                 }
             }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_normal_exit_cleans_up_same_group_children() {
+        for redirect in ["", ">/dev/null 2>&1"] {
+            let (tx, rx) = mpsc::channel();
+            let runner = BackgroundRunner::new(tx);
+            runner.spawn_command(
+                std::env::temp_dir(),
+                "sh".into(),
+                vec!["-c".into(), format!("sleep 10 {redirect} & echo $!")],
+                vec![],
+            );
+            let mut child = None;
+            loop {
+                match rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+                    AppEvent::Runner(RunnerEvent::Output { line, .. }) => {
+                        child = Some(line.text.trim().parse().unwrap())
+                    }
+                    AppEvent::Runner(RunnerEvent::Finished {
+                        killed, exit_code, ..
+                    }) => {
+                        assert_eq!((killed, exit_code), (false, 0));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert_child_exited(child.unwrap());
+            assert_eq!(runner.running_count(), 0);
         }
     }
 

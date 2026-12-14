@@ -170,6 +170,9 @@ mod tests {
         let runner = BackgroundRunner::new(tx);
         let mut state = AppState::new(workdir, None, Panel::Tasks);
         state.generation = loader.next_generation();
+        state
+            .domain_states
+            .finish(Domain::Tasks, None, state.generation, None);
         let app = App {
             state,
             loader,
@@ -208,6 +211,10 @@ mod tests {
         app.state
             .domain_states
             .finish(Domain::Templates, None, app.state.generation, None);
+        app.state.tasks.push(MiseTask {
+            global: true,
+            ..local
+        });
         reducer::open_template_scaffold(&mut app.state, None, true, false);
         for ch in "created-later".chars() {
             app.handle_event(key(KeyCode::Char(ch)));
@@ -1350,6 +1357,61 @@ mod tests {
     }
 
     #[test]
+    fn review_new_routes_through_templates_after_definition_arrives() {
+        for recalled in [false, true] {
+            let (mut app, _rx) = test_app();
+            let task = MiseTask {
+                name: "new".into(),
+                global: true,
+                usage: "new [args]".into(),
+                ..Default::default()
+            };
+            app.state.tasks.push(task.clone());
+            app.state.templates.push(crate::model::WorkspaceTemplate {
+                name: "rust".into(),
+                path: app.state.workdir.clone(),
+                files: vec![],
+                mise_toml_preview: String::new(),
+            });
+            app.state
+                .domain_states
+                .finish(Domain::Templates, None, 1, None);
+            app.state.task_history_cache.insert(
+                "new".into(),
+                vec![crate::mise::schema::TaskHistoryEntry {
+                    args: vec!["old".into()],
+                    ..Default::default()
+                }],
+            );
+            app.state.collapsed_groups.remove("[global]");
+            app.state.rebuild_task_rows();
+            app.state.list_states.tasks.select(Some(1));
+            assert_eq!(app.state.selected_task().unwrap().name, "new");
+            app.handle_event(key(KeyCode::Char('T')));
+            app.handle_event(key(if recalled {
+                KeyCode::Up
+            } else {
+                KeyCode::Char('x')
+            }));
+            app.handle_event(AppEvent::MiseData(MiseDataEvent {
+                generation: 1,
+                domain: Domain::TaskInfo,
+                payload: MisePayload::TaskInfo {
+                    task_name: "new".into(),
+                    task: Box::new(task),
+                },
+                log_entry: Some(request_log(&app, Domain::TaskInfo, "new")),
+            }));
+            app.handle_event(key(KeyCode::Enter));
+            assert!(matches!(
+                app.state.overlay,
+                Overlay::TemplateScaffold { .. }
+            ));
+            assert!(app.state.pending_foreground().is_none() && app.state.jobs.is_empty());
+        }
+    }
+
+    #[test]
     fn review_optional_choices_can_be_left_unset() {
         use crate::mise::schema::{TaskUsageSpec, UsageArg, UsageCmd, UsageFlag};
         let (mut app, _rx) = test_app();
@@ -1498,12 +1560,21 @@ mod tests {
             log_entry: Some(request_log(&app, Domain::TaskInfo, "deploy")),
             payload: MisePayload::TaskInfo {
                 task_name: "deploy".into(),
-                task: Box::new(task),
+                task: Box::new(task.clone()),
             },
         }));
         app.handle_event(key(KeyCode::Enter));
         assert!(app.state.pending_foreground().is_none());
         app.handle_event(key(KeyCode::Char('y')));
+        app.handle_event(key(KeyCode::Enter));
+        assert!(app.state.pending_foreground().is_none());
+        assert!(app.state.last_task.is_none());
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation: app.state.generation,
+            domain: Domain::Tasks,
+            log_entry: None,
+            payload: MisePayload::Tasks(vec![task]),
+        }));
         app.handle_event(key(KeyCode::Enter));
         assert!(
             matches!(app.state.take_foreground_request(),Some(ForegroundRequest::RunTask{args,..}) if args==["x","y","--no-cache","--format"])

@@ -618,8 +618,6 @@ pub fn handle_overlay_key(
                     if state.profile != next_profile {
                         state.tasks.clear();
                         state.templates.clear();
-                        state.tools_vm = Default::default();
-                        state.config_vm = Default::default();
                         state.last_task = None;
                         state.latest_task_job.clear();
                         state.profile = next_profile;
@@ -685,8 +683,17 @@ pub fn handle_overlay_key(
                         (_, KeyCode::Up) => len - 1,
                         _ => 0,
                     };
-                    focus = ArgsFocus::History(next);
-                    extra_args = TextInput::new(recent_args[next].clone());
+                    let step = if key.code == KeyCode::Up { len - 1 } else { 1 };
+                    if let Some(index) = (0..len)
+                        .map(|offset| (next + offset * step) % len)
+                        .find(|&i| state.can_recall_args(&task_name, &recent_args[i]))
+                    {
+                        focus = ArgsFocus::History(index);
+                        extra_args = TextInput::new(recent_args[index].clone());
+                    } else {
+                        focus.leave_history(&fields, &mut extra_args);
+                        state.push_toast(ToastLevel::Warning, "Re-enter sensitive arguments");
+                    }
                 }
                 KeyCode::Tab | KeyCode::Down | KeyCode::BackTab | KeyCode::Up
                     if !fields.is_empty() =>
@@ -711,7 +718,9 @@ pub fn handle_overlay_key(
                     };
                 }
                 KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    background = !background;
+                    if !state.task_requires_tty(&task_name) {
+                        background = !background;
+                    }
                 }
                 KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     force = !force;
@@ -723,15 +732,16 @@ pub fn handle_overlay_key(
                         .domain_states
                         .get_target(Domain::TaskInfo, Some(&task_name)),
                 ) {
-                    Ok(args)
-                        if args.is_empty()
-                            && state
-                                .tasks
-                                .iter()
-                                .find(|t| t.name == task_name)
-                                .is_some_and(|t| {
-                                    crate::app::reducer::should_open_template_scaffold(state, t)
-                                }) =>
+                    Ok(_) if state.current_task(&task_name).is_none() => {
+                        state.push_toast(
+                            ToastLevel::Warning,
+                            "Task unavailable. Wait for the current task list.",
+                        );
+                    }
+                    Ok(_)
+                        if state.current_task(&task_name).is_some_and(|t| {
+                            crate::app::reducer::should_open_template_scaffold(state, t)
+                        }) =>
                     {
                         open_template_scaffold(state, None, background, force);
                         keep_open = false;
@@ -790,6 +800,9 @@ pub fn handle_overlay_key(
                     }
                     _ => {
                         handle_text_input(&mut extra_args, key);
+                        if extra_args.value.trim().is_empty() {
+                            focus.leave_history(&fields, &mut extra_args);
+                        }
                     }
                 },
             }
@@ -1125,8 +1138,9 @@ pub fn handle_overlay_key(
                     } else if !mode.is_edit() && focus == EnvFormFocus::Key && v.is_empty() {
                         // Advance smoothly from KEY to VALUE when value hasn't been entered yet
                         focus = EnvFormFocus::Value;
-                    } else if !state.env_ready() {
-                        state.push_toast(ToastLevel::Warning, "Env redaction data unavailable. Wait for loading or reload before saving.");
+                    } else if let Some(error) = state.env_save_error(&k, v, sensitive_value) {
+                        state.push_toast(ToastLevel::Warning, error);
+                        focus = EnvFormFocus::Value;
                     } else if let Some(target) = target_idx.and_then(|i| target_files.get(i)) {
                         let args = mode.set_args(target, v);
                         let preview = state.format_mise_command_safe(&args, sensitive_value);
@@ -1272,7 +1286,18 @@ pub fn handle_overlay_key(
                 KeyCode::Char('p') if ctrl => {
                     selected_template = (selected_template + count - 1) % count
                 }
-                KeyCode::Char('b') if ctrl => background = !background,
+                KeyCode::Char('b') if ctrl => {
+                    if !state.task_requires_tty("new") {
+                        background = !background;
+                    }
+                }
+                KeyCode::Enter
+                    if !state.current_task("new").is_some_and(|t| {
+                        crate::app::reducer::should_open_template_scaffold(state, t)
+                    }) =>
+                {
+                    state.push_toast(ToastLevel::Warning, "Global new task unavailable");
+                }
                 KeyCode::Enter if !state.templates_ready() => {
                     state.push_toast(
                         ToastLevel::Warning,

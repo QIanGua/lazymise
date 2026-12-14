@@ -24,11 +24,47 @@ use crate::runner::{
     find_task_line_in_file, find_tool_line_in_file, split_shell_words,
 };
 
+fn command_domain(args: &[String]) -> Option<Domain> {
+    match args.first()?.as_str() {
+        "upgrade" | "uninstall" | "unuse" | "install" | "prune" => Some(Domain::Tools),
+        "trust" => Some(Domain::Config),
+        "unset" => Some(Domain::Env),
+        "daemons" => Some(Domain::Daemons),
+        _ => None,
+    }
+}
+
+fn invalidate_confirmation(state: &mut AppState, changed: Option<Domain>) {
+    if changed.is_none_or(|d| d == Domain::Env) {
+        state.invalidate_env_confirmation();
+    }
+    if let Overlay::Confirm { action, .. } = &state.overlay {
+        let affected = match action {
+            ConfirmAction::MiseCommand { args, .. } => command_domain(args).is_some_and(|domain| {
+                changed.is_none_or(|d| d == domain)
+                    || matches!(
+                        (args[0].as_str(), changed),
+                        ("upgrade", Some(Domain::Outdated | Domain::Audit))
+                    )
+            }),
+            ConfirmAction::ScaffoldTemplate { .. } => changed.is_none_or(|d| d == Domain::Tasks),
+            _ => false,
+        };
+        if affected {
+            state.overlay = Overlay::None;
+            state.push_toast(
+                ToastLevel::Warning,
+                "Target refreshed. Review the action again.",
+            );
+        }
+    }
+}
+
 /// Trigger Tier-1 hot-path parallel reload (and optional Tier-2 background warmup).
 pub fn trigger_hot_reload(state: &mut AppState, loader: &MiseLoader, warmup_tier2: bool) {
     let generation = loader.next_generation();
     state.generation = generation;
-    state.invalidate_env_confirmation();
+    invalidate_confirmation(state, None);
     state.domain_states.reset_all();
     state.script_cache.clear();
     state.task_info_cache.clear();
@@ -38,17 +74,8 @@ pub fn trigger_hot_reload(state: &mut AppState, loader: &MiseLoader, warmup_tier
         task.history = None;
     }
     state.registry.clear();
-    state.tools_vm = crate::model::tools::ToolViewModel {
-        raw_tools: std::mem::take(&mut state.tools_vm.raw_tools),
-        ..Default::default()
-    };
-    state.config_vm.explain_items.clear();
-    state.config_vm.explain_by_file.clear();
-    state.config_vm.file_cache.clear();
-    state.config_vm.settings.clear();
-    state.config_vm.daemons.clear();
-    state.config_vm.deps.clear();
-    state.config_vm.doctor = None;
+    state.tools_vm = Default::default();
+    state.config_vm = Default::default();
     state.selected_daemon_idx = 0;
     state.env_vm = Default::default();
     state.revealed_env_keys.clear();
@@ -98,8 +125,12 @@ pub fn trigger_hot_reload(state: &mut AppState, loader: &MiseLoader, warmup_tier
         Overlay::TaskArgsForm {
             task_name,
             recent_args,
+            focus,
+            fields,
+            extra_args,
             ..
         } => {
+            focus.leave_history(fields, extra_args);
             let name = task_name.clone();
             recent_args.clear();
             request_target(state, loader, Domain::TaskHistory, &name);
@@ -114,7 +145,9 @@ fn request_query(state: &mut AppState, loader: &MiseLoader, domain: Domain) -> b
     if state.domain_states.is_loading(domain) {
         return false;
     }
+    invalidate_confirmation(state, Some(domain));
     match domain {
+        Domain::Daemons => state.config_vm.daemons.clear(),
         Domain::Doctor => state.config_vm.doctor = None,
         Domain::Audit => {
             state.tools_vm.audit = None;
@@ -163,7 +196,11 @@ pub fn ensure_active_data_loaded(state: &mut AppState, loader: &MiseLoader) {
 
     match state.active_panel {
         Panel::Tasks => {
-            if let Some(task) = state.selected_task().cloned() {
+            if let Some(task) = state
+                .selected_task()
+                .and_then(|t| state.current_task(&t.name))
+                .cloned()
+            {
                 let _ = state.script_cache.preload_task(&task);
                 match state.task_subview {
                     TaskSubView::Spec => {
@@ -227,6 +264,25 @@ pub fn apply_action(
     loader: &MiseLoader,
     runner: &BackgroundRunner,
 ) {
+    if matches!(
+        action,
+        Action::TaskRunForeground
+            | Action::TaskRunBackground
+            | Action::TaskRunForce
+            | Action::TaskRunWithArgs
+            | Action::TaskWatch
+            | Action::TaskEditSource
+            | Action::TaskCopyCommand
+    ) && state
+        .selected_task()
+        .is_some_and(|t| state.current_task(&t.name).is_none())
+    {
+        state.push_toast(
+            ToastLevel::Warning,
+            "Task unavailable. Wait for the current task list.",
+        );
+        return;
+    }
     record_action_usage(state, &action);
     match action {
         Action::Quit => {
@@ -1280,7 +1336,16 @@ pub fn apply_action(
 pub fn execute_confirmed(state: &mut AppState, action: ConfirmAction, runner: &BackgroundRunner) {
     match action {
         ConfirmAction::SetEnv(form) => {
-            if !state.env_ready() {
+            if let Overlay::EnvSetForm {
+                mode,
+                value,
+                sensitive_value,
+                ..
+            } = form.as_ref()
+                && let Some(error) =
+                    state.env_save_error(mode.key_str(), &value.value, *sensitive_value)
+            {
+                state.push_toast(ToastLevel::Warning, error);
                 state.overlay = *form;
                 return;
             }
@@ -1312,6 +1377,13 @@ pub fn execute_confirmed(state: &mut AppState, action: ConfirmAction, runner: &B
             reload_after,
             label,
         } => {
+            if command_domain(&args).is_some_and(|domain| !state.domain_ready(domain)) {
+                state.push_toast(
+                    ToastLevel::Warning,
+                    "Target unavailable. Review the action after loading.",
+                );
+                return;
+            }
             if foreground {
                 state.stats.record_mise_args(&args);
                 state.request_foreground(ForegroundRequest::RunMiseCommand {
@@ -1334,7 +1406,12 @@ pub fn execute_confirmed(state: &mut AppState, action: ConfirmAction, runner: &B
             background,
             force,
         } => {
-            if !state.templates_ready() || !state.templates.iter().any(|t| t.name == template) {
+            if !state
+                .current_task("new")
+                .is_some_and(|t| should_open_template_scaffold(state, t))
+                || !state.templates_ready()
+                || !state.templates.iter().any(|t| t.name == template)
+            {
                 state.push_toast(
                     ToastLevel::Warning,
                     "Template unavailable. Select a template again.",
@@ -1366,16 +1443,17 @@ pub fn launch_task_execution(
     background: bool,
     force: bool,
 ) {
+    if state.current_task(&task_name).is_none() {
+        state.push_toast(
+            ToastLevel::Warning,
+            "Task unavailable. Wait for the current task list.",
+        );
+        return;
+    }
     state.last_task = Some(task_name.clone());
     state.stats.record_mise_feature("run");
     state.stats.record_task(&task_name);
-    let requires_tty = state
-        .task_info_cache
-        .get(&task_name)
-        .or_else(|| state.tasks.iter().find(|t| t.name == task_name))
-        .is_some_and(|t| t.interactive || t.raw);
-
-    if !background || requires_tty {
+    if !background || state.task_requires_tty(&task_name) {
         state.request_foreground(ForegroundRequest::RunTask {
             name: task_name,
             args: extra_args,
@@ -1385,7 +1463,7 @@ pub fn launch_task_execution(
         return;
     }
 
-    let cmd_args = BackgroundRunner::task_args(task_name.clone(), extra_args.clone(), force);
+    let cmd_args = state.task_display_args(&task_name, &extra_args, force);
     let cmd_display = state.format_mise_command(&cmd_args);
     let job_id = runner.spawn_mise_task(
         state.workdir.clone(),
@@ -1433,9 +1511,6 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent, loader: &MiseLo
     if ev.generation != state.generation {
         return;
     }
-    if ev.domain == Domain::Env {
-        state.invalidate_env_confirmation();
-    }
     let log_id = ev.log_entry.as_ref().map(|log| log.id);
     if let Some(log) = ev.log_entry {
         state.command_log.push(log);
@@ -1457,6 +1532,7 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent, loader: &MiseLo
     {
         return;
     }
+    invalidate_confirmation(state, Some(ev.domain));
     state
         .domain_states
         .finish(ev.domain, target, ev.generation, error);
@@ -1469,6 +1545,17 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent, loader: &MiseLo
             }
             state.tasks = tasks;
             state.rebuild_task_rows();
+            let missing = match &state.overlay {
+                Overlay::TaskArgsForm { task_name, .. } => state.current_task(task_name).is_none(),
+                Overlay::TemplateScaffold { .. } => !state
+                    .current_task("new")
+                    .is_some_and(|t| should_open_template_scaffold(state, t)),
+                _ => false,
+            };
+            if missing {
+                state.overlay = Overlay::None;
+                state.push_toast(ToastLevel::Warning, "Task no longer available");
+            }
             if had_none
                 && let Some(pos) = state.task_rows.iter().position(|r| r.as_task().is_some())
             {
@@ -1685,17 +1772,13 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent, loader: &MiseLo
         MisePayload::Error { message, target } => {
             let domain = ev.domain;
             match domain {
+                Domain::Daemons => state.config_vm.daemons.clear(),
                 Domain::Tasks => {
                     state.tasks.clear();
                     state.rebuild_task_rows();
                     if matches!(
                         state.overlay,
-                        Overlay::TaskArgsForm { .. }
-                            | Overlay::TemplateScaffold { .. }
-                            | Overlay::Confirm {
-                                action: ConfirmAction::ScaffoldTemplate { .. },
-                                ..
-                            }
+                        Overlay::TaskArgsForm { .. } | Overlay::TemplateScaffold { .. }
                     ) {
                         state.overlay = Overlay::None;
                     }
@@ -1716,19 +1799,6 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent, loader: &MiseLo
                 }
                 _ => {}
             }
-            if let Overlay::Confirm {
-                action: ConfirmAction::MiseCommand { args, .. },
-                ..
-            } = &state.overlay
-                && matches!(
-                    (domain, args.first().map(String::as_str)),
-                    (Domain::Tools, Some("upgrade" | "uninstall" | "unuse"))
-                        | (Domain::Config, Some("trust"))
-                        | (Domain::Env, Some("unset"))
-                )
-            {
-                state.overlay = Overlay::None;
-            }
             // Silently ignore optional experimental probes if unsupported
             if !matches!(domain, Domain::Daemons | Domain::Deps) {
                 let subject =
@@ -1738,6 +1808,26 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent, loader: &MiseLo
         }
     }
 
+    if matches!(ev.domain, Domain::TaskInfo | Domain::Tasks | Domain::Env)
+        && let Overlay::TaskArgsForm {
+            task_name,
+            focus: ArgsFocus::History(index),
+            recent_args,
+            ..
+        } = &state.overlay
+        && recent_args
+            .get(*index)
+            .is_none_or(|entry| !state.can_recall_args(task_name, entry))
+        && let Overlay::TaskArgsForm {
+            focus,
+            fields,
+            extra_args,
+            ..
+        } = &mut state.overlay
+    {
+        focus.leave_history(fields, extra_args);
+        state.push_toast(ToastLevel::Warning, "Re-enter sensitive arguments");
+    }
     state.dirty = true;
 }
 
@@ -1765,10 +1855,14 @@ pub(super) fn invalidate_history(state: &mut AppState, loader: &MiseLoader, name
     if let Overlay::TaskArgsForm {
         task_name,
         recent_args,
+        focus,
+        fields,
+        extra_args,
         ..
     } = &mut state.overlay
         && task_name == name
     {
+        focus.leave_history(fields, extra_args);
         recent_args.clear();
         visible = true;
     }
@@ -1863,6 +1957,10 @@ pub fn apply_runner_event(state: &mut AppState, ev: RunnerEvent, loader: &MiseLo
 /// ensures hidden/monorepo visibility and expands its group, clears conflicting filter,
 /// selects the task row, and preloads its script cache.
 pub fn jump_to_task(state: &mut AppState, task_name: &str, loader: &MiseLoader) {
+    if !state.domain_ready(Domain::Tasks) {
+        state.push_toast(ToastLevel::Warning, "Wait for the current task list");
+        return;
+    }
     state.active_panel = Panel::Tasks;
     state.focus = FocusArea::Sidebar;
 
@@ -2175,6 +2273,13 @@ pub fn open_template_scaffold(
     background: bool,
     force: bool,
 ) {
+    if !state
+        .current_task("new")
+        .is_some_and(|task| should_open_template_scaffold(state, task))
+    {
+        state.push_toast(ToastLevel::Warning, "Global new task unavailable");
+        return;
+    }
     if !state.templates_ready() {
         state.push_toast(
             ToastLevel::Warning,
@@ -2523,7 +2628,7 @@ fn open_url(url: &str) -> anyhow::Result<()> {
 }
 
 fn rerun_task(state: &mut AppState, loader: &MiseLoader, runner: &BackgroundRunner, name: String) {
-    let Some(task) = state.tasks.iter().find(|t| t.name == name).cloned() else {
+    let Some(task) = state.current_task(&name).cloned() else {
         state.push_toast(ToastLevel::Warning, "Task unavailable in this profile");
         return;
     };

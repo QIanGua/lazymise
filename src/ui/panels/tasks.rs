@@ -854,6 +854,8 @@ fn build_history_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
         let dur = format_duration_ms(entry.duration_ms as u128);
         let args = if entry.args.is_empty() {
             "—".to_string()
+        } else if state.sensitive_task_args(&task.name, &entry.args) {
+            "••••••••".to_string()
         } else {
             crate::runner::foreground::join_shell_words(&entry.args)
         };

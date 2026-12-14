@@ -276,51 +276,7 @@ pub fn find_tool_line_in_toml(
     tool_name: &str,
     backend: Option<&str>,
 ) -> Option<usize> {
-    let mut in_tools_section = false;
-    let mut fallback_match: Option<usize> = None;
-
-    for (idx, raw_line) in content.lines().enumerate() {
-        let line_no = idx + 1;
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some(header) = parse_toml_section_header(trimmed) {
-            in_tools_section = header == "tools";
-            if let Some(rest) = header.strip_prefix("tools.") {
-                let key = unquote_toml_key(rest.split('.').next().unwrap_or(rest));
-                if key == tool_name || backend.is_some_and(|b| key == b) {
-                    return Some(line_no);
-                }
-                if fallback_match.is_none() && tool_key_matches_suffix(key, tool_name) {
-                    fallback_match = Some(line_no);
-                }
-            }
-            continue;
-        }
-
-        if let Some(lhs) = trimmed.split_once('=').map(|(k, _)| k.trim()) {
-            if in_tools_section {
-                let key = unquote_toml_key(lhs);
-                if key == tool_name || backend.is_some_and(|b| key == b) {
-                    return Some(line_no);
-                }
-                if fallback_match.is_none() && tool_key_matches_suffix(key, tool_name) {
-                    fallback_match = Some(line_no);
-                }
-            } else if let Some(rest) = lhs.strip_prefix("tools.") {
-                let key = unquote_toml_key(rest);
-                if key == tool_name || backend.is_some_and(|b| key == b) {
-                    return Some(line_no);
-                }
-                if fallback_match.is_none() && tool_key_matches_suffix(key, tool_name) {
-                    fallback_match = Some(line_no);
-                }
-            }
-        }
-    }
-
-    fallback_match
+    find_definition(content, "tools", tool_name, backend)
 }
 
 /// Find the 1-based line number of a task definition inside a `mise.toml` file.
@@ -337,53 +293,114 @@ pub fn find_task_line_in_file(path: &Path, task_name: &str) -> Option<usize> {
 
 /// Pure TOML scanner locating `[tasks.<name>]` or `<name> =` inside `[tasks]`.
 pub fn find_task_line_in_toml(content: &str, task_name: &str) -> Option<usize> {
-    let mut in_tasks_section = false;
-    for (idx, raw_line) in content.lines().enumerate() {
-        let line_no = idx + 1;
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some(header) = parse_toml_section_header(trimmed) {
-            in_tasks_section = header == "tasks";
-            if let Some(rest) = header.strip_prefix("tasks.") {
-                let key = unquote_toml_key(rest);
-                if key == task_name {
-                    return Some(line_no);
+    find_definition(content, "tasks", task_name, None)
+}
+
+fn find_definition(
+    content: &str,
+    section: &str,
+    name: &str,
+    backend: Option<&str>,
+) -> Option<usize> {
+    let mut table = Vec::new();
+    let mut multiline = None;
+    let mut depth = 0usize;
+    let mut fallback = None;
+    let mut ambiguous = false;
+    for (idx, raw) in content.lines().enumerate() {
+        let line = raw.trim();
+        let header = line.starts_with('[') && multiline.is_none() && depth == 0;
+        let mut reading_key = multiline.is_none() && depth == 0;
+        let mut path = Vec::new();
+        let mut start = 0;
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let c = bytes[i];
+            if let Some(q) = multiline {
+                if q == b'"' && c == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i..].starts_with(&[q; 3]) {
+                    multiline = None;
+                    while bytes.get(i) == Some(&q) {
+                        i += 1;
+                    }
+                    continue;
+                }
+            } else {
+                match c {
+                    b'#' => break,
+                    b'"' | b'\'' => {
+                        if bytes[i..].starts_with(&[c; 3]) {
+                            multiline = Some(c);
+                            i += 3;
+                            continue;
+                        }
+                        i += 1;
+                        while *bytes.get(i)? != c {
+                            if c == b'"' && bytes[i] == b'\\' {
+                                i += 1;
+                            }
+                            i += 1;
+                        }
+                    }
+                    b'[' | b'{' => {
+                        depth += 1;
+                        if reading_key {
+                            start = i + 1;
+                        }
+                    }
+                    b']' | b'}' | b'=' | b'.' => {
+                        if c == b']' || c == b'}' {
+                            depth = depth.checked_sub(1)?;
+                        }
+                        if reading_key {
+                            let key = line[start..i].trim();
+                            let key = if let Some(s) = key.strip_prefix('"') {
+                                s.strip_suffix('"')?
+                            } else if let Some(s) = key.strip_prefix('\'') {
+                                s.strip_suffix('\'')?
+                            } else {
+                                key
+                            };
+                            path.push(key);
+                            start = i + 1;
+                            reading_key = c == b'.';
+                        }
+                    }
+                    _ => {}
                 }
             }
+            i += 1;
+        }
+        if header && (depth != 0 || reading_key) {
+            return None;
+        }
+        if path.is_empty() {
             continue;
         }
-        if in_tasks_section && let Some((lhs, _)) = trimmed.split_once('=') {
-            let key = unquote_toml_key(lhs.trim());
-            if key == task_name {
-                return Some(line_no);
+        let key = if header || table.is_empty() {
+            path.get(1).copied().filter(|_| path[0] == section)
+        } else if table.as_slice() == [section] {
+            Some(path[0])
+        } else {
+            None
+        };
+        if header {
+            table = path;
+        }
+        if let Some(key) = key {
+            if key == name || backend == Some(key) {
+                return Some(idx + 1);
+            }
+            if section == "tools" && tool_key_matches_suffix(key, name) {
+                ambiguous |= fallback.replace(idx + 1).is_some();
             }
         }
     }
-    None
-}
-
-fn parse_toml_section_header(trimmed: &str) -> Option<&str> {
-    if !trimmed.starts_with('[') {
-        return None;
-    }
-    // Strip trailing inline comment outside brackets if present
-    let end = trimmed.rfind(']')?;
-    let inner = trimmed[1..end].trim();
-    let inner = inner.strip_prefix('[').unwrap_or(inner).trim();
-    Some(inner)
-}
-
-fn unquote_toml_key(raw: &str) -> &str {
-    let t = raw.trim();
-    if (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
-        || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)
-    {
-        &t[1..t.len() - 1]
-    } else {
-        t
-    }
+    fallback.filter(|_| !ambiguous && multiline.is_none() && depth == 0)
 }
 
 fn tool_key_matches_suffix(key: &str, tool_name: &str) -> bool {
@@ -417,6 +434,7 @@ pub fn run_foreground(
     workdir: &Path,
     program: &str,
     args: &[String],
+    display_args: &[String],
     wait_for_enter: bool,
     mouse_enabled: bool,
 ) -> Result<(i32, u128)> {
@@ -424,7 +442,7 @@ pub fn run_foreground(
     crate::render_contract::record_io();
     let _guard = TerminalGuard::suspend(terminal, mouse_enabled)?;
 
-    let display_args: Vec<String> = args
+    let display_args: Vec<String> = display_args
         .iter()
         .map(|a| {
             if a.is_empty() || a.chars().any(char::is_whitespace) {
@@ -556,6 +574,34 @@ mod tests {
             build_editor_args("nvim", &[], p, None),
             vec!["/tmp/mise.toml"]
         );
+    }
+
+    #[test]
+    fn review_editor_ignores_script_text_and_nested_tools() {
+        let toml = r#"[tasks.build]
+run = """
+[tasks.deploy]
+[tools.node]
+"""
+tools.node = "local"
+other = '''
+[tools]
+node = "fake"
+'''
+[tools."org.tool"]
+version = "1"
+[tools.node]
+version = "2"
+[tasks."deploy"]"#;
+        assert_eq!(find_task_line_in_toml(toml, "deploy"), Some(15));
+        assert_eq!(find_tool_line_in_toml(toml, "node", None), Some(13));
+        assert_eq!(find_tool_line_in_toml(toml, "org.tool", None), Some(11));
+        assert_eq!(find_tool_line_in_toml(toml, "org", None), None);
+        assert_eq!(
+            find_tool_line_in_toml("tools.'a.b' = '1'", "a.b", None),
+            Some(1)
+        );
+        assert_eq!(find_task_line_in_toml("run = '''\n[tasks.x]", "x"), None);
     }
 
     #[test]

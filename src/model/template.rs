@@ -181,6 +181,7 @@ pub fn official_generate_targets() -> &'static [MiseGenerateTarget] {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScaffoldKind {
     MiseGenerate {
+        command_preview: &'static str,
         subcommand: String,
         args: Vec<String>,
     },
@@ -195,7 +196,6 @@ pub enum ScaffoldKind {
 pub struct ScaffoldEntry {
     pub label: String,
     pub description: String,
-    pub command_preview: String,
     pub kind: ScaffoldKind,
 }
 
@@ -207,8 +207,8 @@ pub fn build_scaffold_catalog(custom_templates: &[WorkspaceTemplate]) -> Vec<Sca
         items.push(ScaffoldEntry {
             label: format!("mise generate {}", target.subcommand),
             description: target.description.to_string(),
-            command_preview: target.command_preview.to_string(),
             kind: ScaffoldKind::MiseGenerate {
+                command_preview: target.command_preview,
                 subcommand: target.subcommand.to_string(),
                 args: target
                     .default_args
@@ -223,7 +223,6 @@ pub fn build_scaffold_catalog(custom_templates: &[WorkspaceTemplate]) -> Vec<Sca
         items.push(ScaffoldEntry {
             label: format!("template: {}", tpl.name),
             description: format!("Custom workspace template ({} files)", tpl.files.len()),
-            command_preview: format!("mise run new -- {} <name>", tpl.name),
             kind: ScaffoldKind::WorkspaceTemplate {
                 template_name: tpl.name.clone(),
                 path: tpl.path.clone(),

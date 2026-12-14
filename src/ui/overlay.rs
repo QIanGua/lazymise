@@ -1127,44 +1127,53 @@ fn render_task_args_form(
     layout_map: &mut LayoutMap,
 ) {
     let area = frame.area();
-    let preview = match focus.build_args(
-        fields,
-        &extra_args.value,
-        state
-            .domain_states
-            .get_target(Domain::TaskInfo, Some(task_name)),
-    ) {
-        Ok(args) => state.format_mise_command(&crate::runner::BackgroundRunner::task_args(
-            task_name.into(),
-            args,
-            force,
-        )),
-        Err((_, message)) => message,
-    };
-    let fields = focus.active_fields(fields);
+    let definition = state
+        .domain_states
+        .get_target(Domain::TaskInfo, Some(task_name));
+    let preview = focus
+        .build_args(fields, &extra_args.value, definition)
+        .and_then(|args| {
+            if state.current_task(task_name).is_none() {
+                Err((focus, "Waiting for current task list".into()))
+            } else {
+                Ok(state.format_mise_command(&state.task_display_args(task_name, &args, force)))
+            }
+        });
+    let fields = focus.active_fields(fields, &extra_args.value);
     let desired_h = (fields.len() as u16 * 2 + 13).clamp(13, 26);
     let modal = centered_rect(area, 80, desired_h);
     layout_map.overlay_area = Some(modal);
     frame.render_widget(Clear, modal);
 
-    let mode_tag = if background { "BG" } else { "FG" };
+    let tty = state.task_requires_tty(task_name);
+    let mode_tag = if background && !tty { "BG" } else { "FG" };
     let force_tag = if force { " --force" } else { "" };
-    let footer = if !recent_args.is_empty() {
-        "Tab: fields  ↑/↓ on args: history  Ctrl-b: bg/fg  Ctrl-f: force  Enter: run"
+    let mode_hint = if tty { "TTY required" } else { "Ctrl-b: bg/fg" };
+    let controls = if recent_args.is_empty() {
+        "Space/←→: toggle"
     } else {
-        "Tab/↑↓: fields  Space/←→: toggle  Ctrl-f: force  Enter: run  Esc: cancel"
+        "↑/↓: history"
     };
+    let footer = format!("Tab: fields  {controls}  {mode_hint}  Ctrl-f: force  Enter: run");
     let block = modal_block(
         &format!("Run Task `{task_name}` [{mode_tag}{force_tag}]"),
-        footer,
+        &footer,
         theme::border(true),
     );
-    let inner = block.inner(modal);
+    let mut inner = block.inner(modal);
     frame.render_widget(block, modal);
     if inner.height < 2 || inner.width < 10 {
         return;
     }
 
+    if let Err((_, err)) = &preview {
+        frame.render_widget(
+            Line::styled(truncate_display(err, inner.width as usize), theme::danger()),
+            Rect { height: 1, ..inner },
+        );
+        inner.y += 1;
+        inner.height -= 1;
+    }
     let mut lines = Vec::new();
     if let Some(err) = state
         .domain_states
@@ -1194,6 +1203,11 @@ fn render_task_args_form(
     }
     let val_budget = (inner.width as usize).saturating_sub(24).max(8);
 
+    let focused_line = lines.len()
+        + match focus {
+            ArgsFocus::Field(idx) => idx.min(fields.len()),
+            _ => fields.len(),
+        };
     for (idx, field) in fields.iter().enumerate() {
         let is_focused = focus == ArgsFocus::Field(idx);
         let req = if field.required { "*" } else { " " };
@@ -1216,7 +1230,17 @@ fn render_task_args_form(
                 },
             ),
         ];
+        let sensitive = state.sensitive_arg_key(&field.name)
+            || field.flag.as_ref().is_some_and(|flag| {
+                state.sensitive_task_args(task_name, std::slice::from_ref(flag))
+            });
         match &field.kind {
+            ArgFieldKind::Choice {
+                selected: Some(_), ..
+            } if sensitive => row_spans.push(Span::styled("••••••••", theme::warning())),
+            ArgFieldKind::Text if sensitive && !field.input.value.is_empty() => {
+                row_spans.push(Span::styled("[••••••••]", theme::warning()))
+            }
             ArgFieldKind::Bool {
                 enabled,
                 default_on,
@@ -1265,7 +1289,7 @@ fn render_task_args_form(
                 row_spans.push(Span::styled("[", theme::subtle()));
                 row_spans.extend(text_input_spans(
                     &field.input,
-                    if field.help.is_empty() {
+                    if sensitive || field.help.is_empty() {
                         "value"
                     } else {
                         &field.help
@@ -1302,16 +1326,25 @@ fn render_task_args_form(
         ),
         Span::styled("[", theme::subtle()),
     ];
-    extra_spans.extend(text_input_spans(
-        extra_args,
-        if extra_focused && !recent_args.is_empty() {
-            "type args or press ↑/↓ to recall recent…"
-        } else {
-            "optional extra CLI args…"
-        },
-        extra_focused,
-        val_budget,
-    ));
+    if !extra_args.value.is_empty()
+        && (definition.is_loading()
+            || definition.error().is_some()
+            || !crate::runner::split_shell_words(&extra_args.value)
+                .is_ok_and(|args| !state.sensitive_task_args(task_name, &args)))
+    {
+        extra_spans.push(Span::styled("••••••••", theme::warning()));
+    } else {
+        extra_spans.extend(text_input_spans(
+            extra_args,
+            if extra_focused && !recent_args.is_empty() {
+                "type args or press ↑/↓ to recall recent…"
+            } else {
+                "optional extra CLI args…"
+            },
+            extra_focused,
+            val_budget,
+        ));
+    }
     extra_spans.push(Span::styled("]", theme::subtle()));
     lines.push(Line::from(extra_spans));
 
@@ -1319,6 +1352,7 @@ fn render_task_args_form(
     if let ArgsFocus::Field(idx) = focus
         && let Some(field) = fields.get(idx)
         && !field.help.is_empty()
+        && !state.sensitive_arg_key(&field.name)
     {
         lines.push(Line::from(""));
         lines.push(Line::from(vec![
@@ -1328,27 +1362,28 @@ fn render_task_args_form(
                 theme::muted(),
             ),
         ]));
-    } else if extra_focused && !recent_args.is_empty() {
+    }
+    if let Ok(command) = preview {
         lines.push(Line::from(""));
         lines.push(Line::from(vec![
-            Span::styled("  Recent: ", theme::muted()),
-            Span::styled(
-                truncate_display(
-                    &recent_args.join("  •  "),
-                    inner.width.saturating_sub(11) as usize,
-                ),
-                theme::accent(),
-            ),
+            Span::styled("  $ ", theme::accent()),
+            Span::styled(command, theme::warning()),
         ]));
     }
-
-    lines.push(Line::from(""));
-    lines.push(Line::from(vec![
-        Span::styled("  $ ", theme::accent()),
-        Span::styled(preview, theme::warning()),
-    ]));
-
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    let mut start = focused_line.saturating_sub(inner.height.saturating_sub(1) as usize);
+    if let Some(wide) = lines[start..focused_line]
+        .iter()
+        .rposition(|line| line.width() > inner.width as usize)
+    {
+        start += wide + 1;
+    }
+    if lines[focused_line].width() > inner.width as usize {
+        start = focused_line;
+    }
+    frame.render_widget(
+        Paragraph::new(lines.split_off(start)).wrap(Wrap { trim: false }),
+        inner,
+    );
 }
 
 fn render_registry_picker(
@@ -2063,11 +2098,13 @@ fn render_template_scaffold(frame: &mut Frame, state: &AppState, layout_map: &mu
     layout_map.overlay_area = Some(modal);
     frame.render_widget(Clear, modal);
 
-    let mode_tag = if background { "BG" } else { "FG" };
+    let tty = state.task_requires_tty("new");
+    let mode_tag = if background && !tty { "BG" } else { "FG" };
+    let mode_hint = if tty { "TTY required" } else { "Ctrl-b: bg/fg" };
     let esc_label = if return_to_generate { "back" } else { "cancel" };
     let block = modal_block(
         &format!("New Workspace from Template [{mode_tag}]"),
-        &format!("↑/↓: template  Ctrl-b: bg/fg  Enter: review  Esc: {esc_label}"),
+        &format!("↑/↓: template  {mode_hint}  Enter: review  Esc: {esc_label}"),
         theme::border(true),
     );
     let inner = block.inner(modal);

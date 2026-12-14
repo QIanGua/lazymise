@@ -396,7 +396,10 @@ fn render_footer(frame: &mut Frame, state: &AppState, area: Rect) {
 
     let modal_feedback = matches!(
         state.overlay,
-        Overlay::UsageStats { .. } | Overlay::EnvSetForm { .. } | Overlay::TemplateScaffold { .. }
+        Overlay::UsageStats { .. }
+            | Overlay::EnvSetForm { .. }
+            | Overlay::TemplateScaffold { .. }
+            | Overlay::TaskArgsForm { .. }
     );
     if (frame.area().height < 12 || modal_feedback)
         && let Some(toast) = state.active_toast()

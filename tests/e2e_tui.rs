@@ -62,6 +62,7 @@ fn run_isolated() -> bool {
         r#"#!/bin/sh
 case " $* " in
     *" run long "*|*" run build "*|*" install "*) echo "ready $*"; PATH=/bin:/usr/bin; exec sleep 10 ;;
+    *" set --file "*) for arg in "$@"; do last=$arg; done; printf '%s\n' "$last" > saved-env ;;
     *" audit --json "*) echo audit >> audits; exit 7 ;;
     *" -E partial vars --json "*|*" -E partial trust --show "*) exit 7 ;;
     *" -E partial config ls "*) printf '[]\n' ;;
@@ -70,6 +71,9 @@ case " $* " in
     *" run "*) { pwd -P; printf '%s\n' "$@"; } >> calls ;;
     *" -E empty "*"env --redacted"*) printf '{}\n' ;;
     *" -E empty "*) printf '[]\n' ;;
+    *" env --json-extended "*) read -r pair < saved-env || exit 7; printf '{"%s":{"value":"%s"}}\n' "${pair%%=*}" "${pair#*=}" ;;
+    *" env --redacted "*|*" vars --json "*) [ -f saved-env ] || exit 7; printf '{}\n' ;;
+    *" env --paths "*) [ -f saved-env ] || exit 7 ;;
     *) exit 7 ;;
 esac
 "#,
@@ -818,6 +822,11 @@ fn e2e_overlays_help_context_palette_registry_args_env_and_generate() {
     );
 
     app.handle_event(key(KeyCode::Char('4')));
+    app.state.tasks.push(MiseTask {
+        name: "new".into(),
+        global: true,
+        ..Default::default()
+    });
     app.handle_event(key(KeyCode::Char('g')));
     let gen_frame = render_frame(&mut app, 140, 40);
     assert!(gen_frame.contains("mise generate config"));
@@ -1546,7 +1555,7 @@ fn e2e_verifier_regressions_palette_jump_secret_guard_daemon_and_mouse_offset() 
         matches!(&app.state.overlay, Overlay::Confirm { command_preview, .. }
         if command_preview.contains("--file mise.local.toml") && !command_preview.contains("private-content"))
     );
-    app.handle_event(update);
+    app.handle_event(update.clone());
     assert!(matches!(
         app.state.overlay,
         Overlay::EnvSetForm {
@@ -1575,6 +1584,10 @@ fn e2e_verifier_regressions_palette_jump_secret_guard_daemon_and_mouse_offset() 
             ..
         }
     ));
+    app.handle_event(key(KeyCode::Enter));
+    assert!(matches!(&app.state.overlay, Overlay::EnvSetForm { .. }));
+    assert!(render_frame(&mut app, 140, 40).contains("Clear the sensitive value"));
+    app.handle_event(update);
     app.handle_event(key(KeyCode::Enter));
     assert!(
         matches!(&app.state.overlay, Overlay::Confirm {title,command_preview,..} if title.contains("mise.toml") && command_preview.contains("--file mise.toml") && !command_preview.contains("private-content"))
@@ -1978,6 +1991,12 @@ fn enter_runs_tasks_and_confirmed_commands_in_background_without_leaving_tui() {
     ));
     app.state.take_foreground_request();
 
+    app.handle_event(AppEvent::MiseData(MiseDataEvent {
+        generation: app.state.generation,
+        domain: Domain::Tools,
+        payload: MisePayload::Tools(Default::default()),
+        log_entry: None,
+    }));
     // Confirming `mise install` on Tools panel runs in background (no pending_fg)
     app.handle_event(key(KeyCode::Char('2')));
     app.handle_event(key(KeyCode::Char('i')));
@@ -2045,7 +2064,7 @@ fn review_sensitive_value_survives_key_edits_and_replay() {
         return;
     }
     for delayed in [false, true] {
-        let (mut app, _rx) = make_offline_app(Panel::Env);
+        let (mut app, rx) = make_offline_app(Panel::Env);
         seed_full_workspace(&mut app);
         let generation = app.state.generation;
         if delayed {
@@ -2078,10 +2097,50 @@ fn review_sensitive_value_survives_key_edits_and_replay() {
         }
         assert!(!render_frame(&mut app, 140, 40).contains("private-fixture"));
         app.handle_event(key(KeyCode::Enter));
-        let confirm = render_frame(&mut app, 140, 40);
-        assert!(confirm.contains("COLOR=••••••••") && confirm.contains("mise.local.toml"));
-        assert!(!confirm.contains("private-fixture"));
+        let rejected = render_frame(&mut app, 140, 40);
+        assert!(rejected.contains("Clear the sensitive value"));
+        assert!(!rejected.contains("private-fixture"));
         app.handle_event(key(KeyCode::Enter));
+        assert!(matches!(&app.state.overlay, Overlay::EnvSetForm { .. }));
+        assert!(app.state.jobs.is_empty());
+        if delayed {
+            app.handle_event(ctrl('u'));
+            send_str(&mut app, "blue");
+        } else {
+            app.handle_event(key(KeyCode::Up));
+            app.handle_event(ctrl('u'));
+            send_str(&mut app, "API_TOKEN");
+        }
+        app.handle_event(key(KeyCode::Enter));
+        let confirm = render_frame(&mut app, 140, 40);
+        assert!(!confirm.contains("private-fixture"));
+        assert!(confirm.contains(if delayed {
+            "COLOR=blue"
+        } else {
+            "API_TOKEN=••••••••"
+        }));
+        app.handle_event(key(KeyCode::Enter));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.state.generation == generation || app.state.is_domain_loading(Domain::Env) {
+            app.handle_event(
+                rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap(),
+            );
+        }
+        let row = &app.state.env_vm.rows[0];
+        if delayed {
+            assert_eq!(
+                (&*row.key, &*row.value, row.sensitive),
+                ("COLOR", "blue", false)
+            );
+            assert!(render_frame(&mut app, 140, 40).contains("blue"));
+            continue;
+        }
+        assert_eq!(
+            (&*row.key, &*row.value, row.sensitive),
+            ("API_TOKEN", "private-fixture", true)
+        );
+        assert!(!render_frame(&mut app, 140, 40).contains("private-fixture"));
         assert_eq!(app.state.jobs.len(), 1);
         assert!(
             app.state
@@ -2094,7 +2153,7 @@ fn review_sensitive_value_survives_key_edits_and_replay() {
         assert!(
             app.state.filtered_command_log()[0]
                 .command
-                .contains("COLOR=••••••••")
+                .contains("API_TOKEN=••••••••")
         );
         app.handle_event(key(KeyCode::Char('r')));
         assert!(matches!(app.state.overlay, Overlay::None));
@@ -2434,4 +2493,227 @@ fn review_stats_scroll_clamps_and_reset_failure_is_visible() {
     send_str(&mut app, "c");
     assert!(render_frame(&mut app, 140, 40).contains("Reset stats failed"));
     assert_eq!(app.state.stats.effective_store().global.tasks.len(), 5);
+}
+
+#[test]
+fn review_refresh_blocks_stale_actions_and_removes_missing_form() {
+    use lazymise::{action::Action, app::reducer};
+    if run_isolated() {
+        return;
+    }
+    let (mut app, _rx) = make_offline_app(Panel::Tasks);
+    seed_full_workspace(&mut app);
+    let apply = |app: &mut App, action| {
+        reducer::apply_action(&mut app.state, action, &app.loader, &app.runner)
+    };
+    app.state.show_hidden_tasks = true;
+    app.state.last_task = Some("_secret_clean".into());
+    apply(&mut app, Action::TaskToggleHidden);
+    apply(&mut app, Action::RerunLastTask);
+    app.state.list_states.tasks.select(Some(1));
+    for action in [
+        Action::TaskRunForeground,
+        Action::TaskRunBackground,
+        Action::TaskRunWithArgs,
+        Action::TaskRunForce,
+        Action::TaskWatch,
+    ] {
+        apply(&mut app, action);
+        assert!(matches!(app.state.overlay, Overlay::None));
+        assert!(app.state.jobs.is_empty() && app.state.pending_foreground().is_none());
+    }
+    assert!(app.state.stats.effective_store().global.tasks.is_empty());
+    seed_full_workspace(&mut app);
+    apply(&mut app, Action::RerunLastTask);
+    assert!(app.state.jobs.is_empty());
+    let deploy = app
+        .state
+        .task_rows
+        .iter()
+        .position(|r| r.as_task().is_some_and(|t| t.name == "deploy"))
+        .unwrap();
+    app.state.list_states.tasks.select(Some(deploy));
+    apply(&mut app, Action::TaskRunWithArgs);
+    reducer::trigger_hot_reload(&mut app.state, &app.loader, false);
+    assert!(matches!(app.state.overlay, Overlay::TaskArgsForm { .. }));
+    app.handle_event(AppEvent::MiseData(MiseDataEvent {
+        generation: app.state.generation,
+        domain: Domain::Tasks,
+        payload: MisePayload::Tasks(vec![]),
+        log_entry: None,
+    }));
+    assert!(matches!(app.state.overlay, Overlay::None));
+    seed_full_workspace(&mut app);
+    app.state.list_states.tools.select(Some(0));
+    apply(&mut app, Action::ToolRemoveSelected);
+    let Overlay::Confirm { action, .. } = app.state.overlay.clone() else {
+        panic!("expected tool confirmation")
+    };
+    reducer::trigger_hot_reload(&mut app.state, &app.loader, false);
+    assert!(matches!(app.state.overlay, Overlay::None));
+    reducer::execute_confirmed(&mut app.state, action, &app.runner);
+    assert!(app.state.jobs.is_empty());
+    seed_full_workspace(&mut app);
+    app.state.list_states.tools.select(Some(0));
+    apply(&mut app, Action::ToolUpgradeSelected);
+    assert!(matches!(app.state.overlay, Overlay::Confirm { .. }));
+    app.handle_event(AppEvent::MiseData(MiseDataEvent {
+        generation: app.state.generation,
+        domain: Domain::Tools,
+        payload: MisePayload::Tools(Default::default()),
+        log_entry: None,
+    }));
+    assert!(matches!(app.state.overlay, Overlay::None));
+}
+
+#[test]
+fn review_args_focus_validation_and_tty_on_small_screens() {
+    if run_isolated() {
+        return;
+    }
+    let (mut app, _rx) = make_offline_app(Panel::Tasks);
+    seed_full_workspace(&mut app);
+    let task: MiseTask = serde_json::from_value(json!({
+        "name":"ship","raw":true,"description":"Select shipment",
+        "usage_spec":{"cmd":{"args":[{"name":"required","required":true}],
+        "flags":[{"name":"one"},{"name":"two"},{"name":"three"},{"name":"four"},{"name":"five"},{"name":"six"}]}}
+    })).unwrap();
+    app.state.tasks = vec![task];
+    app.state.rebuild_task_rows();
+    app.state.list_states.tasks.select(Some(1));
+    app.state.task_history_cache.insert(
+        "ship".into(),
+        vec![TaskHistoryEntry {
+            args: vec!["staging".into()],
+            ..Default::default()
+        }],
+    );
+    app.handle_event(key(KeyCode::Char('A')));
+    app.handle_event(ctrl('b'));
+    let frame = render_frame(&mut app, 80, 12);
+    assert!(frame.contains("[FG]") && !frame.contains("bg/fg"));
+    app.handle_event(key(KeyCode::Up));
+    assert!(render_frame(&mut app, 80, 12).contains("staging"));
+    app.handle_event(ctrl('u'));
+    app.handle_event(key(KeyCode::Enter));
+    assert!(app.state.pending_foreground().is_none() && app.state.jobs.is_empty());
+    for _ in 0..6 {
+        app.handle_event(key(KeyCode::Tab));
+    }
+    let frame = render_frame(&mut app, 80, 12);
+    assert!(frame.contains("--six") && frame.contains("Required argument"));
+    app.handle_event(key(KeyCode::Tab));
+    let frame = render_frame(&mut app, 80, 12);
+    assert!(frame.contains("Extra args") && frame.contains("Required argument"));
+    app.handle_event(key(KeyCode::Esc));
+    app.state.tasks = vec![MiseTask {
+        name: "new".into(),
+        global: true,
+        interactive: true,
+        ..Default::default()
+    }];
+    app.state.collapsed_groups.clear();
+    app.state.rebuild_task_rows();
+    app.state.list_states.tasks.select(Some(1));
+    app.handle_event(key(KeyCode::Enter));
+    for _ in 0..2 {
+        app.handle_event(ctrl('b'));
+        let frame = render_frame(&mut app, 140, 40);
+        assert!(frame.contains("Template [FG]") && !frame.contains("bg/fg"));
+    }
+}
+
+#[test]
+fn review_task_secret_history_and_command_displays() {
+    if run_isolated() {
+        return;
+    }
+    let (mut app, rx) = make_offline_app(Panel::Tasks);
+    seed_full_workspace(&mut app);
+    let task = MiseTask {
+        name: "publish".into(),
+        ..Default::default()
+    };
+    app.state.tasks = vec![task.clone()];
+    app.state.rebuild_task_rows();
+    app.state.list_states.tasks.select(Some(1));
+    app.state
+        .task_info_cache
+        .insert(task.name.clone(), task.clone());
+    app.handle_event(key(KeyCode::Char('A')));
+    let lazymise::app::state::DomainLoadState::Loading {
+        request_id: Some(id),
+        ..
+    } = *app
+        .state
+        .domain_states
+        .get_target(Domain::TaskHistory, Some("publish"))
+    else {
+        panic!("history request")
+    };
+    app.handle_event(AppEvent::MiseData(MiseDataEvent {
+        generation: app.state.generation,
+        domain: Domain::TaskHistory,
+        payload: MisePayload::TaskHistory {
+            task_name: "publish".into(),
+            entries: vec![TaskHistoryEntry {
+                args: vec!["--token".into(), "fixture-value".into()],
+                ..Default::default()
+            }],
+        },
+        log_entry: Some(CommandLogEntry {
+            id,
+            timestamp: std::time::SystemTime::now(),
+            source: CommandSource::Internal,
+            command: "mise tasks history publish".into(),
+            job_id: None,
+            status: JobStatus::Success { duration_ms: 1 },
+            summary: None,
+        }),
+    }));
+    assert!(!render_frame(&mut app, 140, 40).contains("fixture-value"));
+    app.handle_event(key(KeyCode::Esc));
+    app.state.task_subview = TaskSubView::History;
+    assert!(!render_frame(&mut app, 140, 40).contains("fixture-value"));
+    app.handle_event(key(KeyCode::Char('A')));
+    assert!(!render_frame(&mut app, 140, 40).contains("fixture-value"));
+    app.handle_event(key(KeyCode::Up));
+    let frame = render_frame(&mut app, 140, 40);
+    assert!(frame.contains("Re-enter sensitive arguments") && !frame.contains("fixture-value"));
+    send_str(&mut app, "--token 'fixture-value");
+    app.handle_event(key(KeyCode::Enter));
+    assert!(!render_frame(&mut app, 140, 40).contains("fixture-value"));
+    send_str(&mut app, "'");
+    assert!(!render_frame(&mut app, 140, 40).contains("fixture-value"));
+    app.handle_event(key(KeyCode::Enter));
+    assert_run(
+        &app,
+        &rx,
+        "publish",
+        &["run", "publish", "--", "--token", "fixture-value"],
+    );
+    app.record_foreground_result(
+        &ForegroundRequest::RunTask {
+            name: "publish".into(),
+            args: vec!["--api-key=fixture-value".into()],
+            force: true,
+        },
+        0,
+        1,
+        false,
+    );
+    for job in app.state.jobs.values() {
+        assert!(job.command_display.contains("••••"));
+        assert!(
+            job.lines
+                .iter()
+                .all(|line| !line.text.contains("fixture-value"))
+        );
+    }
+    assert!(
+        app.state
+            .filtered_command_log()
+            .iter()
+            .all(|entry| !entry.command.contains("fixture-value"))
+    );
 }

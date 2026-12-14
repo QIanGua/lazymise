@@ -352,8 +352,19 @@ pub struct ArgField {
 }
 
 impl ArgsFocus {
-    pub fn active_fields(self, fields: &[ArgField]) -> &[ArgField] {
+    pub fn leave_history(&mut self, fields: &[ArgField], extra: &mut TextInput) {
         if matches!(self, Self::History(_)) {
+            *extra = TextInput::default();
+            *self = if fields.is_empty() {
+                Self::ExtraArgs
+            } else {
+                Self::Field(0)
+            };
+        }
+    }
+
+    pub fn active_fields<'a>(self, fields: &'a [ArgField], extra: &str) -> &'a [ArgField] {
+        if matches!(self, Self::History(_)) && !extra.trim().is_empty() {
             &[]
         } else {
             fields
@@ -374,7 +385,7 @@ impl ArgsFocus {
             return Err((self, format!("Task info failed: {error}")));
         }
         let mut gap = None;
-        for (i, field) in self.active_fields(fields).iter().enumerate() {
+        for (i, field) in self.active_fields(fields, extra).iter().enumerate() {
             let before = args.len();
             field.append_cli_args(&mut args);
             if args.len() == before {
@@ -402,8 +413,12 @@ impl ArgsFocus {
             Self::ExtraArgs
         };
         args.extend(
-            crate::runner::split_shell_words(extra).map_err(|e| (on_error, e.to_string()))?,
+            crate::runner::split_shell_words(extra)
+                .map_err(|_| (on_error, "Unterminated quote in arguments".into()))?,
         );
+        if args.iter().any(|arg| arg.contains("••••")) {
+            return Err((on_error, "Re-enter sensitive arguments".into()));
+        }
         Ok(args)
     }
 }
@@ -1177,8 +1192,97 @@ impl AppState {
         matches!(self.wakeup_schedule(), WakeupSchedule::Animate)
     }
 
+    pub fn domain_ready(&self, domain: Domain) -> bool {
+        matches!(self.domain_states.get(domain), DomainLoadState::Ready { generation } if *generation == self.generation)
+    }
+
     pub fn templates_ready(&self) -> bool {
-        matches!(self.domain_states.get(Domain::Templates), DomainLoadState::Ready { generation } if *generation == self.generation)
+        self.domain_ready(Domain::Templates)
+    }
+
+    pub fn current_task(&self, name: &str) -> Option<&MiseTask> {
+        if !self.domain_ready(Domain::Tasks) {
+            return None;
+        }
+        self.tasks.iter().find(|task| {
+            task.name == name
+                && crate::model::task_tree::task_in_scope(
+                    task,
+                    self.show_hidden_tasks,
+                    self.monorepo_all_tasks,
+                )
+        })
+    }
+
+    pub fn task_requires_tty(&self, name: &str) -> bool {
+        self.tasks
+            .iter()
+            .filter(|t| t.name == name)
+            .chain(self.task_info_cache.get(name))
+            .any(|t| t.interactive || t.raw)
+    }
+
+    pub fn sensitive_arg_key(&self, name: &str) -> bool {
+        let key = name.trim_start_matches('-');
+        self.env_vm.is_sensitive(key)
+            || self
+                .env_vm
+                .is_sensitive(&key.replace('-', "_").to_ascii_uppercase())
+    }
+
+    pub fn sensitive_task_args(&self, name: &str, args: &[String]) -> bool {
+        if args.is_empty() {
+            return false;
+        }
+        if args.iter().any(|arg| {
+            let key = arg.split('=').next().unwrap_or_default();
+            arg.contains("••••")
+                || ((arg.starts_with('-') || arg.contains('=')) && self.sensitive_arg_key(key))
+        }) {
+            return true;
+        }
+        self.tasks
+            .iter()
+            .filter(|t| t.name == name)
+            .chain(self.task_info_cache.get(name))
+            .filter_map(|t| t.usage_spec.as_ref())
+            .any(|spec| {
+                spec.cmd
+                    .args
+                    .iter()
+                    .any(|a| self.sensitive_arg_key(&a.name))
+                    || spec.cmd.flags.iter().any(|f| {
+                        (self.sensitive_arg_key(&f.name)
+                            || f.long.iter().any(|key| self.sensitive_arg_key(key))
+                            || f.arg
+                                .as_ref()
+                                .is_some_and(|a| self.sensitive_arg_key(&a.name)))
+                            && args.iter().any(|arg| {
+                                let key = arg.split('=').next().unwrap_or_default();
+                                key.strip_prefix("--") == Some(f.name.as_str())
+                                    || f.long
+                                        .iter()
+                                        .any(|l| key.strip_prefix("--") == Some(l.as_str()))
+                                    || f.short.iter().any(|s| {
+                                        key.strip_prefix('-').is_some_and(|k| k.starts_with(s))
+                                    })
+                            })
+                    })
+            })
+    }
+
+    pub fn can_recall_args(&self, name: &str, entry: &str) -> bool {
+        crate::runner::split_shell_words(entry)
+            .is_ok_and(|args| !args.is_empty() && !self.sensitive_task_args(name, &args))
+    }
+
+    pub fn task_display_args(&self, name: &str, args: &[String], force: bool) -> Vec<String> {
+        let safe = if self.sensitive_task_args(name, args) {
+            vec!["••••••••".into()]
+        } else {
+            args.to_vec()
+        };
+        crate::runner::BackgroundRunner::task_args(name.into(), safe, force)
     }
 
     pub fn scaffold_command(&self, template: &str, name: &str, force: bool) -> String {
@@ -1207,7 +1311,17 @@ impl AppState {
     }
 
     pub fn env_ready(&self) -> bool {
-        matches!(self.domain_states.get(Domain::Env), DomainLoadState::Ready {generation} if *generation == self.generation)
+        self.domain_ready(Domain::Env)
+    }
+
+    pub fn env_save_error(&self, key: &str, value: &str, sensitive: bool) -> Option<&'static str> {
+        if !self.env_ready() {
+            Some("Env redaction data unavailable. Wait for loading or reload before saving.")
+        } else if sensitive && !value.is_empty() && !self.env_vm.is_sensitive(key.trim()) {
+            Some("Clear the sensitive value and re-enter it for this key")
+        } else {
+            None
+        }
     }
 
     pub fn update_env_form(&mut self) {
@@ -1450,7 +1564,9 @@ impl AppState {
                     ScaffoldKind::WorkspaceTemplate { template_name, .. } => {
                         self.scaffold_command(template_name, "<name>", false)
                     }
-                    ScaffoldKind::MiseGenerate { .. } => entry.command_preview,
+                    ScaffoldKind::MiseGenerate {
+                        command_preview, ..
+                    } => (*command_preview).into(),
                 },
                 kind: match entry.kind {
                     ScaffoldKind::MiseGenerate { args, .. } => GenerateKind::MiseGenerate { args },
@@ -1476,8 +1592,7 @@ impl AppState {
         };
         let (label, task_name, command_display) = match req {
             ForegroundRequest::RunTask { name, args, force } => {
-                let cmd =
-                    crate::runner::BackgroundRunner::task_args(name.clone(), args.clone(), *force);
+                let cmd = self.task_display_args(name, args, *force);
                 (
                     format!("task:{name}"),
                     Some(name.clone()),

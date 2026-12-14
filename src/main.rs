@@ -354,19 +354,27 @@ fn handle_foreground(
         ForegroundRequest::RunTask { name, args, force } => {
             let mise_args = BackgroundRunner::task_args(name.clone(), args.clone(), *force);
             let full = BackgroundRunner::build_mise_args(&workdir, &profile, &mise_args);
-            run_foreground(terminal, &workdir, "mise", &full, true, true)
+            let display = app.state.task_display_args(name, args, *force);
+            let display = BackgroundRunner::build_mise_args(&workdir, &profile, &display);
+            run_foreground(terminal, &workdir, "mise", &full, &display, true, true)
                 .map(|(code, ms)| (code, ms, false))
         }
         ForegroundRequest::WatchTask { name } => {
             let mise_args = vec!["watch".to_string(), "-t".to_string(), name.clone()];
             let full = BackgroundRunner::build_mise_args(&workdir, &profile, &mise_args);
-            run_foreground(terminal, &workdir, "mise", &full, true, true)
+            run_foreground(terminal, &workdir, "mise", &full, &full, true, true)
                 .map(|(code, ms)| (code, ms, false))
         }
-        ForegroundRequest::EditFile { argv, .. } => {
-            run_foreground(terminal, &workdir, &argv[0], &argv[1..], false, true)
-                .map(|(code, ms)| (code, ms, true))
-        }
+        ForegroundRequest::EditFile { argv, .. } => run_foreground(
+            terminal,
+            &workdir,
+            &argv[0],
+            &argv[1..],
+            &argv[1..],
+            false,
+            true,
+        )
+        .map(|(code, ms)| (code, ms, true)),
         ForegroundRequest::RunMiseCommand {
             args,
             wait_for_enter,
@@ -374,8 +382,16 @@ fn handle_foreground(
             ..
         } => {
             let full = BackgroundRunner::build_mise_args(&workdir, &profile, args);
-            run_foreground(terminal, &workdir, "mise", &full, *wait_for_enter, true)
-                .map(|(code, ms)| (code, ms, *reload_after))
+            run_foreground(
+                terminal,
+                &workdir,
+                "mise",
+                &full,
+                &full,
+                *wait_for_enter,
+                true,
+            )
+            .map(|(code, ms)| (code, ms, *reload_after))
         }
     };
 
