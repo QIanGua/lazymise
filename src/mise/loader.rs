@@ -579,7 +579,12 @@ impl MiseLoader {
                     "mise {}",
                     crate::runner::foreground::join_shell_words(&client.build_args(args))
                 );
-                self.emit_error(generation, Domain::Env, command, start, err);
+                let safe = match err.downcast_ref::<super::QueryExit>().map(|e| e.0) {
+                    Some(0) => super::QueryExit(0, format!("{command}: invalid output")),
+                    Some(code) => super::QueryExit(code, format!("{command} exited {code}")),
+                    None => super::QueryExit(-1, format!("{command}: query failed")),
+                };
+                self.emit_error(generation, Domain::Env, command, start, safe.into());
             }
         }
     }

@@ -1129,6 +1129,10 @@ mod tests {
         use crate::mise::schema::{TaskUsageSpec, UsageArg, UsageCmd};
 
         let (mut app, _rx) = test_app();
+        app.state.tasks.push(MiseTask {
+            name: "deploy".into(),
+            ..Default::default()
+        });
         app.state.overlay = Overlay::TaskArgsForm {
             task_name: "deploy".into(),
             background: true,
@@ -1305,6 +1309,112 @@ mod tests {
         app.handle_event(key(KeyCode::Char('T')));
         assert!(app.state.is_exiting());
         assert!(app.state.pending_foreground().is_none());
+    }
+
+    #[test]
+    fn review_task_details_must_match_the_list_in_both_orders() {
+        let listed = MiseTask {
+            name: "ship".into(),
+            source: "a.toml".into(),
+            file: Some("ship.sh".into()),
+            interactive: true,
+            ..Default::default()
+        };
+        for conflicting in [
+            MiseTask {
+                name: "other".into(),
+                ..listed.clone()
+            },
+            MiseTask {
+                global: true,
+                ..listed.clone()
+            },
+            MiseTask {
+                source: "b.toml".into(),
+                ..listed.clone()
+            },
+            MiseTask {
+                file: Some("other.sh".into()),
+                ..listed.clone()
+            },
+        ] {
+            for details_first in [false, true] {
+                let (mut app, _rx) = test_app();
+                app.state.tasks.push(listed.clone());
+                app.state.rebuild_task_rows();
+                app.state.list_states.tasks.select(Some(1));
+                app.handle_event(key(KeyCode::Char('A')));
+                app.handle_event(key(KeyCode::Char('x')));
+                let info = if details_first { &listed } else { &conflicting };
+                app.handle_event(AppEvent::MiseData(MiseDataEvent {
+                    generation: 1,
+                    domain: Domain::TaskInfo,
+                    log_entry: Some(request_log(&app, Domain::TaskInfo, "ship")),
+                    payload: MisePayload::TaskInfo {
+                        task_name: "ship".into(),
+                        task: Box::new(info.clone()),
+                    },
+                }));
+                if details_first {
+                    assert!(app.state.task_info_cache.contains_key("ship"));
+                    app.handle_event(AppEvent::MiseData(MiseDataEvent {
+                        generation: 1,
+                        domain: Domain::Tasks,
+                        log_entry: None,
+                        payload: MisePayload::Tasks(vec![conflicting.clone()]),
+                    }));
+                }
+                app.handle_event(key(KeyCode::Enter));
+                assert!(matches!(app.state.overlay, Overlay::Invalidated(_)));
+                assert!(!app.state.task_info_cache.contains_key("ship"));
+                assert!(app.state.jobs.is_empty() && app.state.pending_foreground().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn review_empty_usage_cannot_skip_pending_or_failed_details() {
+        let (mut app, _rx) = test_app();
+        let task = MiseTask {
+            name: "ship".into(),
+            interactive: true,
+            ..Default::default()
+        };
+        app.state.tasks.push(task.clone());
+        app.state.rebuild_task_rows();
+        app.state.list_states.tasks.select(Some(1));
+        app.handle_event(key(KeyCode::Char('A')));
+        app.handle_event(key(KeyCode::Esc));
+        let original = request_log(&app, Domain::TaskInfo, "ship");
+        app.handle_event(key(KeyCode::Enter));
+        assert!(matches!(app.state.overlay, Overlay::TaskArgsForm { .. }));
+        app.handle_event(key(KeyCode::Esc));
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation: 1,
+            domain: Domain::TaskInfo,
+            log_entry: Some(original),
+            payload: MisePayload::Error {
+                target: Some("ship".into()),
+                message: "unavailable".into(),
+            },
+        }));
+        app.state.last_task = Some("ship".into());
+        app.handle_event(key(KeyCode::Char('r')));
+        assert!(matches!(app.state.overlay, Overlay::TaskArgsForm { .. }));
+        assert!(app.state.jobs.is_empty() && app.state.pending_foreground().is_none());
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation: 1,
+            domain: Domain::TaskInfo,
+            log_entry: Some(request_log(&app, Domain::TaskInfo, "ship")),
+            payload: MisePayload::TaskInfo {
+                task_name: "ship".into(),
+                task: Box::new(task),
+            },
+        }));
+        app.handle_event(key(KeyCode::Enter));
+        assert!(
+            matches!(app.state.pending_foreground(),Some(ForegroundRequest::RunTask { name, args, .. }) if name == "ship" && args.is_empty())
+        );
     }
 
     #[test]

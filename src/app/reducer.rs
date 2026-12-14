@@ -6,7 +6,7 @@ use crate::action::{
     Action, ConfigSubView, Domain, EnvSubView, FocusArea, LogPanelMode, Panel, TaskSubView,
     ToastLevel, ToolSubView,
 };
-use crate::app::keymap::{KeyContext, KeyScope, context_menu_items, help_entries, palette_items};
+use crate::app::keymap::{KeyContext, context_menu_items, help_entries, palette_items};
 use crate::app::state::{
     AppState, ArgField, ArgFieldKind, ArgsFocus, ConfirmAction, DomainLoadState, EnvFormFocus,
     EnvFormMode, FORCE_QUIT_WINDOW, ForegroundRequest, Overlay, QuitGuard, RegistryStep,
@@ -108,29 +108,133 @@ fn task_identity(task: &MiseTask) -> TaskIdentity {
     )
 }
 
+fn bound_task(overlay: &Overlay) -> Option<&str> {
+    match overlay {
+        Overlay::TaskArgsForm { task_name, .. } => Some(task_name.as_str()),
+        Overlay::TemplateScaffold { .. }
+        | Overlay::Confirm {
+            action: ConfirmAction::ScaffoldTemplate { .. },
+            ..
+        } => Some("new"),
+        Overlay::GenerateMenu { items, selected }
+            if matches!(
+                items.get(*selected).map(|i| &i.kind),
+                Some(crate::app::state::GenerateKind::WorkspaceTemplate { .. })
+            ) =>
+        {
+            Some("new")
+        }
+        _ => None,
+    }
+}
+
+fn compatible_task(listed: &MiseTask, detail: &MiseTask) -> bool {
+    listed.name == detail.name
+        && listed.global == detail.global
+        && (listed.source.is_empty() || detail.source.is_empty() || listed.source == detail.source)
+        && (listed.file.is_none() || detail.file.is_none() || listed.file == detail.file)
+}
+
+fn reject_task_info(state: &mut AppState, name: &str) {
+    let reason = "Task definition changed. Refresh and select the task again.";
+    state.task_info_cache.remove(name);
+    state.domain_states.finish(
+        Domain::TaskInfo,
+        Some(name),
+        state.generation,
+        Some(reason.into()),
+    );
+    if bound_task(&state.overlay) == Some(name)
+        || matches!(menu_target(state).0, Some(MenuTarget::Task((task, ..), _)) if task == name)
+    {
+        state.overlay = Overlay::Invalidated(reason);
+    }
+    state.dirty = true;
+}
+
+fn refresh_task_rows(state: &mut AppState) {
+    state.last_click = None;
+    let rows = state.build_task_rows();
+    let position = state
+        .list_states
+        .tasks
+        .selected()
+        .and_then(|idx| state.task_rows.get(idx))
+        .and_then(|old| {
+            rows.iter().position(|row| match (old, row) {
+                (TaskRow::Task { task: a, .. }, TaskRow::Task { task: b, .. }) => {
+                    a.name == b.name && task_identity(a) == task_identity(b)
+                }
+                (TaskRow::Group { key: a, .. }, TaskRow::Group { key: b, .. }) => a == b,
+                _ => false,
+            })
+        });
+    state.task_rows = rows;
+    state.list_states.tasks.select(position);
+    state.preload_selected_content();
+}
+
 fn menu_target(state: &AppState) -> (Option<MenuTarget>, Option<(Action, String)>) {
-    let mut panel = KeyContext::from_state(state).effective_panel();
+    let effective = KeyContext::from_state(state).effective_panel();
     let item = match &state.overlay {
         Overlay::ContextMenu { .. } => None,
-        Overlay::Help { query, selected } => {
-            if let Some(binding) = help_entries(state, &query.value).get(*selected)
-                && let KeyScope::Panel(scope) = binding.scope
-            {
-                panel = scope;
-            }
-            None
-        }
+        Overlay::Help { query, selected } => help_entries(state, &query.value)
+            .into_iter()
+            .nth(*selected)
+            .map(|binding| (binding.action, binding.label.to_string())),
         Overlay::CommandPalette { query, selected } => palette_items(state, &query.value)
             .into_iter()
             .nth(*selected)
             .map(|item| (item.action, item.label)),
         _ => return (None, None),
     };
+    let panel = match item.as_ref().map(|(action, _)| action) {
+        None if !matches!(state.overlay, Overlay::ContextMenu { .. }) => return (None, None),
+        None | Some(Action::JobKillSelected) => effective,
+        Some(
+            Action::TaskRunBackground
+            | Action::TaskRunForeground
+            | Action::TaskRunForce
+            | Action::TaskRunWithArgs
+            | Action::TaskWatch
+            | Action::TaskEditSource
+            | Action::TaskCopyCommand
+            | Action::TaskToggleFold,
+        ) => Panel::Tasks,
+        Some(
+            Action::ToolUpgradeSelected
+            | Action::ToolRemoveSelected
+            | Action::ToolOpenUrl
+            | Action::ToolEditSource,
+        ) => Panel::Tools,
+        Some(
+            Action::EnvAddOrEdit
+            | Action::EnvUnset
+            | Action::EnvToggleReveal
+            | Action::EnvCopyValue
+            | Action::EnvCopyPair,
+        ) => Panel::Env,
+        Some(
+            Action::ConfigEditSelected
+            | Action::ConfigToggleTrust
+            | Action::DaemonToggleSelected
+            | Action::DaemonRestartSelected,
+        ) => Panel::Config,
+        Some(Action::JobInspect | Action::JobRerunSelected | Action::JobCopyCommand) => Panel::Jobs,
+        _ => return (None, item),
+    };
     let target = match panel {
-        Panel::Tasks => state
-            .selected_task()
-            .and_then(|t| state.current_task(&t.name))
-            .map(|t| MenuTarget::Task(task_identity(t), state.selected_task_job().map(|j| j.id))),
+        Panel::Tasks => state.selected_task().map(|t| {
+            let job = if matches!(
+                item.as_ref().map(|(action, _)| action),
+                None | Some(Action::JobKillSelected)
+            ) {
+                state.selected_task_job().map(|j| j.id)
+            } else {
+                None
+            };
+            MenuTarget::Task(task_identity(t), job)
+        }),
         Panel::Tools => state
             .selected_tool()
             .map(|t| MenuTarget::Tool(t.name.clone(), t.entry.clone())),
@@ -197,7 +301,7 @@ pub fn trigger_hot_reload(state: &mut AppState, loader: &MiseLoader, warmup_tier
     state.selected_daemon_idx = 0;
     state.env_vm = Default::default();
     state.revealed_env_keys.clear();
-    state.rebuild_task_rows();
+    refresh_task_rows(state);
     state.rebuild_tools();
     state.rebuild_config();
     for d in [
@@ -680,7 +784,13 @@ pub fn apply_action(
         }
         Action::TaskWatch => {
             if let Some(task) = state.selected_task().cloned() {
-                if !command_exists("watchexec") {
+                if state.task_definition_unresolved(&task) {
+                    request_target(state, loader, Domain::TaskInfo, &task.name);
+                    state.push_toast(
+                        ToastLevel::Warning,
+                        "Wait for task definition before watching.",
+                    );
+                } else if !command_exists("watchexec") {
                     state.push_toast(
                         ToastLevel::Warning,
                         "`watchexec` not found on PATH (required by `mise watch`). Install via `mise use -g watchexec`.",
@@ -1568,7 +1678,10 @@ pub fn launch_task_execution(
     background: bool,
     force: bool,
 ) {
-    if state.current_task(&task_name).is_none() {
+    if state
+        .current_task(&task_name)
+        .is_none_or(|task| state.task_definition_unresolved(task))
+    {
         state.push_toast(
             ToastLevel::Warning,
             "Task unavailable. Wait for the current task list.",
@@ -1683,19 +1796,7 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent, loader: &MiseLo
             if had_none && tasks.iter().any(|t| !t.global) {
                 state.collapsed_groups.insert("[global]".to_string());
             }
-            let bound_name = match &state.overlay {
-                Overlay::TaskArgsForm { task_name, .. } => Some(task_name.as_str()),
-                Overlay::TemplateScaffold { .. } => Some("new"),
-                Overlay::GenerateMenu { items, selected }
-                    if matches!(
-                        items.get(*selected).map(|i| &i.kind),
-                        Some(crate::app::state::GenerateKind::WorkspaceTemplate { .. })
-                    ) =>
-                {
-                    Some("new")
-                }
-                _ => None,
-            };
+            let bound_name = bound_task(&state.overlay);
             let previous = bound_name
                 .and_then(|name| state.current_task(name))
                 .map(task_identity);
@@ -1704,7 +1805,21 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent, loader: &MiseLo
                 let current = state.current_task(name).map(task_identity);
                 current.is_none() || previous != current
             });
-            state.rebuild_task_rows();
+            let conflicts: Vec<_> = state
+                .task_info_cache
+                .iter()
+                .filter(|(name, info)| {
+                    !state
+                        .tasks
+                        .iter()
+                        .any(|t| &t.name == *name && compatible_task(t, info))
+                })
+                .map(|(name, _)| name.clone())
+                .collect();
+            for name in conflicts {
+                reject_task_info(state, &name);
+            }
+            refresh_task_rows(state);
             if changed {
                 state.overlay = Overlay::Invalidated("Task changed or no longer available");
             }
@@ -1722,6 +1837,18 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent, loader: &MiseLo
             task_name,
             mut task,
         } => {
+            let listed = state.tasks.iter().find(|t| t.name == task_name);
+            if task.name != task_name
+                || (listed.is_none() && !state.is_domain_loading(Domain::Tasks))
+                || listed.is_some_and(|t| !compatible_task(t, &task))
+                || state
+                    .task_info_cache
+                    .get(&task_name)
+                    .is_some_and(|old| !compatible_task(old, &task))
+            {
+                reject_task_info(state, &task_name);
+                return;
+            }
             if stale_summary(&task_name) {
                 task.history = None;
             }
@@ -1937,11 +2064,9 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent, loader: &MiseLo
                 Domain::Deps => state.config_vm.deps.clear(),
                 Domain::Tasks => {
                     state.tasks.clear();
-                    state.rebuild_task_rows();
-                    if matches!(
-                        state.overlay,
-                        Overlay::TaskArgsForm { .. } | Overlay::TemplateScaffold { .. }
-                    ) {
+                    state.task_info_cache.clear();
+                    refresh_task_rows(state);
+                    if bound_task(&state.overlay).is_some() {
                         state.overlay = Overlay::Invalidated("Task no longer available");
                     }
                 }

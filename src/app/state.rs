@@ -585,6 +585,7 @@ pub enum Overlay {
     #[default]
     None,
     Invalidated(&'static str),
+    InvalidatedEnv(Box<Overlay>),
     JumpHints {
         prefix: Option<char>,
     },
@@ -1283,9 +1284,14 @@ impl AppState {
     }
 
     pub fn task_definition_unresolved(&self, task: &MiseTask) -> bool {
-        task.usage_spec.is_none()
-            && !self.task_info_cache.contains_key(&task.name)
-            && !task.usage.trim().is_empty()
+        let info = self
+            .domain_states
+            .get_target(Domain::TaskInfo, Some(&task.name));
+        info.is_loading()
+            || info.error().is_some()
+            || (task.usage_spec.is_none()
+                && !self.task_info_cache.contains_key(&task.name)
+                && !task.usage.trim().is_empty())
     }
 
     pub fn argument_metadata_ready(&self, name: &str) -> bool {
@@ -1326,7 +1332,10 @@ impl AppState {
                     .any(|a| self.sensitive_arg_key(&a.name))
                     || spec.cmd.flags.iter().any(|f| {
                         (self.sensitive_arg_key(&f.name)
-                            || f.long.iter().any(|key| self.sensitive_arg_key(key))
+                            || f.long
+                                .iter()
+                                .chain(&f.short)
+                                .any(|key| self.sensitive_arg_key(key))
                             || f.arg
                                 .as_ref()
                                 .is_some_and(|a| self.sensitive_arg_key(&a.name)))
@@ -1344,6 +1353,21 @@ impl AppState {
             })
     }
 
+    pub fn known_sensitive_field(&self, name: &str, field: &ArgField) -> bool {
+        let mut args = Vec::new();
+        field.append_cli_args(&mut args);
+        if args.is_empty()
+            && let Some(flag) = &field.flag
+        {
+            args.push(flag.clone());
+        }
+        self.sensitive_arg_key(&field.name) || self.known_sensitive_args(name, &args)
+    }
+
+    pub(super) fn known_sensitive_input(&self, name: &str, input: &str) -> bool {
+        self.known_sensitive_args(name, &crate::runner::foreground::draft_shell_words(input).0)
+    }
+
     pub(super) fn protect_task_draft(&mut self) {
         if let Overlay::TaskArgsForm {
             task_name,
@@ -1351,20 +1375,13 @@ impl AppState {
             extra_args,
             ..
         } = &self.overlay
+            && (fields
+                .iter()
+                .any(|field| self.known_sensitive_field(task_name, field))
+                || self.known_sensitive_input(task_name, &extra_args.value))
         {
-            let mut args = Vec::new();
-            for field in fields {
-                field.append_cli_args(&mut args);
-            }
-            let extra = crate::runner::split_shell_words(&extra_args.value);
-            if self.known_sensitive_args(task_name, &args)
-                || extra.is_err()
-                || extra.is_ok_and(|a| self.known_sensitive_args(task_name, &a))
-            {
-                self.overlay = Overlay::Invalidated(
-                    "Argument metadata changed. Re-enter sensitive arguments.",
-                );
-            }
+            self.overlay =
+                Overlay::Invalidated("Argument metadata changed. Re-enter sensitive arguments.");
         }
     }
 
@@ -1444,13 +1461,17 @@ impl AppState {
     }
 
     pub fn update_env_form(&mut self) {
+        let form = match &mut self.overlay {
+            Overlay::InvalidatedEnv(form) => form.as_mut(),
+            other => other,
+        };
         if let Overlay::EnvSetForm {
             mode,
             sensitive_value,
             target_policy,
             target_idx,
             ..
-        } = &mut self.overlay
+        } = form
         {
             let sensitive_key = self.env_vm.is_sensitive(mode.key_str().trim());
             *sensitive_value |= sensitive_key;
@@ -1466,7 +1487,7 @@ impl AppState {
             ..
         } = &mut self.overlay
         {
-            self.overlay = std::mem::take(form.as_mut());
+            self.overlay = Overlay::InvalidatedEnv(std::mem::take(form));
         }
     }
 
@@ -1488,7 +1509,7 @@ impl AppState {
         self.format_mise_command(&safe_args)
     }
 
-    pub fn rebuild_task_rows(&mut self) {
+    pub(super) fn build_task_rows(&self) -> Vec<TaskRow> {
         let mut tree = TaskTree {
             collapsed: self.collapsed_groups.iter().cloned().collect(),
             show_hidden: self.show_hidden_tasks,
@@ -1496,7 +1517,11 @@ impl AppState {
             rows: Vec::new(),
         };
         tree.rebuild(&self.tasks, &self.filters.tasks);
-        self.task_rows = tree.rows;
+        tree.rows
+    }
+
+    pub fn rebuild_task_rows(&mut self) {
+        self.task_rows = self.build_task_rows();
         self.clamp_panel_selection(Panel::Tasks);
         self.preload_selected_content();
     }

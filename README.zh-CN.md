@@ -150,7 +150,7 @@ lazymise stats                    # 查看全局与按项目维度的功能使�
 | `e` | 在 `$EDITOR`（回退 `$VISUAL`，默认 `nvim`）中编辑任务源文件 <!-- key:TaskEditSource --> |
 | `y` | 复制 `mise run <task>` 命令到剪贴板 <!-- key:TaskCopyCommand --> |
 | `F` | 在 `Output` 视图切换自动滚底跟踪 <!-- key:TaskToggleAutoFollow --> |
-| `K` | 优先终止选中任务最近一次作业的进程组（若仍在运行）。否则依次取选中日志条目的作业、先前选中的作业、最近仍在运行的作业；仅当目标仍在运行时发送信号 <!-- key:JobKillSelected --> |
+| `K` | 仅当选中任务的最近一次作业仍在运行时，终止该作业的进程组 <!-- key:JobKillSelected --> |
 
 ### 面板 `[2]` Tools
 
@@ -201,7 +201,7 @@ lazymise stats                    # 查看全局与按项目维度的功能使�
 | 快捷键 | 操作 |
 | --- | --- |
 | `Enter` | 在主详情区查看选中作业的完整输出 <!-- key:JobInspect --> |
-| `K` | 依次取选中日志条目的作业、先前选中的作业、最近仍在运行的作业；仅当目标仍在运行时终止其进程组 <!-- key:JobKillSelected --> |
+| `K` | 仅当选中日志条目关联的作业仍在运行时，终止该作业的进程组 <!-- key:JobKillSelected --> |
 | `r` | 在后台重新运行选中命令 <!-- key:JobRerunSelected --> |
 | `y` | 复制精确 CLI 命令到剪贴板 <!-- key:JobCopyCommand --> |
 | `c` | 清空已完成的命令日志条目 <!-- key:JobClearFinished --> |

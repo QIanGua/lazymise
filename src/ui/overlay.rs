@@ -28,18 +28,22 @@ use crate::ui::widgets::{
 pub fn render(frame: &mut Frame, state: &AppState, layout_map: &mut LayoutMap) {
     match &state.overlay {
         Overlay::None => {}
-        Overlay::Invalidated(reason) => {
+        Overlay::Invalidated(_) | Overlay::InvalidatedEnv(_) => {
+            let (reason, hint) = if let Overlay::Invalidated(reason) = &state.overlay {
+                (*reason, "Esc: dismiss")
+            } else {
+                (
+                    "Environment refreshed. Review the draft before saving.",
+                    "Esc: return to editing",
+                )
+            };
             let area = centered_rect(frame.area(), 62, 6);
             layout_map.overlay_area = Some(area);
             frame.render_widget(Clear, area);
             frame.render_widget(
-                Paragraph::new(*reason)
+                Paragraph::new(reason)
                     .wrap(Wrap { trim: true })
-                    .block(modal_block(
-                        "Action unavailable",
-                        "Esc: dismiss",
-                        theme::danger(),
-                    )),
+                    .block(modal_block("Action unavailable", hint, theme::danger())),
                 area,
             );
         }
@@ -1243,10 +1247,7 @@ fn render_task_args_form(
             ),
         ];
         let sensitive = !state.argument_metadata_ready(task_name)
-            || state.sensitive_arg_key(&field.name)
-            || field.flag.as_ref().is_some_and(|flag| {
-                state.sensitive_task_args(task_name, std::slice::from_ref(flag))
-            });
+            || state.known_sensitive_field(task_name, field);
         match &field.kind {
             ArgFieldKind::Choice {
                 selected: Some(_), ..
@@ -1361,7 +1362,7 @@ fn render_task_args_form(
         && let Some(field) = fields.get(idx)
         && !field.help.is_empty()
         && state.argument_metadata_ready(task_name)
-        && !state.sensitive_arg_key(&field.name)
+        && !state.known_sensitive_field(task_name, field)
     {
         lines.push(Line::from(""));
         lines.push(Line::from(vec![

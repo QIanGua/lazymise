@@ -69,6 +69,14 @@ enum QuoteState {
 /// Parse a POSIX-like command string (such as `$EDITOR="code --wait"` or task arguments)
 /// into program + argument tokens, handling single quotes, double quotes, and backslash escapes.
 pub fn split_shell_words(input: &str) -> Result<Vec<String>> {
+    let (words, complete) = draft_shell_words(input);
+    if !complete {
+        anyhow::bail!("unterminated quote in command: `{input}`");
+    }
+    Ok(words)
+}
+
+pub(crate) fn draft_shell_words(input: &str) -> (Vec<String>, bool) {
     let mut words = Vec::new();
     let mut current: Option<String> = None;
     let mut state = QuoteState::Plain;
@@ -128,19 +136,16 @@ pub fn split_shell_words(input: &str) -> Result<Vec<String>> {
         }
     }
 
-    match state {
-        QuoteState::SingleQuoted | QuoteState::DoubleQuoted | QuoteState::EscapedDouble => {
-            anyhow::bail!("unterminated quote in command: `{input}`");
-        }
-        QuoteState::EscapedPlain => {
-            current.get_or_insert_default().push('\\');
-        }
-        QuoteState::Plain => {}
+    if matches!(state, QuoteState::EscapedPlain) {
+        current.get_or_insert_default().push('\\');
     }
     if let Some(tok) = current {
         words.push(tok);
     }
-    Ok(words)
+    (
+        words,
+        matches!(state, QuoteState::Plain | QuoteState::EscapedPlain),
+    )
 }
 
 pub fn join_shell_words(words: &[String]) -> String {

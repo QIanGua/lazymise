@@ -747,7 +747,7 @@ mod tests {
             description: "Enable experimental features".to_string(),
             source: Some("~/.config/mise/config.toml".to_string()),
         }];
-        for domain in [Domain::Daemons, Domain::Deps] {
+        for domain in [Domain::Daemons, Domain::Deps, Domain::Env] {
             state
                 .domain_states
                 .finish(domain, None, state.generation, None);

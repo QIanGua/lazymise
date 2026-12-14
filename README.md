@@ -150,7 +150,7 @@ Normal-mode keybindings and aliases are defined in a single typed registry ([`sr
 | `e` | Edit task source file in `$EDITOR` (fallback `$VISUAL`, default `nvim`) <!-- key:TaskEditSource --> |
 | `y` | Copy `mise run <task>` command to clipboard <!-- key:TaskCopyCommand --> |
 | `F` | Toggle auto-follow tailing in `Output` view <!-- key:TaskToggleAutoFollow --> |
-| `K` | Terminate the selected task’s latest job if running. Otherwise target the selected log entry’s job, the previously selected job, or the newest running job, in that order. Signal the target’s process group only if running <!-- key:JobKillSelected --> |
+| `K` | Terminate the process group of the selected task’s latest job if it is running. No fallback to another job <!-- key:JobKillSelected --> |
 
 ### Panel `[2]` Tools
 
@@ -201,7 +201,7 @@ Normal-mode keybindings and aliases are defined in a single typed registry ([`sr
 | Key | Action |
 | --- | --- |
 | `Enter` | Inspect selected job output in main pane <!-- key:JobInspect --> |
-| `K` | Target the selected log entry’s job, the previously selected job, or the newest running job, in that order. Signal the target’s process group only if running <!-- key:JobKillSelected --> |
+| `K` | Terminate the process group of the job linked to the selected log entry if it is running. No fallback to another job <!-- key:JobKillSelected --> |
 | `r` | Re-run selected command in background <!-- key:JobRerunSelected --> |
 | `y` | Copy exact CLI command to clipboard <!-- key:JobCopyCommand --> |
 | `c` | Clear completed entries from Command Log <!-- key:JobClearFinished --> |

@@ -232,6 +232,13 @@ pub fn handle_overlay_key(
     let overlay = std::mem::take(&mut state.overlay);
     match overlay {
         Overlay::None => return false,
+        Overlay::InvalidatedEnv(form) => {
+            state.overlay = if key.code == KeyCode::Esc {
+                *form
+            } else {
+                Overlay::InvalidatedEnv(form)
+            };
+        }
         Overlay::Invalidated(_) => {
             if key.code != KeyCode::Esc {
                 state.overlay = overlay;
@@ -794,7 +801,18 @@ pub fn handle_overlay_key(
                                 }
                             }
                             ArgFieldKind::Text => {
+                                let protected = state.known_sensitive_field(&task_name, field);
                                 field.edited |= handle_text_input(&mut field.input, key);
+                                if protected
+                                    && !field.input.value.trim().is_empty()
+                                    && !state.known_sensitive_field(&task_name, field)
+                                {
+                                    state.overlay = Overlay::Invalidated(
+                                        "Re-enter sensitive arguments after changing an option.",
+                                    );
+                                    state.dirty = true;
+                                    return true;
+                                }
                             }
                         }
                     }
@@ -811,7 +829,7 @@ pub fn handle_overlay_key(
                         } else {
                             let old_len = extra_args.value.len();
                             let protected = extra_args.cursor < extra_args.value.chars().count()
-                                && state.mask_task_input(&task_name, &extra_args.value);
+                                && state.known_sensitive_input(&task_name, &extra_args.value);
                             if handle_text_input(&mut extra_args, key) {
                                 if protected
                                     && !extra_args.value.is_empty()

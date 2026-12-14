@@ -64,7 +64,12 @@ case " $* " in
     *" run long "*|*" run build "*|*" install "*) echo "ready $*"; PATH=/bin:/usr/bin; exec sleep 10 ;;
     *" set --file "*) for arg in "$@"; do last=$arg; done; printf '%s\n' "$last" > saved-env ;;
     *" audit --json "*) echo audit >> audits; exit 7 ;;
-    *" -E partial vars --json "*|*" -E partial trust --show "*) exit 7 ;;
+    *" -E bad-env env --json-extended "*|*" -E bad-path env --paths "*|*" -E bad-redacted env --redacted "*) echo "API_TOKEN=private-fixture" >&2; exit 9 ;;
+    *" -E bad-output env --redacted "*) echo '"API_TOKEN=private-fixture"' ;;
+    *" -E bad-"*" env --paths "*) exit 0 ;;
+    *" -E bad-"*) echo '{}' ;;
+    *" -E partial vars --json "*) echo "API_TOKEN=private-fixture" >&2; exit 7 ;;
+    *" -E partial trust --show "*) exit 7 ;;
     *" -E partial config ls "*) printf '[]\n' ;;
     *" -E partial env --paths "*) exit 0 ;;
     *" -E partial env "*) printf '{}\n' ;;
@@ -1556,13 +1561,19 @@ fn e2e_verifier_regressions_palette_jump_secret_guard_daemon_and_mouse_offset() 
         matches!(&app.state.overlay, Overlay::Confirm { command_preview, .. }
         if command_preview.contains("--file mise.local.toml") && !command_preview.contains("private-content"))
     );
-    app.handle_event(update.clone());
+    let (tx, queued) = mpsc::channel();
+    for code in [KeyCode::Char('y'), KeyCode::Char('n'), KeyCode::Enter] {
+        tx.send(key(code)).unwrap();
+    }
+    app.handle_batch(update.clone(), &queued);
+    assert!(render_frame(&mut app, 140, 40).contains("Esc: return to editing"));
+    app.handle_event(key(KeyCode::Esc));
     assert!(matches!(
-        app.state.overlay,
+        &app.state.overlay,
         Overlay::EnvSetForm {
-            target_idx: Some(1),
+            target_idx: Some(1), value,
             ..
-        }
+        } if value.value == "private-content"
     ));
     app.handle_event(ctrl('t'));
     app.handle_event(key(KeyCode::Enter));
@@ -1578,6 +1589,8 @@ fn e2e_verifier_regressions_palette_jump_secret_guard_daemon_and_mouse_offset() 
         log_entry: None,
     }));
     assert!(!render_frame(&mut app, 140, 40).contains("private-content"));
+    assert!(matches!(app.state.overlay, Overlay::InvalidatedEnv(_)));
+    app.handle_event(key(KeyCode::Esc));
     assert!(matches!(
         app.state.overlay,
         Overlay::EnvSetForm {
@@ -2198,6 +2211,11 @@ fn review_failed_subqueries_and_explicit_audit() {
                 "trust --show"
             };
             assert!(log.command.ends_with(suffix), "{log:?}");
+            if data.domain == Domain::Env {
+                assert!(!log.summary.as_deref().unwrap().contains("private-fixture"));
+                assert!(matches!(&data.payload, MisePayload::Error { message, .. }
+                    if message.contains("vars --json") && message.contains('7') && !message.contains("private-fixture")));
+            }
             assert!(matches!(log.status, JobStatus::Failed { code: 7, .. }));
             failures += 1;
         }
@@ -2978,6 +2996,29 @@ fn review_option_edits_cannot_expose_or_launch_masked_arguments() {
             ..Default::default()
         }],
     );
+    for pending in [false, true] {
+        if pending {
+            app.state
+                .domain_states
+                .mark_loading(Domain::Env, app.state.generation);
+        }
+        app.handle_event(key(KeyCode::Char('A')));
+        send_str(&mut app, "--message 'hello world --verbose");
+        assert!(!render_frame(&mut app, 140, 40).contains("hello world"));
+        for _ in " --verbose".chars() {
+            app.handle_event(key(KeyCode::Left));
+        }
+        app.handle_event(key(KeyCode::Char('\'')));
+        assert!(
+            matches!(&app.state.overlay, Overlay::TaskArgsForm {extra_args,..}
+            if extra_args.value == "--message 'hello world' --verbose")
+        );
+        app.state
+            .domain_states
+            .finish(Domain::Env, None, app.state.generation, None);
+        assert!(render_frame(&mut app, 140, 40).contains("hello world"));
+        app.handle_event(key(KeyCode::Esc));
+    }
     for recalled in [false, true] {
         app.handle_event(key(KeyCode::Char('A')));
         if recalled {
@@ -3125,6 +3166,38 @@ fn review_action_overlays_reject_replaced_targets_in_same_batch() {
         interactive: true,
         ..Default::default()
     };
+    for entry in [':', '?'] {
+        let (mut startup, _events) = make_offline_app(Panel::Tasks);
+        startup.state.generation = generation;
+        startup
+            .state
+            .domain_states
+            .mark_loading(Domain::Tasks, generation);
+        startup.handle_event(key(KeyCode::Char(entry)));
+        let index = if entry == ':' {
+            palette_items(&startup.state, "")
+                .iter()
+                .position(|b| b.action == Action::OpenUsageStats)
+        } else {
+            help_entries(&startup.state, "")
+                .iter()
+                .position(|b| b.action == Action::OpenProfileSwitcher)
+        }
+        .unwrap();
+        match &mut startup.state.overlay {
+            Overlay::Help { selected, .. } | Overlay::CommandPalette { selected, .. } => {
+                *selected = index
+            }
+            _ => panic!("expected action menu"),
+        }
+        let (tx, rx) = mpsc::channel();
+        tx.send(key(KeyCode::Enter)).unwrap();
+        startup.handle_batch(replace(first.clone()), &rx);
+        assert!(matches!(
+            (entry, startup.state.overlay),
+            (':', Overlay::UsageStats { .. }) | ('?', Overlay::ProfileSwitcher { .. })
+        ));
+    }
     for entry in [':', '?', 'A'] {
         app.handle_event(replace(first.clone()));
         app.state.list_states.tasks.select(Some(1));
@@ -3257,5 +3330,203 @@ fn review_tool_and_service_feedback_requires_current_data() {
                 "No deps providers configured"
             })
         );
+    }
+}
+
+#[test]
+fn review_task_refresh_preserves_identity_and_breaks_double_clicks() {
+    if run_isolated() {
+        return;
+    }
+    let (mut app, _rx) = make_offline_app(Panel::Tasks);
+    let generation = app.state.generation;
+    let update = |tasks| {
+        AppEvent::MiseData(MiseDataEvent {
+            generation,
+            domain: Domain::Tasks,
+            log_entry: None,
+            payload: MisePayload::Tasks(tasks),
+        })
+    };
+    let task = MiseTask {
+        name: "ship".into(),
+        interactive: true,
+        ..Default::default()
+    };
+    let other = MiseTask {
+        name: "alpha".into(),
+        ..task.clone()
+    };
+    app.handle_event(update(vec![task.clone()]));
+    render_frame(&mut app, 140, 40);
+    let inner = app
+        .layout_map
+        .sidebar_panels
+        .iter()
+        .find(|(p, _, _)| *p == Panel::Tasks)
+        .unwrap()
+        .2;
+    app.handle_event(click(inner.x, inner.y + 1));
+    app.handle_event(update(vec![other.clone(), task.clone()]));
+    assert_eq!(app.state.selected_task().unwrap().name, "ship");
+    app.handle_event(click(inner.x, inner.y + 1));
+    assert_eq!(app.state.selected_task().unwrap().name, "alpha");
+    assert!(app.state.pending_foreground().is_none());
+    let (tx, rx) = mpsc::channel();
+    for code in [
+        KeyCode::Enter,
+        KeyCode::Char('T'),
+        KeyCode::Char('f'),
+        KeyCode::Char('A'),
+    ] {
+        tx.send(key(code)).unwrap();
+    }
+    app.handle_batch(
+        update(vec![
+            MiseTask {
+                source: "different.toml".into(),
+                ..other
+            },
+            task,
+        ]),
+        &rx,
+    );
+    assert!(app.state.selected_task().is_none());
+    assert!(matches!(app.state.overlay, Overlay::None));
+    assert!(app.state.jobs.is_empty() && app.state.pending_foreground().is_none());
+    app.handle_event(key(KeyCode::Char('j')));
+    app.handle_event(key(KeyCode::Enter));
+    assert!(
+        matches!(app.state.pending_foreground(),Some(ForegroundRequest::RunTask{name,..}) if name=="alpha")
+    );
+}
+
+#[test]
+fn review_task_field_privacy_includes_values_and_empty_aliases() {
+    use lazymise::app::reducer;
+    if run_isolated() {
+        return;
+    }
+    for flag in [
+        json!({"name":"assignment","arg":{"name":"value"}}),
+        json!({"name":"assignment","arg":{"choices":["API_TOKEN=private-fixture"]}}),
+        json!({"name":"public","long":["public","custom-value"],"short":"p","help":"private-fixture","arg":{"name":"value"}}),
+        json!({"name":"public","short":"p","help":"private-fixture","arg":{"name":"custom-value","choices":["private-fixture"]}}),
+    ] {
+        let (mut app, _rx) = make_offline_app(Panel::Tasks);
+        seed_full_workspace(&mut app);
+        app.state.tasks = vec![
+            serde_json::from_value(json!({
+                "name":"ship", "interactive":true, "usage_spec":{"cmd":{"flags":[flag]}}
+            }))
+            .unwrap(),
+        ];
+        app.state.rebuild_task_rows();
+        app.state.list_states.tasks.select(Some(1));
+        app.state.env_vm.redacted_keys.insert("CUSTOM_VALUE".into());
+        app.handle_event(key(KeyCode::Char('A')));
+        if flag["name"] == "public" {
+            assert!(!render_frame(&mut app, 140, 40).contains("private-fixture"));
+            reducer::trigger_hot_reload(&mut app.state, &app.loader, false);
+            send_str(&mut app, "private-fixture");
+            app.handle_event(key(KeyCode::Enter));
+            assert!(matches!(app.state.overlay, Overlay::Invalidated(_)));
+            assert!(app.state.pending_foreground().is_none());
+        } else {
+            if flag["arg"]["choices"].is_array() {
+                app.handle_event(key(KeyCode::Right));
+            } else {
+                send_str(&mut app, "API_TOKEN=private-fixture");
+            }
+            let frame = render_frame(&mut app, 140, 40);
+            assert!(frame.contains("••••") && !frame.contains("private-fixture"));
+            app.handle_event(key(KeyCode::Enter));
+            let req = app.state.take_foreground_request().unwrap();
+            assert!(
+                matches!(&req, ForegroundRequest::RunTask {args,..} if args == &["--assignment","API_TOKEN=private-fixture"])
+            );
+            app.record_foreground_result(&req, 0, 1, false);
+            assert!(
+                !app.state.filtered_command_log()[0]
+                    .command
+                    .contains("private-fixture")
+            );
+        }
+    }
+}
+
+#[test]
+fn review_env_failures_hide_diagnostics_and_retain_status() {
+    if run_isolated() {
+        return;
+    }
+    let (mut app, rx) = make_offline_app(Panel::Env);
+    app.state.show_internal_commands = true;
+    for (profile, command, code) in [
+        ("bad-env", "env --json-extended", 9),
+        ("bad-path", "env --paths", 9),
+        ("bad-redacted", "env --redacted --json", 9),
+        ("bad-output", "env --redacted --json", 0),
+    ] {
+        let generation = app.loader.next_generation();
+        app.state.generation = generation;
+        app.loader
+            .request_domain(generation, Some(profile.into()), Domain::Env, None);
+        loop {
+            let event = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            if let AppEvent::MiseData(data) = &event
+                && data.generation == generation
+            {
+                let log = data.log_entry.as_ref().unwrap();
+                assert!(log.command.ends_with(command));
+                assert!(
+                    matches!(log.status, JobStatus::Failed {code: actual, ..} if actual == code)
+                );
+                assert!(!log.summary.as_deref().unwrap().contains("private-fixture"));
+                app.handle_event(event);
+                break;
+            }
+        }
+        let error = app.state.domain_error(Domain::Env).unwrap();
+        assert!(error.contains(command) && !error.contains("private-fixture"));
+        assert!(!render_frame(&mut app, 140, 40).contains("private-fixture"));
+    }
+    assert_eq!(app.state.filtered_command_log().len(), 4);
+    app.state.filters.jobs = "private-fixture".into();
+    assert!(app.state.filtered_command_log().is_empty());
+}
+
+#[test]
+fn review_env_empty_results_require_a_successful_query() {
+    if run_isolated() {
+        return;
+    }
+    let (mut app, _rx) = make_offline_app(Panel::Env);
+    let generation = app.state.generation;
+    for view in [EnvSubView::Vars, EnvSubView::Paths, EnvSubView::Detail] {
+        app.state.env_subview = view;
+        app.state
+            .domain_states
+            .mark_loading(Domain::Env, generation);
+        let loading = render_frame(&mut app, 140, 40);
+        assert!(loading.contains("Loading environment") && !loading.contains("ENV (0"));
+        app.state
+            .domain_states
+            .finish(Domain::Env, None, generation, Some("unavailable".into()));
+        let failed = render_frame(&mut app, 140, 40);
+        assert!(failed.contains("Env failed") && !failed.contains("ENV (0"));
+        for frame in [loading, failed] {
+            assert!(!frame.contains("PATH INSPECTOR") && !frame.contains("TEMPLATE VARS"));
+        }
+        app.state
+            .domain_states
+            .finish(Domain::Env, None, generation, None);
+        let ready = render_frame(&mut app, 140, 40);
+        assert!(ready.contains("ENV (0"));
+        assert!(ready.contains(match view {
+            EnvSubView::Vars => "TEMPLATE VARS",
+            EnvSubView::Paths => "PATH INSPECTOR",
+            EnvSubView::Detail => "No variables in filter",
+        }));
     }
 }
