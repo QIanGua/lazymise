@@ -7,8 +7,8 @@ use crate::action::{
 use crate::app::keymap::{KeyContext, help_entries, palette_items, resolve_menu_key};
 use crate::app::reducer::{
     apply_action, ensure_active_data_loaded, execute_confirmed, jump_to_task,
-    launch_task_execution, move_panel_selection, open_template_scaffold, trigger_hot_reload,
-    validate_scaffold_project_name,
+    launch_task_execution, move_panel_selection, open_template_scaffold, retain_task_links,
+    trigger_hot_reload, validate_scaffold_project_name,
 };
 use crate::app::state::{
     AppState, ArgFieldKind, ArgsFocus, ConfirmAction, EnvFormFocus, EnvFormMode, GenerateKind,
@@ -628,10 +628,9 @@ pub fn handle_overlay_key(
                         Some(chosen.clone())
                     };
                     if state.profile != next_profile {
+                        retain_task_links(state, |_| false);
                         state.tasks.clear();
                         state.templates.clear();
-                        state.last_task = None;
-                        state.latest_task_job.clear();
                         state.profile = next_profile;
                     }
                     let label = state.profile.as_deref().unwrap_or("default").to_string();

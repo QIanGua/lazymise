@@ -89,7 +89,8 @@ fn command_ready(state: &mut AppState, args: &[String], loader: Option<&MiseLoad
 }
 
 #[derive(PartialEq)]
-enum MenuTarget {
+pub(super) enum PanelTarget {
+    Group(String),
     Task(TaskIdentity, Option<JobId>),
     Tool(String, crate::mise::schema::MiseToolEntry),
     Env(String, Option<String>, Option<String>),
@@ -135,8 +136,41 @@ fn compatible_task(listed: &MiseTask, detail: &MiseTask) -> bool {
         && (listed.file.is_none() || detail.file.is_none() || listed.file == detail.file)
 }
 
+pub(super) fn retain_task_links(state: &mut AppState, keep: impl Fn(&MiseTask) -> bool) {
+    let retained: std::collections::HashSet<_> = state
+        .tasks
+        .iter()
+        .filter(|task| {
+            state.latest_task_job.contains_key(&task.name)
+                || state.last_task.as_ref() == Some(&task.name)
+        })
+        .filter(|task| keep(task))
+        .map(|task| task.name.as_str())
+        .collect();
+    state
+        .latest_task_job
+        .retain(|name, _| retained.contains(name.as_str()));
+    if state
+        .last_task
+        .as_deref()
+        .is_some_and(|name| !retained.contains(name))
+    {
+        state.last_task = None;
+    }
+    for job in state.jobs.values_mut() {
+        if job
+            .task_name
+            .as_deref()
+            .is_some_and(|name| !retained.contains(name))
+        {
+            job.task_name = None;
+        }
+    }
+}
+
 fn reject_task_info(state: &mut AppState, name: &str) {
     let reason = "Task definition changed. Refresh and select the task again.";
+    retain_task_links(state, |task| task.name != name);
     state.task_info_cache.remove(name);
     state.domain_states.finish(
         Domain::TaskInfo,
@@ -145,7 +179,7 @@ fn reject_task_info(state: &mut AppState, name: &str) {
         Some(reason.into()),
     );
     if bound_task(&state.overlay) == Some(name)
-        || matches!(menu_target(state).0, Some(MenuTarget::Task((task, ..), _)) if task == name)
+        || matches!(menu_target(state).0, Some(PanelTarget::Task((task, ..), _)) if task == name)
     {
         state.overlay = Overlay::Invalidated(reason);
     }
@@ -174,7 +208,7 @@ fn refresh_task_rows(state: &mut AppState) {
     state.preload_selected_content();
 }
 
-fn menu_target(state: &AppState) -> (Option<MenuTarget>, Option<(Action, String)>) {
+fn menu_target(state: &AppState) -> (Option<PanelTarget>, Option<(Action, String)>) {
     let effective = KeyContext::from_state(state).effective_panel();
     let item = match &state.overlay {
         Overlay::ContextMenu { .. } => None,
@@ -223,25 +257,34 @@ fn menu_target(state: &AppState) -> (Option<MenuTarget>, Option<(Action, String)
         Some(Action::JobInspect | Action::JobRerunSelected | Action::JobCopyCommand) => Panel::Jobs,
         _ => return (None, item),
     };
-    let target = match panel {
+    let include_job = matches!(
+        item.as_ref().map(|(action, _)| action),
+        None | Some(Action::JobKillSelected)
+    );
+    (panel_target(state, panel, include_job), item)
+}
+
+pub(super) fn panel_target(
+    state: &AppState,
+    panel: Panel,
+    include_job: bool,
+) -> Option<PanelTarget> {
+    match panel {
         Panel::Tasks => state.selected_task().map(|t| {
-            let job = if matches!(
-                item.as_ref().map(|(action, _)| action),
-                None | Some(Action::JobKillSelected)
-            ) {
+            let job = if include_job {
                 state.selected_task_job().map(|j| j.id)
             } else {
                 None
             };
-            MenuTarget::Task(task_identity(t), job)
+            PanelTarget::Task(task_identity(t), job)
         }),
         Panel::Tools => state
             .selected_tool()
-            .map(|t| MenuTarget::Tool(t.name.clone(), t.entry.clone())),
+            .map(|t| PanelTarget::Tool(t.name.clone(), t.entry.clone())),
         Panel::Env => state
             .selected_env()
-            .map(|e| MenuTarget::Env(e.key.clone(), e.source.clone(), e.tool.clone())),
-        Panel::Config => Some(MenuTarget::Config(
+            .map(|e| PanelTarget::Env(e.key.clone(), e.source.clone(), e.tool.clone())),
+        Panel::Config => Some(PanelTarget::Config(
             state
                 .selected_config()
                 .map(|c| (c.entry.path.clone(), c.trusted)),
@@ -253,9 +296,8 @@ fn menu_target(state: &AppState) -> (Option<MenuTarget>, Option<(Action, String)
         )),
         Panel::Jobs => state
             .selected_command_log_entry()
-            .map(|e| MenuTarget::Log(e.source, e.id)),
-    };
-    (target, item)
+            .map(|e| PanelTarget::Log(e.source, e.id)),
+    }
 }
 
 fn invalidate_confirmation(state: &mut AppState, changed: Option<Domain>) {
@@ -1496,6 +1538,10 @@ pub fn apply_action(
                 rerun_task(state, loader, runner, name);
                 return;
             }
+            if matches!(args[0].as_str(), "run" | "watch") {
+                state.push_toast(ToastLevel::Warning, "Task unavailable in this profile");
+                return;
+            }
             let label = record.label.clone();
             if !command_ready(state, &args, Some(loader)) {
                 return;
@@ -1796,6 +1842,13 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent, loader: &MiseLo
             if had_none && tasks.iter().any(|t| !t.global) {
                 state.collapsed_groups.insert("[global]".to_string());
             }
+            let by_name: std::collections::HashMap<_, _> =
+                tasks.iter().map(|t| (&t.name, t)).collect();
+            retain_task_links(state, |old| {
+                by_name
+                    .get(&old.name)
+                    .is_some_and(|new| task_identity(old) == task_identity(new))
+            });
             let bound_name = bound_task(&state.overlay);
             let previous = bound_name
                 .and_then(|name| state.current_task(name))
@@ -2063,6 +2116,7 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent, loader: &MiseLo
                 Domain::Daemons => state.config_vm.daemons.clear(),
                 Domain::Deps => state.config_vm.deps.clear(),
                 Domain::Tasks => {
+                    retain_task_links(state, |_| false);
                     state.tasks.clear();
                     state.task_info_cache.clear();
                     refresh_task_rows(state);
@@ -2188,13 +2242,14 @@ pub fn apply_runner_event(state: &mut AppState, ev: RunnerEvent, loader: &MiseLo
             if let Some(rec) = state.jobs.get_mut(&job_id) {
                 rec.push_line(line, overwrite_last);
                 let line_count = rec.lines.len().min(u16::MAX as usize) as u16;
-                let viewing_this_job = state.selected_job_id == Some(job_id)
-                    || (state.active_panel == Panel::Tasks
-                        && state.task_subview == TaskSubView::Output
-                        && state
-                            .selected_task()
-                            .and_then(|t| state.latest_task_job.get(&t.name))
-                            == Some(&job_id));
+                let viewing_this_job = match state.active_panel {
+                    Panel::Tasks => {
+                        state.task_subview == TaskSubView::Output
+                            && state.selected_task_job().is_some_and(|j| j.id == job_id)
+                    }
+                    Panel::Jobs => state.selected_job_id == Some(job_id),
+                    _ => false,
+                };
                 if viewing_this_job && state.auto_follow {
                     state.detail_scroll.content_len = line_count.saturating_add(3);
                     state.detail_scroll.scroll_bottom();
@@ -2222,6 +2277,8 @@ pub fn apply_runner_event(state: &mut AppState, ev: RunnerEvent, loader: &MiseLo
             };
             let label = rec.label.clone();
             let is_mutation = rec.task_name.is_none()
+                && !label.starts_with("task:")
+                && !label.starts_with("watch:")
                 && !label.starts_with("tasks:validate")
                 && !label.starts_with("doctor:");
             if let Some(task) = rec.task_name.clone() {

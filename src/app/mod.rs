@@ -765,6 +765,7 @@ mod tests {
     fn runner_events_update_jobs_command_log_and_auto_follow() {
         let (mut app, _rx) = test_app();
         app.state.detail_scroll.viewport_height = 5;
+        app.state.active_panel = Panel::Jobs;
         app.state.selected_job_id = Some(JobId(9));
         app.state.jobs.insert(
             JobId(9),

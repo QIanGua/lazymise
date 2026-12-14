@@ -996,7 +996,7 @@ pub struct AppState {
     // Async loading status & feedback
     pub domain_states: DomainStates,
     pub toasts: Vec<Toast>,
-    pub last_click: Option<(Instant, u16, u16)>,
+    pub(super) last_click: Option<super::mouse::ListClick>,
 
     // Panel 1: Tasks
     pub tasks: Vec<MiseTask>,

@@ -91,7 +91,8 @@ impl MiseExecOutput {
         source: CommandSource,
         command_display: String,
         duration_ms: u128,
-        err: &anyhow::Error,
+        code: i32,
+        message: String,
     ) -> CommandLogEntry {
         CommandLogEntry {
             id,
@@ -99,11 +100,8 @@ impl MiseExecOutput {
             source,
             command: command_display,
             job_id: None,
-            status: JobStatus::Failed {
-                code: err.downcast_ref::<QueryExit>().map_or(-1, |e| e.0),
-                duration_ms,
-            },
-            summary: Some(format!("{err:#}")),
+            status: JobStatus::Failed { code, duration_ms },
+            summary: Some(message),
         }
     }
 }

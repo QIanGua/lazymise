@@ -4,11 +4,18 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 
 use crate::action::{Action, FocusArea, Panel};
 use crate::app::overlay::handle_overlay_key;
-use crate::app::reducer::{apply_action, move_panel_selection};
+use crate::app::reducer::{PanelTarget, apply_action, move_panel_selection, panel_target};
 use crate::app::state::{AppState, DOUBLE_CLICK_WINDOW, Overlay};
 use crate::mise::loader::MiseLoader;
 use crate::runner::BackgroundRunner;
 use crate::ui::layout::{HitTarget, LayoutMap};
+
+pub(super) struct ListClick {
+    at: Instant,
+    position: (u16, u16),
+    area: FocusArea,
+    target: PanelTarget,
+}
 
 /// Handle mouse click, double-click, and hover wheel scroll using `LayoutMap`.
 pub fn handle_mouse(
@@ -18,14 +25,14 @@ pub fn handle_mouse(
     loader: &MiseLoader,
     runner: &BackgroundRunner,
 ) {
-    // When an overlay is open, clicking outside closes it; wheel scrolls selection where applicable
-    if matches!(
-        state.overlay,
-        Overlay::Invalidated(_) | Overlay::InvalidatedEnv(_)
-    ) {
-        return;
-    }
     if !matches!(state.overlay, Overlay::None) {
+        state.last_click = None;
+        if matches!(
+            state.overlay,
+            Overlay::Invalidated(_) | Overlay::InvalidatedEnv(_)
+        ) {
+            return;
+        }
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some(ov_rect) = layout.overlay_area
@@ -116,11 +123,33 @@ fn handle_left_click(
     loader: &MiseLoader,
     runner: &BackgroundRunner,
 ) {
-    let now = Instant::now();
-    let is_double_click = state.last_click.is_some_and(|(at, lc, lr)| {
-        lc == col && lr == row && now.saturating_duration_since(at) <= DOUBLE_CLICK_WINDOW
-    });
-    state.last_click = Some((now, col, row));
+    let previous = state.last_click.take();
+    let double_click = |state: &mut AppState, panel: Panel| {
+        let target = panel_target(state, panel, false).or_else(|| {
+            if panel != Panel::Tasks {
+                return None;
+            }
+            let row = state.task_rows.get(state.list_states.tasks.selected()?)?;
+            Some(PanelTarget::Group(row.group_key()?.to_owned()))
+        });
+        let Some(target) = target else {
+            return false;
+        };
+        let now = Instant::now();
+        let matched = previous.is_some_and(|click| {
+            click.position == (col, row)
+                && click.area == state.focus
+                && click.target == target
+                && now.saturating_duration_since(click.at) <= DOUBLE_CLICK_WINDOW
+        });
+        state.last_click = Some(ListClick {
+            at: now,
+            position: (col, row),
+            area: state.focus,
+            target,
+        });
+        matched
+    };
 
     let list_offset = layout
         .sidebar_panels
@@ -164,7 +193,7 @@ fn handle_left_click(
                     state.detail_scroll.scroll_top();
                     state.preload_selected_content();
                     crate::app::reducer::ensure_active_data_loaded(state, loader);
-                    if is_double_click {
+                    if double_click(state, panel) {
                         let dbl_action = match panel {
                             Panel::Tasks => Action::TaskRunBackground,
                             Panel::Tools => Action::ToolUpgradeSelected,
@@ -182,14 +211,13 @@ fn handle_left_click(
             state.focus = FocusArea::Log;
             if let Some(idx) = row_index {
                 let offset = state.list_states.jobs.offset();
-                let len = state.current_list_len(Panel::Jobs);
-                if len > 0 {
-                    let target = (offset + idx).min(len - 1);
+                let target = offset + idx;
+                if target < state.current_list_len(Panel::Jobs) {
                     state.list_states.jobs.select(Some(target));
                     if let Some(entry) = state.selected_command_log_entry() {
                         state.selected_job_id = entry.job_id;
                     }
-                    if is_double_click {
+                    if double_click(state, Panel::Jobs) {
                         apply_action(state, Action::JobInspect, loader, runner);
                     }
                 }

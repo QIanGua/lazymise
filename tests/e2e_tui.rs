@@ -64,12 +64,14 @@ case " $* " in
     *" run long "*|*" run build "*|*" install "*) echo "ready $*"; PATH=/bin:/usr/bin; exec sleep 10 ;;
     *" set --file "*) for arg in "$@"; do last=$arg; done; printf '%s\n' "$last" > saved-env ;;
     *" audit --json "*) echo audit >> audits; exit 7 ;;
+    *" -E bad-config config ls "*) echo 'mise.toml:3: API_TOKEN="private-fixture"' >&2; exit 9 ;;
+    *" -E bad-json config ls "*) echo '"API_TOKEN=private-fixture"' ;;
     *" -E bad-env env --json-extended "*|*" -E bad-path env --paths "*|*" -E bad-redacted env --redacted "*) echo "API_TOKEN=private-fixture" >&2; exit 9 ;;
     *" -E bad-output env --redacted "*) echo '"API_TOKEN=private-fixture"' ;;
     *" -E bad-"*" env --paths "*) exit 0 ;;
     *" -E bad-"*) echo '{}' ;;
     *" -E partial vars --json "*) echo "API_TOKEN=private-fixture" >&2; exit 7 ;;
-    *" -E partial trust --show "*) exit 7 ;;
+    *" -E partial trust --show "*) echo "API_TOKEN=private-fixture" >&2; exit 7 ;;
     *" -E partial config ls "*) printf '[]\n' ;;
     *" -E partial env --paths "*) exit 0 ;;
     *" -E partial env "*) printf '{}\n' ;;
@@ -2211,11 +2213,9 @@ fn review_failed_subqueries_and_explicit_audit() {
                 "trust --show"
             };
             assert!(log.command.ends_with(suffix), "{log:?}");
-            if data.domain == Domain::Env {
-                assert!(!log.summary.as_deref().unwrap().contains("private-fixture"));
-                assert!(matches!(&data.payload, MisePayload::Error { message, .. }
-                    if message.contains("vars --json") && message.contains('7') && !message.contains("private-fixture")));
-            }
+            assert!(!log.summary.as_deref().unwrap().contains("private-fixture"));
+            assert!(matches!(&data.payload, MisePayload::Error { message, .. }
+                if message.contains(suffix) && message.contains('7') && !message.contains("private-fixture")));
             assert!(matches!(log.status, JobStatus::Failed { code: 7, .. }));
             failures += 1;
         }
@@ -2237,6 +2237,76 @@ fn review_failed_subqueries_and_explicit_audit() {
     let registry = render_frame(&mut app, 160, 40);
     assert!(registry.contains("Registry failed"));
     assert!(!registry.contains("No registry tools matched"));
+}
+
+#[test]
+fn review_job_links_end_on_task_replacement_or_failed_refresh() {
+    if run_isolated() {
+        return;
+    }
+    for failed in [false, true] {
+        let (mut app, rx) = make_offline_app(Panel::Tasks);
+        let generation = app.state.generation;
+        let update = |payload| {
+            AppEvent::MiseData(MiseDataEvent {
+                generation,
+                domain: Domain::Tasks,
+                payload,
+                log_entry: None,
+            })
+        };
+        let list = |source: &str| {
+            MisePayload::Tasks(vec![MiseTask {
+                name: "long".into(),
+                source: source.into(),
+                ..Default::default()
+            }])
+        };
+        app.handle_event(update(list("a.toml")));
+        app.handle_event(key(KeyCode::Enter));
+        let id = app.state.selected_job_id.unwrap();
+        await_job(&mut app, &rx, id, Some("run long"));
+        app.handle_event(update(list("a.toml")));
+        assert_eq!(app.state.selected_task_job().unwrap().id, id);
+        if failed {
+            app.handle_event(update(MisePayload::Error {
+                message: "offline".into(),
+                target: None,
+            }));
+            app.handle_event(update(list("a.toml")));
+        } else {
+            app.handle_event(update(list("b.toml")));
+        }
+        app.state.list_states.tasks.select(Some(1));
+        assert_eq!(app.state.selected_task().unwrap().name, "long");
+        assert!(app.state.selected_task_job().is_none());
+        app.handle_event(key(KeyCode::Char('K')));
+        assert_eq!(app.state.jobs[&id].status, JobStatus::Running);
+        app.state.detail_scroll.viewport_height = 1;
+        app.state.detail_scroll.scroll_top();
+        app.handle_event(AppEvent::Runner(RunnerEvent::Output {
+            job_id: id,
+            line: JobOutputLine {
+                text: "old output".into(),
+                is_stderr: false,
+            },
+            overwrite_last: false,
+        }));
+        assert_eq!(app.state.detail_scroll.offset, 0);
+        app.handle_event(key(KeyCode::Char('r')));
+        assert_eq!(app.state.jobs.len(), 1);
+        assert!(matches!(app.state.overlay, Overlay::None));
+        app.handle_event(key(KeyCode::Char('5')));
+        app.state.list_states.jobs.select(Some(0));
+        app.handle_event(key(KeyCode::Char('r')));
+        assert_eq!(app.state.jobs.len(), 1);
+        assert!(matches!(app.state.overlay, Overlay::None));
+        assert!(render_frame(&mut app, 140, 40).contains("old output"));
+        app.state.task_history_cache.insert("long".into(), vec![]);
+        app.handle_event(key(KeyCode::Char('K')));
+        await_job(&mut app, &rx, id, None);
+        assert!(app.state.task_history_cache.contains_key("long"));
+    }
 }
 
 #[test]
@@ -3334,6 +3404,84 @@ fn review_tool_and_service_feedback_requires_current_data() {
 }
 
 #[test]
+fn review_double_click_needs_two_hits_on_the_same_object() {
+    if run_isolated() {
+        return;
+    }
+    let (mut app, _rx) = make_offline_app(Panel::Env);
+    let generation = app.state.generation;
+    app.state
+        .domain_states
+        .mark_loading(Domain::Env, generation);
+    render_frame(&mut app, 140, 40);
+    let env = app
+        .layout_map
+        .sidebar_panels
+        .iter()
+        .find(|(p, _, _)| *p == Panel::Env)
+        .unwrap()
+        .2;
+    app.handle_event(click(env.x, env.y));
+    app.handle_event(AppEvent::MiseData(MiseDataEvent {
+        generation,
+        domain: Domain::Env,
+        payload: MisePayload::Env {
+            extended: BTreeMap::from([(
+                "API_TOKEN".into(),
+                EnvExtendedEntry {
+                    value: "private-fixture".into(),
+                    source: None,
+                    tool: None,
+                },
+            )]),
+            redacted_keys: BTreeSet::from(["API_TOKEN".into()]),
+            paths: vec![],
+            vars: BTreeMap::new(),
+        },
+        log_entry: None,
+    }));
+    app.handle_event(click(env.x, env.y));
+    assert!(!app.state.is_env_revealed("API_TOKEN"));
+    app.handle_event(click(env.x, env.y));
+    assert!(app.state.is_env_revealed("API_TOKEN"));
+
+    app.handle_event(key(KeyCode::Char('1')));
+    app.handle_event(AppEvent::MiseData(MiseDataEvent {
+        generation,
+        domain: Domain::Tasks,
+        payload: MisePayload::Tasks(
+            ["alpha", "ship"]
+                .into_iter()
+                .map(|name| MiseTask {
+                    name: name.into(),
+                    interactive: true,
+                    ..Default::default()
+                })
+                .collect(),
+        ),
+        log_entry: None,
+    }));
+    render_frame(&mut app, 140, 40);
+    let tasks = app
+        .layout_map
+        .sidebar_panels
+        .iter()
+        .find(|(p, _, _)| *p == Panel::Tasks)
+        .unwrap()
+        .2;
+    app.handle_event(click(tasks.x, tasks.y + 1));
+    assert_eq!(app.state.selected_task().unwrap().name, "alpha");
+    *app.state.list_states.tasks.offset_mut() = 1;
+    app.handle_event(click(tasks.x, tasks.y + 1));
+    assert_eq!(app.state.selected_task().unwrap().name, "ship");
+    assert!(app.state.pending_foreground().is_none());
+    app.handle_event(click(tasks.x, tasks.y + 1));
+    assert!(
+        matches!(app.state.pending_foreground(), Some(ForegroundRequest::RunTask { name, .. }) if name == "ship")
+    );
+}
+
+#[test]
 fn review_task_refresh_preserves_identity_and_breaks_double_clicks() {
     if run_isolated() {
         return;
@@ -3462,16 +3610,18 @@ fn review_env_failures_hide_diagnostics_and_retain_status() {
     }
     let (mut app, rx) = make_offline_app(Panel::Env);
     app.state.show_internal_commands = true;
-    for (profile, command, code) in [
-        ("bad-env", "env --json-extended", 9),
-        ("bad-path", "env --paths", 9),
-        ("bad-redacted", "env --redacted --json", 9),
-        ("bad-output", "env --redacted --json", 0),
+    for (domain, profile, command, code) in [
+        (Domain::Env, "bad-env", "env --json-extended", 9),
+        (Domain::Env, "bad-path", "env --paths", 9),
+        (Domain::Env, "bad-redacted", "env --redacted --json", 9),
+        (Domain::Env, "bad-output", "env --redacted --json", 0),
+        (Domain::Config, "bad-config", "config ls --json", 9),
+        (Domain::Config, "bad-json", "config ls --json", 0),
     ] {
         let generation = app.loader.next_generation();
         app.state.generation = generation;
         app.loader
-            .request_domain(generation, Some(profile.into()), Domain::Env, None);
+            .request_domain(generation, Some(profile.into()), domain, None);
         loop {
             let event = rx.recv_timeout(Duration::from_secs(5)).unwrap();
             if let AppEvent::MiseData(data) = &event
@@ -3487,11 +3637,19 @@ fn review_env_failures_hide_diagnostics_and_retain_status() {
                 break;
             }
         }
-        let error = app.state.domain_error(Domain::Env).unwrap();
+        let error = app.state.domain_error(domain).unwrap();
         assert!(error.contains(command) && !error.contains("private-fixture"));
+        assert!(error.contains(if code == 0 {
+            "invalid output"
+        } else {
+            "exited 9"
+        }));
         assert!(!render_frame(&mut app, 140, 40).contains("private-fixture"));
     }
-    assert_eq!(app.state.filtered_command_log().len(), 4);
+    assert_eq!(app.state.filtered_command_log().len(), 6);
+    app.handle_event(key(KeyCode::Char('5')));
+    app.state.list_states.jobs.select(Some(0));
+    assert!(!render_frame(&mut app, 140, 40).contains("private-fixture"));
     app.state.filters.jobs = "private-fixture".into();
     assert!(app.state.filtered_command_log().is_empty());
 }
