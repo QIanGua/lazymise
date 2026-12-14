@@ -755,10 +755,13 @@ pub fn handle_overlay_key(
                                 let count = choices.len() + usize::from(!field.required);
                                 let current = selected.unwrap_or(choices.len());
                                 let next = match key.code {
-                                    KeyCode::Left => (current + count - 1) % count,
-                                    KeyCode::Right | KeyCode::Char(' ') => {
-                                        (current.min(count - 1) + 1) % count
+                                    KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+                                        if field.required && selected.is_none() =>
+                                    {
+                                        0
                                     }
+                                    KeyCode::Left => (current + count - 1) % count,
+                                    KeyCode::Right | KeyCode::Char(' ') => (current + 1) % count,
                                     _ => current,
                                 };
                                 if current != next {

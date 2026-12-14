@@ -5,7 +5,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use crate::action::{Action, FocusArea, Panel};
 use crate::app::overlay::handle_overlay_key;
 use crate::app::reducer::{PanelTarget, apply_action, move_panel_selection, row_target};
-use crate::app::state::{AppState, DOUBLE_CLICK_WINDOW, Overlay};
+use crate::app::state::{AppState, ArgsFocus, DOUBLE_CLICK_WINDOW, Overlay};
 use crate::mise::loader::MiseLoader;
 use crate::runner::BackgroundRunner;
 use crate::ui::layout::{HitTarget, LayoutMap};
@@ -42,13 +42,20 @@ pub fn handle_mouse(
                     state.dirty = true;
                 }
             }
-            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
-                if !matches!(state.overlay, Overlay::TaskArgsForm { .. }) =>
-            {
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                let (up, down) = match &state.overlay {
+                    Overlay::TaskArgsForm { fields, focus, .. } => {
+                        if fields.is_empty() || matches!(focus, ArgsFocus::History(_)) {
+                            return;
+                        }
+                        (KeyCode::BackTab, KeyCode::Tab)
+                    }
+                    _ => (KeyCode::Up, KeyCode::Down),
+                };
                 let code = if ev.kind == MouseEventKind::ScrollDown {
-                    KeyCode::Down
+                    down
                 } else {
-                    KeyCode::Up
+                    up
                 };
                 handle_overlay_key(
                     state,

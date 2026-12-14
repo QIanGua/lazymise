@@ -1545,17 +1545,17 @@ mod tests {
     }
 
     #[test]
-    fn required_choice_starts_at_the_directional_end_and_handles_no_choices() {
+    fn required_choice_starts_at_first_then_cycles_and_handles_no_choices() {
         use state::{ArgField, ArgFieldKind, ArgsFocus, TextInput};
 
         let (mut app, _rx) = test_app();
-        for (code, index) in [
-            (KeyCode::Right, 0),
-            (KeyCode::Char(' '), 0),
-            (KeyCode::Left, 1),
+        for (code, second) in [
+            (KeyCode::Right, 1),
+            (KeyCode::Char(' '), 1),
+            (KeyCode::Left, 2),
         ] {
-            for choices in [vec![], vec!["prod".into(), "dev".into()]] {
-                let expected = (!choices.is_empty()).then_some(index);
+            for choices in [vec![], vec!["prod".into(), "dev".into(), "test".into()]] {
+                let empty = choices.is_empty();
                 app.state.overlay = Overlay::TaskArgsForm {
                     task_name: "ship".into(),
                     background: false,
@@ -1576,15 +1576,79 @@ mod tests {
                     recent_args: vec![],
                     focus: ArgsFocus::Field(0),
                 };
-                app.handle_event(key(code));
-                let Overlay::TaskArgsForm { fields, .. } = &app.state.overlay else {
-                    panic!("task arguments form should stay open");
-                };
-                assert!(
-                    matches!(fields[0].kind, ArgFieldKind::Choice { selected, .. } if selected == expected)
-                );
-                assert_eq!(fields[0].edited, expected.is_some());
+                for index in [0, second] {
+                    app.handle_event(key(code));
+                    let Overlay::TaskArgsForm { fields, .. } = &app.state.overlay else {
+                        panic!("task arguments form should stay open");
+                    };
+                    let ArgFieldKind::Choice { selected, .. } = &fields[0].kind else {
+                        panic!("expected a choice field");
+                    };
+                    assert_eq!(*selected, (!empty).then_some(index));
+                    assert_eq!(fields[0].edited, !empty);
+                }
             }
+        }
+    }
+
+    #[test]
+    fn task_args_wheel_cycles_fields_without_recalling_or_clearing_args() {
+        use MouseEventKind::{ScrollDown, ScrollUp};
+        use state::{ArgField, ArgFieldKind, ArgsFocus, TextInput};
+
+        let wheel = |kind| {
+            AppEvent::Mouse(MouseEvent {
+                kind,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let (mut app, _rx) = test_app();
+        for recent_args in [vec![], vec!["previous".into()]] {
+            app.state.overlay = Overlay::TaskArgsForm {
+                task_name: "ship".into(),
+                background: false,
+                force: false,
+                fields: ["region", "channel"]
+                    .map(|name| ArgField {
+                        name: name.into(),
+                        flag: None,
+                        help: String::new(),
+                        required: false,
+                        kind: ArgFieldKind::Text,
+                        edited: false,
+                        input: TextInput::default(),
+                    })
+                    .into(),
+                extra_args: TextInput::new("draft"),
+                recent_args,
+                focus: ArgsFocus::Field(0),
+            };
+            for (kind, expected) in [
+                (ScrollUp, ArgsFocus::ExtraArgs),
+                (ScrollUp, ArgsFocus::Field(1)),
+                (ScrollUp, ArgsFocus::Field(0)),
+                (ScrollDown, ArgsFocus::Field(1)),
+                (ScrollDown, ArgsFocus::ExtraArgs),
+                (ScrollDown, ArgsFocus::Field(0)),
+            ] {
+                app.handle_event(wheel(kind));
+                assert!(matches!(
+                    &app.state.overlay,
+                    Overlay::TaskArgsForm { extra_args, focus, .. }
+                        if *focus == expected && extra_args.value == "draft"
+                ));
+            }
+        }
+        app.handle_event(key(KeyCode::Up));
+        for kind in [ScrollUp, ScrollDown] {
+            app.handle_event(wheel(kind));
+            assert!(matches!(
+                &app.state.overlay,
+                Overlay::TaskArgsForm { extra_args, focus: ArgsFocus::History(Some(0)), .. }
+                    if extra_args.value == "previous"
+            ));
         }
     }
 
