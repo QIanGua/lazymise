@@ -578,6 +578,12 @@ pub fn handle_overlay_key(
                 KeyCode::Esc => {}
                 KeyCode::Enter => {
                     let Some((chosen, _)) = filtered.into_iter().nth(selected) else {
+                        state.overlay = Overlay::ProfileSwitcher {
+                            candidates,
+                            input,
+                            selected,
+                        };
+                        state.dirty = true;
                         return true;
                     };
                     let next_profile = (chosen != "default").then_some(chosen);
@@ -745,10 +751,15 @@ pub fn handle_overlay_key(
                                     field.edited = true;
                                 }
                             }
-                            ArgFieldKind::Choice { choices, selected } => {
+                            ArgFieldKind::Choice { choices, selected } if !choices.is_empty() => {
                                 let count = choices.len() + usize::from(!field.required);
                                 let current = selected.unwrap_or(choices.len());
                                 let next = match key.code {
+                                    KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+                                        if field.required && selected.is_none() =>
+                                    {
+                                        0
+                                    }
                                     KeyCode::Left => (current + count - 1) % count,
                                     KeyCode::Right | KeyCode::Char(' ') => (current + 1) % count,
                                     _ => current,
@@ -758,6 +769,7 @@ pub fn handle_overlay_key(
                                     *selected = (next < choices.len()).then_some(next);
                                 }
                             }
+                            ArgFieldKind::Choice { .. } => {}
                             ArgFieldKind::Text => {
                                 let protected = state.known_sensitive_field(&task_name, field);
                                 field.edited |= handle_text_input(&mut field.input, key);

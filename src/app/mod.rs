@@ -1545,6 +1545,172 @@ mod tests {
     }
 
     #[test]
+    fn required_choice_starts_at_first_then_cycles_and_handles_no_choices() {
+        use state::{ArgField, ArgFieldKind, ArgsFocus, TextInput};
+
+        let (mut app, _rx) = test_app();
+        for (code, second) in [
+            (KeyCode::Right, 1),
+            (KeyCode::Char(' '), 1),
+            (KeyCode::Left, 2),
+        ] {
+            for choices in [vec![], vec!["prod".into(), "dev".into(), "test".into()]] {
+                let empty = choices.is_empty();
+                app.state.overlay = Overlay::TaskArgsForm {
+                    task_name: "ship".into(),
+                    background: false,
+                    force: false,
+                    fields: vec![ArgField {
+                        name: "region".into(),
+                        flag: None,
+                        help: String::new(),
+                        required: true,
+                        kind: ArgFieldKind::Choice {
+                            choices,
+                            selected: None,
+                        },
+                        edited: false,
+                        input: TextInput::default(),
+                    }],
+                    extra_args: TextInput::default(),
+                    recent_args: vec![],
+                    focus: ArgsFocus::Field(0),
+                };
+                for index in [0, second] {
+                    app.handle_event(key(code));
+                    let Overlay::TaskArgsForm { fields, .. } = &app.state.overlay else {
+                        panic!("task arguments form should stay open");
+                    };
+                    let ArgFieldKind::Choice { selected, .. } = &fields[0].kind else {
+                        panic!("expected a choice field");
+                    };
+                    assert_eq!(*selected, (!empty).then_some(index));
+                    assert_eq!(fields[0].edited, !empty);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn task_args_wheel_cycles_fields_without_recalling_or_clearing_args() {
+        use MouseEventKind::{ScrollDown, ScrollUp};
+        use state::{ArgField, ArgFieldKind, ArgsFocus, TextInput};
+
+        let wheel = |kind| {
+            AppEvent::Mouse(MouseEvent {
+                kind,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let (mut app, _rx) = test_app();
+        for recent_args in [vec![], vec!["previous".into()]] {
+            app.state.overlay = Overlay::TaskArgsForm {
+                task_name: "ship".into(),
+                background: false,
+                force: false,
+                fields: ["region", "channel"]
+                    .map(|name| ArgField {
+                        name: name.into(),
+                        flag: None,
+                        help: String::new(),
+                        required: false,
+                        kind: ArgFieldKind::Text,
+                        edited: false,
+                        input: TextInput::default(),
+                    })
+                    .into(),
+                extra_args: TextInput::new("draft"),
+                recent_args,
+                focus: ArgsFocus::Field(0),
+            };
+            for (kind, expected) in [
+                (ScrollUp, ArgsFocus::ExtraArgs),
+                (ScrollUp, ArgsFocus::Field(1)),
+                (ScrollUp, ArgsFocus::Field(0)),
+                (ScrollDown, ArgsFocus::Field(1)),
+                (ScrollDown, ArgsFocus::ExtraArgs),
+                (ScrollDown, ArgsFocus::Field(0)),
+            ] {
+                app.handle_event(wheel(kind));
+                assert!(matches!(
+                    &app.state.overlay,
+                    Overlay::TaskArgsForm { extra_args, focus, .. }
+                        if *focus == expected && extra_args.value == "draft"
+                ));
+            }
+        }
+        app.handle_event(key(KeyCode::Up));
+        for kind in [ScrollUp, ScrollDown] {
+            app.handle_event(wheel(kind));
+            assert!(matches!(
+                &app.state.overlay,
+                Overlay::TaskArgsForm { extra_args, focus: ArgsFocus::History(Some(0)), .. }
+                    if extra_args.value == "previous"
+            ));
+        }
+    }
+
+    #[test]
+    fn task_args_wheel_preserves_draft_and_keyboard_recalls_history() {
+        use state::{ArgsFocus, TextInput};
+
+        let (mut app, _rx) = test_app();
+        app.state.overlay = Overlay::TaskArgsForm {
+            task_name: "ship".into(),
+            background: false,
+            force: false,
+            fields: vec![],
+            extra_args: TextInput::new("draft"),
+            recent_args: vec!["previous".into()],
+            focus: ArgsFocus::ExtraArgs,
+        };
+        for kind in [MouseEventKind::ScrollUp, MouseEventKind::ScrollDown] {
+            app.handle_event(AppEvent::Mouse(MouseEvent {
+                kind,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            }));
+            assert!(matches!(
+                &app.state.overlay,
+                Overlay::TaskArgsForm { extra_args, focus: ArgsFocus::ExtraArgs, .. }
+                    if extra_args.value == "draft"
+            ));
+        }
+        app.handle_event(key(KeyCode::Up));
+        assert!(matches!(
+            &app.state.overlay,
+            Overlay::TaskArgsForm { extra_args, focus: ArgsFocus::History(Some(0)), .. }
+                if extra_args.value == "previous"
+        ));
+    }
+
+    #[test]
+    fn profile_switcher_enter_without_a_selected_candidate_keeps_it_open() {
+        use state::TextInput;
+
+        let (mut app, _rx) = test_app();
+        app.state.overlay = Overlay::ProfileSwitcher {
+            candidates: vec!["default".into(), "dev".into()],
+            input: TextInput::new("zzz"),
+            selected: 1,
+        };
+        app.state.dirty = false;
+
+        app.handle_event(key(KeyCode::Enter));
+
+        assert!(matches!(
+            &app.state.overlay,
+            Overlay::ProfileSwitcher { candidates, input, selected: 1 }
+                if candidates == &["default", "dev"] && input.value == "zzz"
+        ));
+        assert!(app.state.dirty);
+        assert_eq!(app.state.profile, None);
+    }
+
+    #[test]
     fn review_optional_choices_can_be_left_unset() {
         use crate::mise::schema::{TaskUsageSpec, UsageArg, UsageCmd, UsageFlag};
         let (mut app, _rx) = test_app();
