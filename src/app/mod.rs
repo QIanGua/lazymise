@@ -928,6 +928,9 @@ mod tests {
         assert!(app.state.generation > gen_before);
 
         // 5. Config -> Services moves selected_daemon_idx and treats "active" as running
+        app.state
+            .domain_states
+            .finish(Domain::Daemons, None, app.state.generation, None);
         app.state.config_vm.daemons = vec![
             crate::mise::schema::DaemonEntry {
                 name: "postgres".into(),
@@ -1596,6 +1599,199 @@ mod tests {
         app.handle_event(key(KeyCode::Enter));
         assert!(
             matches!(app.state.take_foreground_request(),Some(ForegroundRequest::RunTask{args,..}) if args==["x","y","--no-cache","--format"])
+        );
+    }
+
+    #[test]
+    fn review_changed_fields_cannot_replace_edits_with_defaults() {
+        use serde_json::json;
+        for (old, new) in [
+            (
+                json!({"name":"target","long":"target","arg":{"choices":["staging","prod"]}}),
+                json!([{"name":"target","long":"target","arg":{"choices":["prod"],"default":"prod"}}]),
+            ),
+            (
+                json!({"name":"cache","long":"cache","default":true,"negate":"--no-cache"}),
+                json!([{"name":"cache","long":"cache","default":true}]),
+            ),
+            (json!({"name":"region","long":"region","arg":{}}), json!([])),
+            (
+                json!({"name":"region","long":"region","arg":{}}),
+                json!([{"name":"region","long":"region"}]),
+            ),
+            (
+                json!({"name":"region","long":"region","arg":{}}),
+                json!([{"name":"area","long":"area","arg":{}}]),
+            ),
+        ] {
+            let (mut app, _rx) = test_app();
+            let make_task = |flags| {
+                serde_json::from_value::<MiseTask>(json!({
+                    "name":"deploy","interactive":true,"usage_spec":{"cmd":{"flags":flags}}
+                }))
+                .unwrap()
+            };
+            app.state.tasks.push(make_task(json!([old])));
+            app.state.rebuild_task_rows();
+            app.state.list_states.tasks.select(Some(1));
+            for code in [KeyCode::Char('A'), KeyCode::Right, KeyCode::Char('x')] {
+                app.handle_event(key(code));
+            }
+            reducer::trigger_hot_reload(&mut app.state, &app.loader, false);
+            let task = make_task(new);
+            for (domain, payload, log_entry) in [
+                (Domain::Tasks, MisePayload::Tasks(vec![task.clone()]), None),
+                (
+                    Domain::TaskInfo,
+                    MisePayload::TaskInfo {
+                        task_name: "deploy".into(),
+                        task: Box::new(task),
+                    },
+                    Some(request_log(&app, Domain::TaskInfo, "deploy")),
+                ),
+            ] {
+                app.handle_event(AppEvent::MiseData(MiseDataEvent {
+                    generation: app.state.generation,
+                    domain,
+                    payload,
+                    log_entry,
+                }));
+            }
+            app.handle_event(key(KeyCode::Enter));
+            assert!(matches!(app.state.overlay, Overlay::Invalidated(_)));
+            assert!(app.state.pending_foreground().is_none() && app.state.jobs.is_empty());
+        }
+    }
+
+    #[test]
+    fn review_generate_waits_for_global_new_definition_and_checks_source() {
+        for required in [false, true] {
+            let (mut app, _rx) = test_app();
+            app.state.active_panel = Panel::Config;
+            let mut task = MiseTask {
+                name: "new".into(),
+                global: true,
+                usage: "new [args]".into(),
+                source: "global.toml".into(),
+                ..Default::default()
+            };
+            app.state.tasks.push(task.clone());
+            app.state.templates.push(crate::model::WorkspaceTemplate {
+                name: "rust".into(),
+                path: app.state.workdir.clone(),
+                files: vec![],
+                mise_toml_preview: String::new(),
+            });
+            app.state
+                .domain_states
+                .finish(Domain::Templates, None, 1, None);
+            for code in [KeyCode::Char('g'), KeyCode::Up, KeyCode::Enter] {
+                app.handle_event(key(code));
+            }
+            assert!(matches!(app.state.overlay, Overlay::GenerateMenu { .. }));
+            let mut detail = task.clone();
+            if required {
+                detail.usage_spec = Some(
+                    serde_json::from_value(
+                        serde_json::json!({"cmd":{"args":[{"name":"dest","required":true}]}}),
+                    )
+                    .unwrap(),
+                );
+            }
+            app.handle_event(AppEvent::MiseData(MiseDataEvent {
+                generation: 1,
+                domain: Domain::TaskInfo,
+                log_entry: Some(request_log(&app, Domain::TaskInfo, "new")),
+                payload: MisePayload::TaskInfo {
+                    task_name: "new".into(),
+                    task: Box::new(detail),
+                },
+            }));
+            app.handle_event(key(KeyCode::Enter));
+            if required {
+                assert!(!matches!(
+                    app.state.overlay,
+                    Overlay::TemplateScaffold { .. } | Overlay::Confirm { .. }
+                ));
+            } else {
+                assert!(matches!(
+                    app.state.overlay,
+                    Overlay::TemplateScaffold { .. }
+                ));
+                task.source = "other.toml".into();
+                app.handle_event(AppEvent::MiseData(MiseDataEvent {
+                    generation: 1,
+                    domain: Domain::Tasks,
+                    log_entry: None,
+                    payload: MisePayload::Tasks(vec![task]),
+                }));
+                app.handle_event(key(KeyCode::Enter));
+                assert!(matches!(app.state.overlay, Overlay::Invalidated(_)));
+            }
+            assert!(app.state.pending_foreground().is_none() && app.state.jobs.is_empty());
+        }
+    }
+
+    #[test]
+    fn review_completed_run_invalidates_only_inflight_embedded_history() {
+        let (mut app, _rx) = test_app();
+        let task = MiseTask {
+            name: "ship".into(),
+            history: Some(crate::mise::schema::TaskHistorySummary {
+                runs: 17,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        app.state.domain_states.mark_loading(Domain::Tasks, 1);
+        reducer::request_target(&mut app.state, &app.loader, Domain::TaskInfo, "ship");
+        app.record_foreground_result(
+            &ForegroundRequest::RunTask {
+                name: "ship".into(),
+                args: vec![],
+                force: false,
+            },
+            0,
+            15,
+            false,
+        );
+        let info = |app: &App| {
+            AppEvent::MiseData(MiseDataEvent {
+                generation: 1,
+                domain: Domain::TaskInfo,
+                log_entry: Some(request_log(app, Domain::TaskInfo, "ship")),
+                payload: MisePayload::TaskInfo {
+                    task_name: "ship".into(),
+                    task: Box::new(task.clone()),
+                },
+            })
+        };
+        app.handle_event(info(&app));
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation: 1,
+            domain: Domain::Tasks,
+            log_entry: None,
+            payload: MisePayload::Tasks(vec![
+                task.clone(),
+                MiseTask {
+                    name: "test".into(),
+                    ..task.clone()
+                },
+            ]),
+        }));
+        assert!(app.state.tasks[0].history.is_none());
+        assert!(app.state.selected_task().unwrap().history.is_none());
+        assert!(app.state.task_info_cache["ship"].history.is_none());
+        assert_eq!(app.state.tasks[1].history.as_ref().unwrap().runs, 17);
+        reducer::request_target(&mut app.state, &app.loader, Domain::TaskInfo, "ship");
+        app.handle_event(info(&app));
+        assert_eq!(
+            app.state.task_info_cache["ship"]
+                .history
+                .as_ref()
+                .unwrap()
+                .runs,
+            17
         );
     }
 

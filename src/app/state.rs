@@ -267,14 +267,14 @@ pub enum EnvFormFocus {
 #[derive(Debug, Clone)]
 pub enum EnvFormMode {
     Create { key: TextInput },
-    Edit { fixed_key: String },
+    Edit { fixed_key: String, masked: bool },
 }
 
 impl EnvFormMode {
     pub fn key_str(&self) -> &str {
         match self {
             EnvFormMode::Create { key } => &key.value,
-            EnvFormMode::Edit { fixed_key } => fixed_key,
+            EnvFormMode::Edit { fixed_key, .. } => fixed_key,
         }
     }
 
@@ -285,6 +285,10 @@ impl EnvFormMode {
             target.into(),
             format!("{}={value}", self.key_str().trim()),
         ]
+    }
+
+    pub fn needs_value(&self) -> bool {
+        matches!(self, Self::Edit { masked: true, .. })
     }
 
     pub fn is_edit(&self) -> bool {
@@ -392,6 +396,12 @@ impl ArgsFocus {
         if let Some(error) = definition.error() {
             return Err((self, format!("Task info failed: {error}")));
         }
+        if state
+            .current_task(name)
+            .is_some_and(|task| state.task_definition_unresolved(task))
+        {
+            return Err((self, "Task definition unavailable. Reopen the form.".into()));
+        }
         if matches!(self, Self::History(_)) && !state.argument_metadata_ready(name) {
             return Err((
                 self,
@@ -438,9 +448,9 @@ impl ArgsFocus {
 }
 
 impl ArgField {
-    pub(super) fn preserve_input(&mut self, old: &Self) {
+    pub(super) fn preserve_input(&mut self, old: &Self) -> bool {
         if !old.edited {
-            return;
+            return true;
         }
         match (&mut self.kind, &old.kind) {
             (ArgFieldKind::Text, ArgFieldKind::Text) => self.input = old.input.clone(),
@@ -462,10 +472,14 @@ impl ArgField {
                 *selected = old_idx
                     .and_then(|i| prior.get(i))
                     .and_then(|v| choices.iter().position(|c| c == v));
+                if selected.is_none() && (old_idx.is_some() || self.required) {
+                    return false;
+                }
             }
-            _ => return,
+            _ => return false,
         }
         self.edited = true;
+        true
     }
 
     fn append_cli_args(&self, out: &mut Vec<String>) {
@@ -760,6 +774,7 @@ pub enum DomainLoadState {
     Loading {
         generation: u64,
         request_id: Option<u64>,
+        stale_summaries: BTreeSet<String>,
         has_stale_data: bool,
     },
     Ready {
@@ -866,9 +881,24 @@ impl DomainStates {
             DomainLoadState::Loading {
                 generation,
                 request_id,
+                stale_summaries: BTreeSet::new(),
                 has_stale_data,
             },
         );
+    }
+
+    pub(super) fn invalidate_task_summary(&mut self, name: &str) {
+        for key in [
+            (Domain::Tasks, None),
+            (Domain::TaskInfo, Some(name.to_owned())),
+        ] {
+            if let Some(DomainLoadState::Loading {
+                stale_summaries, ..
+            }) = self.inner.get_mut(&key)
+            {
+                stale_summaries.insert(name.to_owned());
+            }
+        }
     }
 
     pub fn finish(
@@ -877,7 +907,7 @@ impl DomainStates {
         target: Option<&str>,
         generation: u64,
         error: Option<String>,
-    ) {
+    ) -> DomainLoadState {
         let next = match error {
             Some(error) => DomainLoadState::Failed {
                 generation,
@@ -886,7 +916,9 @@ impl DomainStates {
             },
             None => DomainLoadState::Ready { generation },
         };
-        self.inner.insert((domain, target.map(str::to_owned)), next);
+        self.inner
+            .insert((domain, target.map(str::to_owned)), next)
+            .unwrap_or_default()
     }
 
     pub fn clear_loading(&mut self) {
@@ -1250,6 +1282,12 @@ impl AppState {
                 .is_sensitive(&key.replace('-', "_").to_ascii_uppercase())
     }
 
+    pub fn task_definition_unresolved(&self, task: &MiseTask) -> bool {
+        task.usage_spec.is_none()
+            && !self.task_info_cache.contains_key(&task.name)
+            && !task.usage.trim().is_empty()
+    }
+
     pub fn argument_metadata_ready(&self, name: &str) -> bool {
         let definition = self.domain_states.get_target(Domain::TaskInfo, Some(name));
         self.env_ready()
@@ -1330,6 +1368,12 @@ impl AppState {
         }
     }
 
+    pub fn mask_task_input(&self, name: &str, input: &str) -> bool {
+        !input.is_empty()
+            && !crate::runner::split_shell_words(input)
+                .is_ok_and(|args| !self.sensitive_task_args(name, &args))
+    }
+
     pub fn can_recall_args(&self, name: &str, entry: &str) -> bool {
         crate::runner::split_shell_words(entry)
             .is_ok_and(|args| !args.is_empty() && !self.known_sensitive_args(name, &args))
@@ -1381,10 +1425,18 @@ impl AppState {
         self.domain_ready(Domain::Env)
     }
 
-    pub fn env_save_error(&self, key: &str, value: &str, sensitive: bool) -> Option<&'static str> {
-        if !self.env_ready() {
+    pub fn env_save_error(
+        &self,
+        mode: &EnvFormMode,
+        value: &str,
+        sensitive: bool,
+    ) -> Option<&'static str> {
+        if mode.needs_value() || value.contains("••••") {
+            Some("Enter a new value or press Ctrl-u to explicitly clear it")
+        } else if !self.env_ready() {
             Some("Env redaction data unavailable. Wait for loading or reload before saving.")
-        } else if sensitive && !value.is_empty() && !self.env_vm.is_sensitive(key.trim()) {
+        } else if sensitive && !value.is_empty() && !self.env_vm.is_sensitive(mode.key_str().trim())
+        {
             Some("Clear the sensitive value and re-enter it for this key")
         } else {
             None
@@ -1394,7 +1446,6 @@ impl AppState {
     pub fn update_env_form(&mut self) {
         if let Overlay::EnvSetForm {
             mode,
-            value,
             sensitive_value,
             target_policy,
             target_idx,
@@ -1402,9 +1453,9 @@ impl AppState {
         } = &mut self.overlay
         {
             let sensitive_key = self.env_vm.is_sensitive(mode.key_str().trim());
-            *sensitive_value = !value.value.is_empty() && (*sensitive_value || sensitive_key);
+            *sensitive_value |= sensitive_key;
             if !mode.is_edit() && *target_policy == TargetFilePolicy::AutoRouted {
-                *target_idx = Some(usize::from(*sensitive_value || sensitive_key));
+                *target_idx = Some(usize::from(*sensitive_value));
             }
         }
     }
@@ -1428,7 +1479,8 @@ impl AppState {
         }
         let mut safe_args = args.to_vec();
         if let Some(arg) = safe_args.last_mut()
-            && let Some((k, _)) = arg.split_once('=')
+            && let Some((k, value)) = arg.split_once('=')
+            && !value.is_empty()
             && (sensitive_value || !self.env_ready() || self.env_vm.is_sensitive(k))
         {
             *arg = format!("{k}=••••••••");

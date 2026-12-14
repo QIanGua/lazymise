@@ -757,21 +757,27 @@ fn build_settings_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
 
 fn build_services_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    let has_daemons = !state.config_vm.daemons.is_empty();
-    let has_deps = !state.config_vm.deps.is_empty();
-
-    for domain in [Domain::Daemons, Domain::Deps] {
+    let unavailable = |domain| {
         if let Some(err) = state.domain_error(domain) {
-            lines.push(Line::styled(
+            Some(Line::styled(
                 format!("{domain} unavailable: {err}"),
                 theme::warning(),
-            ));
+            ))
+        } else if state.is_domain_loading(domain) {
+            Some(Line::styled(format!("Loading {domain}…"), theme::muted()))
+        } else if !state.domain_ready(domain) {
+            Some(Line::styled(format!("{domain} not loaded"), theme::muted()))
+        } else {
+            None
         }
-    }
-    if !has_daemons && !has_deps && !lines.is_empty() {
-        return lines;
-    }
-    if !has_daemons && !has_deps {
+    };
+    let daemons = unavailable(Domain::Daemons);
+    let deps = unavailable(Domain::Deps);
+    if daemons.is_none()
+        && deps.is_none()
+        && state.config_vm.daemons.is_empty()
+        && state.config_vm.deps.is_empty()
+    {
         lines.push(section_divider("DAEMONS & PROJECT DEPS", width));
         lines.extend(empty_state_lines(
             "No `[daemons]` or `[deps]` Configured",
@@ -781,71 +787,78 @@ fn build_services_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
         return lines;
     }
 
-    lines.push(section_divider(
-        &format!("DAEMONS ({})", state.config_vm.daemons.len()),
-        width,
-    ));
-    if !has_daemons {
-        lines.push(Line::from(Span::styled(
-            "  No daemons configured.",
-            theme::muted(),
-        )));
+    if let Some(message) = daemons {
+        lines.push(message);
     } else {
-        for (idx, daemon) in state.config_vm.daemons.iter().enumerate() {
-            let is_selected = idx == state.selected_daemon_idx;
-            let running = daemon.status.eq_ignore_ascii_case("running")
-                || daemon.status.eq_ignore_ascii_case("active")
-                || daemon.status.eq_ignore_ascii_case("started");
-            let (glyph, gstyle) = if running {
-                (glyphs::RUNNING, theme::success())
-            } else {
-                (glyphs::IDLE, theme::muted())
-            };
-            let pid_str = daemon.pid.map(|p| format!("  pid:{p}")).unwrap_or_default();
-            lines.push(Line::from(vec![
-                Span::styled(
-                    if is_selected { "▸ " } else { "  " },
-                    if is_selected {
-                        theme::label()
-                    } else {
-                        theme::muted()
-                    },
-                ),
-                Span::styled(format!("{glyph} "), gstyle),
-                Span::styled(
-                    pad_display_width(&daemon.name, 18),
-                    if is_selected {
-                        theme::label()
-                    } else {
-                        theme::section_header()
-                    },
-                ),
-                Span::styled(format!(" {:<10}", daemon.status), gstyle),
-                Span::styled(pid_str, theme::muted()),
-                if let Some(url) = &daemon.url {
-                    Span::styled(format!("  {url}"), theme::accent())
+        lines.push(section_divider(
+            &format!("DAEMONS ({})", state.config_vm.daemons.len()),
+            width,
+        ));
+        if state.config_vm.daemons.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "  No daemons configured.",
+                theme::muted(),
+            )));
+        } else {
+            for (idx, daemon) in state.config_vm.daemons.iter().enumerate() {
+                let is_selected = idx == state.selected_daemon_idx;
+                let running = daemon.status.eq_ignore_ascii_case("running")
+                    || daemon.status.eq_ignore_ascii_case("active")
+                    || daemon.status.eq_ignore_ascii_case("started");
+                let (glyph, gstyle) = if running {
+                    (glyphs::RUNNING, theme::success())
                 } else {
-                    Span::raw("")
-                },
-            ]));
-            if let Some(cmd) = &daemon.command {
-                lines.push(Line::from(Span::styled(
-                    format!(
-                        "      $ {}",
-                        truncate_display(cmd, width.saturating_sub(10))
+                    (glyphs::IDLE, theme::muted())
+                };
+                let pid_str = daemon.pid.map(|p| format!("  pid:{p}")).unwrap_or_default();
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        if is_selected { "▸ " } else { "  " },
+                        if is_selected {
+                            theme::label()
+                        } else {
+                            theme::muted()
+                        },
                     ),
-                    theme::muted(),
-                )));
+                    Span::styled(format!("{glyph} "), gstyle),
+                    Span::styled(
+                        pad_display_width(&daemon.name, 18),
+                        if is_selected {
+                            theme::label()
+                        } else {
+                            theme::section_header()
+                        },
+                    ),
+                    Span::styled(format!(" {:<10}", daemon.status), gstyle),
+                    Span::styled(pid_str, theme::muted()),
+                    if let Some(url) = &daemon.url {
+                        Span::styled(format!("  {url}"), theme::accent())
+                    } else {
+                        Span::raw("")
+                    },
+                ]));
+                if let Some(cmd) = &daemon.command {
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "      $ {}",
+                            truncate_display(cmd, width.saturating_sub(10))
+                        ),
+                        theme::muted(),
+                    )));
+                }
             }
         }
     }
-
     lines.push(Line::from(""));
+    if let Some(message) = deps {
+        lines.push(message);
+        return lines;
+    }
     lines.push(section_divider(
         &format!("PROJECT DEPS ({})", state.config_vm.deps.len()),
         width,
     ));
-    if !has_deps {
+    if state.config_vm.deps.is_empty() {
         lines.push(Line::from(Span::styled(
             "  No deps providers configured.",
             theme::muted(),

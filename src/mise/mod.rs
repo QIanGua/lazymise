@@ -514,8 +514,8 @@ impl MiseClient {
 
     /// Query `mise daemons --json`; returns an empty list silently when `[daemons]` is unconfigured.
     pub fn daemons_with_output(&self) -> Result<(Vec<DaemonEntry>, MiseExecOutput)> {
-        let out = self.run_raw(&["daemons", "--json"], HOT_TIMEOUT)?;
-        if out.exit_code != 0 || out.stdout.trim().is_empty() {
+        let out = self.run_checked(&["daemons", "--json"], HOT_TIMEOUT)?;
+        if out.stdout.trim().is_empty() {
             return Ok((Vec::new(), out));
         }
         let entries = parse_daemons_json(&out.stdout);
@@ -532,10 +532,7 @@ impl MiseClient {
 
     /// Query `mise deps --list`; returns an empty list silently when no providers are configured.
     pub fn deps_list_with_output(&self) -> Result<(Vec<DepEntry>, MiseExecOutput)> {
-        let out = self.run_raw(&["deps", "--list"], HOT_TIMEOUT)?;
-        if out.exit_code != 0 {
-            return Ok((Vec::new(), out));
-        }
+        let out = self.run_checked(&["deps", "--list"], HOT_TIMEOUT)?;
         let entries = parse_deps_list(&out.stdout);
         Ok((entries, out))
     }

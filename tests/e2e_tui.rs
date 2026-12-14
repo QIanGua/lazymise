@@ -69,6 +69,7 @@ case " $* " in
     *" -E partial env --paths "*) exit 0 ;;
     *" -E partial env "*) printf '{}\n' ;;
     *" run "*) { pwd -P; printf '%s\n' "$@"; } >> calls ;;
+    *" -E empty deps --list "*) echo 'No deps providers found' ;;
     *" -E empty "*"env --redacted"*) printf '{}\n' ;;
     *" -E empty "*) printf '[]\n' ;;
     *" env --json-extended "*) read -r pair < saved-env || exit 7; printf '{"%s":{"value":"%s"}}\n' "${pair%%=*}" "${pair#*=}" ;;
@@ -1825,12 +1826,16 @@ fn review_query_failures_and_successful_empty_results() {
     assert!(client.vars().is_err());
     assert!(client.trust_show().is_err());
     assert!(client.lock_dry_run().is_err());
+    assert!(client.daemons().is_err());
+    assert!(client.deps_list().is_err());
     client.set_profile(Some("empty".into()));
     assert!(client.task_history(Some("deploy")).unwrap().is_empty());
     assert!(client.registry().unwrap().is_empty());
     assert!(client.config_explain().unwrap().is_empty());
     assert!(client.settings_extended().unwrap().is_empty());
     assert!(client.env_redacted().unwrap().is_empty());
+    assert!(client.daemons().unwrap().is_empty());
+    assert!(client.deps_list().unwrap().is_empty());
 }
 
 #[test]
@@ -2948,5 +2953,309 @@ fn review_generate_hints_follow_the_selected_target() {
         let frame = render_frame(&mut app, 140, 40);
         assert!(frame.contains(&format!("Outputs: {hint}")), "{frame}");
         app.handle_event(key(KeyCode::Down));
+    }
+}
+
+#[test]
+fn review_option_edits_cannot_expose_or_launch_masked_arguments() {
+    if run_isolated() {
+        return;
+    }
+    let (mut app, _rx) = make_offline_app(Panel::Tasks);
+    seed_full_workspace(&mut app);
+    let task = MiseTask {
+        name: "ship".into(),
+        ..Default::default()
+    };
+    app.state.tasks = vec![task.clone()];
+    app.state.task_info_cache.insert("ship".into(), task);
+    app.state.rebuild_task_rows();
+    app.state.list_states.tasks.select(Some(1));
+    app.state.task_history_cache.insert(
+        "ship".into(),
+        vec![TaskHistoryEntry {
+            args: vec!["--tok".into()],
+            ..Default::default()
+        }],
+    );
+    for recalled in [false, true] {
+        app.handle_event(key(KeyCode::Char('A')));
+        if recalled {
+            app.handle_event(key(KeyCode::Up));
+            send_str(&mut app, "en=private-fixture");
+        } else {
+            app.handle_event(ctrl('b'));
+            send_str(&mut app, "--token private-fixture");
+        }
+        assert!(!render_frame(&mut app, 140, 40).contains("private-fixture"));
+        app.handle_event(key(KeyCode::Home));
+        for _ in 0..7 {
+            app.handle_event(key(KeyCode::Right));
+        }
+        app.handle_event(key(KeyCode::Backspace));
+        assert!(!render_frame(&mut app, 140, 40).contains("private-fixture"));
+        app.handle_event(key(KeyCode::Enter));
+        assert!(matches!(app.state.overlay, Overlay::Invalidated(_)));
+        assert!(app.state.jobs.is_empty() && app.state.pending_foreground().is_none());
+        app.handle_event(key(KeyCode::Esc));
+    }
+    app.handle_event(key(KeyCode::Char('A')));
+    send_str(&mut app, "--token private-fixture");
+    app.handle_event(ctrl('u'));
+    app.handle_event(ctrl('b'));
+    send_str(&mut app, "--target staging");
+    app.handle_event(key(KeyCode::Enter));
+    assert!(
+        matches!(app.state.pending_foreground(),Some(ForegroundRequest::RunTask{args,..}) if args == &["--target","staging"])
+    );
+}
+
+#[test]
+fn review_empty_env_drafts_keep_protection_and_require_explicit_clear() {
+    use lazymise::app::reducer;
+    if run_isolated() {
+        return;
+    }
+    let (mut app, rx) = make_offline_app(Panel::Env);
+    let source = app
+        .state
+        .workdir
+        .join("parent/mise.prod.toml")
+        .display()
+        .to_string();
+    for create in [true, false] {
+        let update = |generation, redacted_keys| {
+            AppEvent::MiseData(MiseDataEvent {
+                generation,
+                domain: Domain::Env,
+                log_entry: None,
+                payload: MisePayload::Env {
+                    extended: BTreeMap::from([(
+                        "CUSTOM_VALUE".into(),
+                        EnvExtendedEntry {
+                            value: "old-fixture".into(),
+                            source: Some(source.clone()),
+                            tool: None,
+                        },
+                    )]),
+                    redacted_keys,
+                    paths: vec![],
+                    vars: Default::default(),
+                },
+            })
+        };
+        app.handle_event(update(
+            app.state.generation,
+            BTreeSet::from(["CUSTOM_VALUE".into()]),
+        ));
+        if create {
+            send_str(&mut app, "aCUSTOM_VALUE");
+            app.handle_event(key(KeyCode::Tab));
+        } else {
+            app.handle_event(key(KeyCode::Char('e')));
+        }
+        reducer::trigger_hot_reload(&mut app.state, &app.loader, false);
+        send_str(&mut app, "new-fixture");
+        app.handle_event(update(app.state.generation, BTreeSet::new()));
+        let frame = render_frame(&mut app, 140, 40);
+        assert!(!frame.contains("new-fixture"));
+        assert!(frame.contains(if create {
+            "mise.local.toml"
+        } else {
+            "parent/mise.prod.toml"
+        }));
+        app.handle_event(key(KeyCode::Enter));
+        assert!(matches!(app.state.overlay, Overlay::EnvSetForm { .. }));
+        assert!(app.state.jobs.is_empty());
+        app.handle_event(key(KeyCode::Esc));
+    }
+    seed_full_workspace(&mut app);
+    app.state.list_states.env.select(Some(0));
+    app.handle_event(key(KeyCode::Char('e')));
+    app.handle_event(key(KeyCode::Backspace));
+    app.handle_event(key(KeyCode::Enter));
+    assert!(matches!(app.state.overlay, Overlay::EnvSetForm { .. }));
+    assert!(app.state.jobs.is_empty());
+    app.handle_event(ctrl('u'));
+    app.handle_event(key(KeyCode::Enter));
+    assert!(
+        matches!(&app.state.overlay,Overlay::Confirm{command_preview,..} if command_preview.ends_with(" API_TOKEN="))
+    );
+    assert!(render_frame(&mut app, 180, 42).contains(" API_TOKEN="));
+    let generation = app.state.generation;
+    app.handle_event(key(KeyCode::Enter));
+    assert!(
+        app.state.filtered_command_log()[0]
+            .command
+            .ends_with(" API_TOKEN=")
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.state.generation == generation || app.state.is_domain_loading(Domain::Env) {
+        let event = rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap();
+        if matches!(event, AppEvent::Runner(_)) || app.state.generation != generation {
+            app.handle_event(event);
+        }
+    }
+    assert_eq!(app.state.env_vm.rows[0].key, "API_TOKEN");
+    assert_eq!(app.state.env_vm.rows[0].value, "");
+}
+
+#[test]
+fn review_action_overlays_reject_replaced_targets_in_same_batch() {
+    use lazymise::action::Action;
+    use lazymise::app::keymap::{help_entries, palette_items};
+    if run_isolated() {
+        return;
+    }
+    let (mut app, _rx) = make_offline_app(Panel::Tasks);
+    seed_full_workspace(&mut app);
+    let generation = app.state.generation;
+    let replace = |task| {
+        AppEvent::MiseData(MiseDataEvent {
+            generation,
+            domain: Domain::Tasks,
+            log_entry: None,
+            payload: MisePayload::Tasks(vec![task]),
+        })
+    };
+    let first = MiseTask {
+        name: "build".into(),
+        interactive: true,
+        ..Default::default()
+    };
+    for entry in [':', '?', 'A'] {
+        app.handle_event(replace(first.clone()));
+        app.state.list_states.tasks.select(Some(1));
+        app.handle_event(key(KeyCode::Char(entry)));
+        match &app.state.overlay {
+            Overlay::Help { .. } => {
+                let index = help_entries(&app.state, "")
+                    .iter()
+                    .position(|b| b.action == Action::TaskRunBackground)
+                    .unwrap();
+                if let Overlay::Help { selected, .. } = &mut app.state.overlay {
+                    *selected = index;
+                }
+            }
+            Overlay::CommandPalette { .. } => {
+                let index = palette_items(&app.state, "")
+                    .iter()
+                    .position(|b| b.action == Action::TaskRunBackground)
+                    .unwrap();
+                if let Overlay::CommandPalette { selected, .. } = &mut app.state.overlay {
+                    *selected = index;
+                }
+            }
+            Overlay::TaskArgsForm { .. } => send_str(&mut app, "staging"),
+            _ => panic!("expected executable overlay"),
+        }
+        let next = if entry == 'A' {
+            MiseTask {
+                file: Some("other.toml".into()),
+                ..first.clone()
+            }
+        } else {
+            MiseTask {
+                name: "deploy".into(),
+                ..first.clone()
+            }
+        };
+        let (tx, rx) = mpsc::channel();
+        tx.send(key(KeyCode::Enter)).unwrap();
+        app.handle_batch(replace(next), &rx);
+        assert!(matches!(app.state.overlay, Overlay::Invalidated(_)));
+        assert!(app.state.jobs.is_empty() && app.state.pending_foreground().is_none());
+        app.handle_event(key(KeyCode::Esc));
+    }
+}
+
+#[test]
+fn review_tool_and_service_feedback_requires_current_data() {
+    use lazymise::{action::Action, app::reducer};
+    if run_isolated() {
+        return;
+    }
+    let (mut app, _rx) = make_offline_app(Panel::Config);
+    seed_full_workspace(&mut app);
+    let generation = app.state.generation;
+    let apply = |app: &mut App, action| {
+        reducer::apply_action(&mut app.state, action, &app.loader, &app.runner)
+    };
+    for action in [Action::ToolInstallAll, Action::ToolPrune] {
+        app.state
+            .domain_states
+            .mark_loading(Domain::Tools, generation);
+        apply(&mut app, action.clone());
+        assert!(matches!(app.state.overlay, Overlay::None));
+        app.state
+            .domain_states
+            .finish(Domain::Tools, None, generation, Some("offline".into()));
+        apply(&mut app, action.clone());
+        assert!(matches!(app.state.overlay, Overlay::None));
+        app.state
+            .domain_states
+            .finish(Domain::Tools, None, generation, None);
+        apply(&mut app, action);
+        assert!(matches!(app.state.overlay, Overlay::Confirm { .. }));
+        app.handle_event(key(KeyCode::Esc));
+    }
+    app.state.config_subview = ConfigSubView::Services;
+    for domain in [Domain::Daemons, Domain::Deps] {
+        seed_full_workspace(&mut app);
+        app.state.domain_states.mark_loading(domain, generation);
+        let frame = render_frame(&mut app, 150, 44);
+        assert!(frame.contains(&format!("Loading {domain}")));
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation,
+            domain,
+            log_entry: None,
+            payload: MisePayload::Error {
+                message: "offline".into(),
+                target: None,
+            },
+        }));
+        let frame = render_frame(&mut app, 150, 44);
+        assert!(frame.contains(&format!("{domain} unavailable")));
+        assert!(frame.contains(if domain == Domain::Daemons {
+            "cargo"
+        } else {
+            "postgres"
+        }));
+        assert!(
+            !frame.contains("No daemons configured")
+                && !frame.contains("No deps providers configured")
+        );
+        if domain == Domain::Daemons {
+            for action in [Action::DaemonToggleSelected, Action::DaemonRestartSelected] {
+                apply(&mut app, action);
+                assert!(matches!(app.state.overlay, Overlay::None));
+                assert!(
+                    !app.state
+                        .active_toast()
+                        .unwrap()
+                        .message
+                        .contains("configured")
+                );
+            }
+        }
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation,
+            domain,
+            log_entry: None,
+            payload: if domain == Domain::Daemons {
+                MisePayload::Daemons(vec![])
+            } else {
+                MisePayload::Deps(vec![])
+            },
+        }));
+        assert!(
+            render_frame(&mut app, 150, 44).contains(if domain == Domain::Daemons {
+                "No daemons configured"
+            } else {
+                "No deps providers configured"
+            })
+        );
     }
 }

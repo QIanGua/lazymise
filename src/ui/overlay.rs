@@ -1339,10 +1339,7 @@ fn render_task_args_form(
         ),
         Span::styled("[", theme::subtle()),
     ];
-    if !extra_args.value.is_empty()
-        && !crate::runner::split_shell_words(&extra_args.value)
-            .is_ok_and(|args| !state.sensitive_task_args(task_name, &args))
-    {
+    if state.mask_task_input(task_name, &extra_args.value) {
         extra_spans.push(Span::styled("••••••••", theme::warning()));
     } else {
         extra_spans.extend(text_input_spans(
@@ -1840,7 +1837,7 @@ fn render_env_set_form(
         Span::styled(format!("{:<10} ", "KEY"), theme::accent()),
     ];
     match mode {
-        EnvFormMode::Edit { fixed_key } => {
+        EnvFormMode::Edit { fixed_key, .. } => {
             key_row.push(Span::styled(
                 fixed_key.clone(),
                 theme::primary().add_modifier(Modifier::BOLD),
@@ -1871,7 +1868,12 @@ fn render_env_set_form(
         Span::styled(format!("{:<10} ", "VALUE"), theme::accent()),
         Span::styled("[", theme::subtle()),
     ];
-    if !value.value.is_empty()
+    if mode.needs_value() {
+        val_row.push(Span::styled(
+            "masked · enter replacement or Ctrl-u to clear",
+            theme::warning(),
+        ));
+    } else if !value.value.is_empty()
         && (!state.env_ready()
             || (sensitive && (!mode.is_edit() || !state.is_env_revealed(key_str))))
     {
@@ -1923,6 +1925,7 @@ fn render_env_set_form(
     }
 
     if state.env_ready()
+        && !mode.needs_value()
         && let Some(target) = target
     {
         let cmd_preview =

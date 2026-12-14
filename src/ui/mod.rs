@@ -399,6 +399,7 @@ fn render_footer(frame: &mut Frame, state: &AppState, area: Rect) {
         Overlay::UsageStats { .. }
             | Overlay::EnvSetForm { .. }
             | Overlay::TemplateScaffold { .. }
+            | Overlay::GenerateMenu { .. }
             | Overlay::TaskArgsForm { .. }
     );
     if (frame.area().height < 12 || modal_feedback)
@@ -495,8 +496,8 @@ mod tests {
 
     use super::*;
     use crate::action::{
-        Action, ConfigSubView, EnvSubView, LogPanelMode, TaskSubView, ToastLevel, ToolScope,
-        ToolSubView,
+        Action, ConfigSubView, Domain, EnvSubView, LogPanelMode, TaskSubView, ToastLevel,
+        ToolScope, ToolSubView,
     };
     use crate::app::state::{
         ArgField, ArgsFocus, ConfirmAction, EnvFormFocus, EnvFormMode, GenerateItem, GenerateKind,
@@ -746,6 +747,11 @@ mod tests {
             description: "Enable experimental features".to_string(),
             source: Some("~/.config/mise/config.toml".to_string()),
         }];
+        for domain in [Domain::Daemons, Domain::Deps] {
+            state
+                .domain_states
+                .finish(domain, None, state.generation, None);
+        }
         state.config_vm.daemons = vec![DaemonEntry {
             name: "postgres".to_string(),
             status: "running".to_string(),
@@ -1099,7 +1105,6 @@ mod tests {
 
     #[test]
     fn review_diagnostics_do_not_show_stale_success() {
-        use crate::action::Domain;
         let mut state = sample_rich_state();
         state.active_panel = Panel::Config;
         state.config_subview = ConfigSubView::Doctor;

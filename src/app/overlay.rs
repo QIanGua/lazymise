@@ -808,8 +808,23 @@ pub fn handle_overlay_key(
                                 ToastLevel::Warning,
                                 "Wait for task and Env data before editing recalled arguments",
                             );
-                        } else if handle_text_input(&mut extra_args, key) {
-                            focus.detach_history();
+                        } else {
+                            let old_len = extra_args.value.len();
+                            let protected = extra_args.cursor < extra_args.value.chars().count()
+                                && state.mask_task_input(&task_name, &extra_args.value);
+                            if handle_text_input(&mut extra_args, key) {
+                                if protected
+                                    && !extra_args.value.is_empty()
+                                    && extra_args.value.len() != old_len
+                                {
+                                    state.overlay = Overlay::Invalidated(
+                                        "Re-enter sensitive arguments after changing an option.",
+                                    );
+                                    state.dirty = true;
+                                    return true;
+                                }
+                                focus.detach_history();
+                            }
                         }
                         if extra_args.value.trim().is_empty() {
                             focus.leave_history(&fields, &mut extra_args);
@@ -1149,7 +1164,7 @@ pub fn handle_overlay_key(
                     } else if !mode.is_edit() && focus == EnvFormFocus::Key && v.is_empty() {
                         // Advance smoothly from KEY to VALUE when value hasn't been entered yet
                         focus = EnvFormFocus::Value;
-                    } else if let Some(error) = state.env_save_error(&k, v, sensitive_value) {
+                    } else if let Some(error) = state.env_save_error(&mode, v, sensitive_value) {
                         state.push_toast(ToastLevel::Warning, error);
                         focus = EnvFormFocus::Value;
                     } else if let Some(target) = target_idx.and_then(|i| target_files.get(i)) {
@@ -1187,16 +1202,27 @@ pub fn handle_overlay_key(
                         {
                             let old_key = env_key.value.clone();
                             handle_text_input(env_key, key);
-                            if !value.value.is_empty()
-                                && !state.env_ready()
-                                && env_key.value != old_key
-                            {
-                                sensitive_value = true;
+                            if env_key.value.trim() != old_key.trim() {
+                                sensitive_value = !value.value.is_empty()
+                                    && (sensitive_value || !state.env_ready());
                             }
                         }
                     }
                     EnvFormFocus::Value => {
-                        handle_text_input(&mut value, key);
+                        let was_empty = value.value.is_empty();
+                        if handle_text_input(&mut value, key)
+                            && (!was_empty
+                                || !value.value.is_empty()
+                                || (key.code == KeyCode::Char('u')
+                                    && key.modifiers.contains(KeyModifiers::CONTROL)))
+                        {
+                            if let EnvFormMode::Edit { masked, .. } = &mut mode {
+                                *masked = false;
+                            }
+                            if !was_empty && value.value.is_empty() && state.env_ready() {
+                                sensitive_value = false;
+                            }
+                        }
                     }
                     EnvFormFocus::TargetFile => {}
                 },
@@ -1253,7 +1279,24 @@ pub fn handle_overlay_key(
                             };
                         }
                         GenerateKind::WorkspaceTemplate { template_name } => {
-                            open_template_scaffold(state, Some(&template_name), true, false);
+                            if state
+                                .current_task("new")
+                                .is_some_and(|t| t.global && state.task_definition_unresolved(t))
+                            {
+                                crate::app::reducer::request_target(
+                                    state,
+                                    loader,
+                                    Domain::TaskInfo,
+                                    "new",
+                                );
+                                state.push_toast(ToastLevel::Warning, "Loading task definition. Select the template again when ready.");
+                                state.overlay = Overlay::GenerateMenu { items, selected };
+                            } else {
+                                open_template_scaffold(state, Some(&template_name), true, false);
+                                if matches!(state.overlay, Overlay::None) {
+                                    state.overlay = Overlay::GenerateMenu { items, selected };
+                                }
+                            }
                         }
                     }
                 }

@@ -6,11 +6,11 @@ use crate::action::{
     Action, ConfigSubView, Domain, EnvSubView, FocusArea, LogPanelMode, Panel, TaskSubView,
     ToastLevel, ToolSubView,
 };
-use crate::app::keymap::{KeyContext, context_menu_items};
+use crate::app::keymap::{KeyContext, KeyScope, context_menu_items, help_entries, palette_items};
 use crate::app::state::{
-    AppState, ArgField, ArgFieldKind, ArgsFocus, ConfirmAction, EnvFormFocus, EnvFormMode,
-    FORCE_QUIT_WINDOW, ForegroundRequest, Overlay, QuitGuard, RegistryStep, SECRET_REVEAL_TTL,
-    TargetFilePolicy, TextInput,
+    AppState, ArgField, ArgFieldKind, ArgsFocus, ConfirmAction, DomainLoadState, EnvFormFocus,
+    EnvFormMode, FORCE_QUIT_WINDOW, ForegroundRequest, Overlay, QuitGuard, RegistryStep,
+    SECRET_REVEAL_TTL, TargetFilePolicy, TextInput,
 };
 use crate::events::{
     CommandSource, JobId, JobOutputLine, JobRecord, JobStatus, MiseDataEvent, MisePayload,
@@ -34,6 +34,30 @@ fn command_domain(args: &[String]) -> Option<Domain> {
     }
 }
 
+fn query_ready(state: &mut AppState, domain: Domain, loader: Option<&MiseLoader>) -> bool {
+    if state.domain_ready(domain) {
+        return true;
+    }
+    let error = state.domain_error(domain).map(str::to_owned);
+    if domain != Domain::Audit
+        && let Some(loader) = loader
+        && state.domain_states.needs_fetch(domain, state.generation)
+    {
+        request_query(state, loader, domain);
+    }
+    let message = if let Some(error) = error {
+        format!("{domain} failed: {error}")
+    } else if state.is_domain_loading(domain) {
+        format!("Loading {domain}. Try again when ready.")
+    } else if domain == Domain::Audit {
+        "Audit not run. Press A in Tools first.".into()
+    } else {
+        format!("{domain} unavailable. Refresh first.")
+    };
+    state.push_toast(ToastLevel::Warning, message);
+    false
+}
+
 fn command_ready(state: &mut AppState, args: &[String], loader: Option<&MiseLoader>) -> bool {
     let query = match args {
         [cmd] if cmd == "upgrade" => Some(Domain::Outdated),
@@ -41,26 +65,7 @@ fn command_ready(state: &mut AppState, args: &[String], loader: Option<&MiseLoad
         [cmd, ..] if cmd == "daemons" => Some(Domain::Daemons),
         _ => None,
     };
-    if let Some(domain) = query
-        && !state.domain_ready(domain)
-    {
-        let error = state.domain_error(domain).map(str::to_owned);
-        if domain != Domain::Audit
-            && let Some(loader) = loader
-            && state.domain_states.needs_fetch(domain, state.generation)
-        {
-            request_query(state, loader, domain);
-        }
-        let message = if let Some(error) = error {
-            format!("{domain} failed: {error}")
-        } else if state.is_domain_loading(domain) {
-            format!("Loading {domain}. Try again when ready.")
-        } else if domain == Domain::Audit {
-            "Audit not run. Press A in Tools first.".into()
-        } else {
-            format!("{domain} unavailable. Refresh first.")
-        };
-        state.push_toast(ToastLevel::Warning, message);
+    if query.is_some_and(|domain| !query_ready(state, domain, loader)) {
         return false;
     }
     if query == Some(Domain::Daemons)
@@ -85,29 +90,47 @@ fn command_ready(state: &mut AppState, args: &[String], loader: Option<&MiseLoad
 
 #[derive(PartialEq)]
 enum MenuTarget {
-    Task(String, String, Option<String>, Option<JobId>),
+    Task(TaskIdentity, Option<JobId>),
     Tool(String, crate::mise::schema::MiseToolEntry),
     Env(String, Option<String>, Option<String>),
     Config(Option<(String, Option<bool>)>, Option<(String, String)>),
     Log(CommandSource, u64),
 }
 
-fn menu_target(state: &AppState) -> Option<MenuTarget> {
-    if !matches!(state.overlay, Overlay::ContextMenu { .. }) {
-        return None;
-    }
-    match KeyContext::from_state(state).effective_panel() {
+type TaskIdentity = (String, bool, String, Option<String>);
+
+fn task_identity(task: &MiseTask) -> TaskIdentity {
+    (
+        task.name.clone(),
+        task.global,
+        task.source.clone(),
+        task.file.clone(),
+    )
+}
+
+fn menu_target(state: &AppState) -> (Option<MenuTarget>, Option<(Action, String)>) {
+    let mut panel = KeyContext::from_state(state).effective_panel();
+    let item = match &state.overlay {
+        Overlay::ContextMenu { .. } => None,
+        Overlay::Help { query, selected } => {
+            if let Some(binding) = help_entries(state, &query.value).get(*selected)
+                && let KeyScope::Panel(scope) = binding.scope
+            {
+                panel = scope;
+            }
+            None
+        }
+        Overlay::CommandPalette { query, selected } => palette_items(state, &query.value)
+            .into_iter()
+            .nth(*selected)
+            .map(|item| (item.action, item.label)),
+        _ => return (None, None),
+    };
+    let target = match panel {
         Panel::Tasks => state
             .selected_task()
             .and_then(|t| state.current_task(&t.name))
-            .map(|t| {
-                MenuTarget::Task(
-                    t.name.clone(),
-                    t.source.clone(),
-                    t.file.clone(),
-                    state.selected_task_job().map(|j| j.id),
-                )
-            }),
+            .map(|t| MenuTarget::Task(task_identity(t), state.selected_task_job().map(|j| j.id))),
         Panel::Tools => state
             .selected_tool()
             .map(|t| MenuTarget::Tool(t.name.clone(), t.entry.clone())),
@@ -127,7 +150,8 @@ fn menu_target(state: &AppState) -> Option<MenuTarget> {
         Panel::Jobs => state
             .selected_command_log_entry()
             .map(|e| MenuTarget::Log(e.source, e.id)),
-    }
+    };
+    (target, item)
 }
 
 fn invalidate_confirmation(state: &mut AppState, changed: Option<Domain>) {
@@ -231,7 +255,7 @@ pub fn trigger_hot_reload(state: &mut AppState, loader: &MiseLoader, warmup_tier
         _ => {}
     }
     if menu != menu_target(state) {
-        state.overlay = Overlay::Invalidated("Selection changed. Reopen the actions menu.");
+        state.overlay = Overlay::Invalidated("Selection changed. Reopen the menu.");
     }
     state.dirty = true;
 }
@@ -243,6 +267,7 @@ fn request_query(state: &mut AppState, loader: &MiseLoader, domain: Domain) -> b
     invalidate_confirmation(state, Some(domain));
     match domain {
         Domain::Daemons => state.config_vm.daemons.clear(),
+        Domain::Deps => state.config_vm.deps.clear(),
         Domain::Doctor => state.config_vm.doctor = None,
         Domain::Audit => {
             state.tools_vm.audit = None;
@@ -767,6 +792,9 @@ pub fn apply_action(
         }
         Action::ToolInstallAll => {
             let args = vec!["install".into()];
+            if !command_ready(state, &args, Some(loader)) {
+                return;
+            }
             let preview = state.format_mise_command(&args);
             state.overlay = Overlay::Confirm {
                 title: "Install configured mise tools".into(),
@@ -902,6 +930,9 @@ pub fn apply_action(
         }
         Action::ToolPrune => {
             let args = vec!["prune".into()];
+            if !command_ready(state, &args, Some(loader)) {
+                return;
+            }
             let preview = state.format_mise_command(&args);
             state.overlay = Overlay::Confirm {
                 title: "Prune unused tool versions".into(),
@@ -1041,8 +1072,11 @@ pub fn apply_action(
                     TextInput::new(row.value)
                 };
                 state.overlay = Overlay::EnvSetForm {
-                    mode: EnvFormMode::Edit { fixed_key: row.key },
-                    sensitive_value: row.sensitive && !initial_val.value.is_empty(),
+                    mode: EnvFormMode::Edit {
+                        fixed_key: row.key,
+                        masked: masked_secret,
+                    },
+                    sensitive_value: row.sensitive,
                     value: initial_val,
                     target_files,
                     target_idx,
@@ -1213,45 +1247,35 @@ pub fn apply_action(
             let items = state.build_generate_items();
             state.overlay = Overlay::GenerateMenu { items, selected: 0 };
         }
-        Action::DaemonToggleSelected => {
-            if let Some(daemon) = state.config_vm.daemons.get(state.selected_daemon_idx) {
-                let name = daemon.name.clone();
-                let running = is_daemon_running(&daemon.status);
-                let sub = if running { "stop" } else { "start" };
-                let args = vec!["daemons".into(), sub.into(), name.clone()];
-                let preview = state.format_mise_command(&args);
-                state.overlay = Overlay::Confirm {
-                    title: format!("{sub} daemon `{name}`"),
-                    detail: format!("Current status: {}", daemon.status),
-                    command_preview: preview,
-                    action: ConfirmAction::MiseCommand {
-                        args,
-                        foreground: false,
-                        reload_after: true,
-                        label: format!("daemon:{sub}:{name}"),
-                    },
-                };
-            } else {
+        Action::DaemonToggleSelected | Action::DaemonRestartSelected => {
+            if !query_ready(state, Domain::Daemons, Some(loader)) {
+                return;
+            }
+            let Some(daemon) = state.config_vm.daemons.get(state.selected_daemon_idx) else {
                 state.push_toast(ToastLevel::Info, "No [daemons] configured in this project");
-            }
-        }
-        Action::DaemonRestartSelected => {
-            if let Some(daemon) = state.config_vm.daemons.get(state.selected_daemon_idx) {
-                let name = daemon.name.clone();
-                let args = vec!["daemons".into(), "restart".into(), name.clone()];
-                let preview = state.format_mise_command(&args);
-                state.overlay = Overlay::Confirm {
-                    title: format!("Restart daemon `{name}`"),
-                    detail: "Restarts managed background daemon.".into(),
-                    command_preview: preview,
-                    action: ConfirmAction::MiseCommand {
-                        args,
-                        foreground: false,
-                        reload_after: true,
-                        label: format!("daemon:restart:{name}"),
-                    },
-                };
-            }
+                return;
+            };
+            let name = &daemon.name;
+            let sub = if action == Action::DaemonRestartSelected {
+                "restart"
+            } else if is_daemon_running(&daemon.status) {
+                "stop"
+            } else {
+                "start"
+            };
+            let args = vec!["daemons".into(), sub.into(), name.clone()];
+            let preview = state.format_mise_command(&args);
+            state.overlay = Overlay::Confirm {
+                title: format!("{sub} daemon `{name}`"),
+                detail: format!("Current status: {}", daemon.status),
+                command_preview: preview,
+                action: ConfirmAction::MiseCommand {
+                    args,
+                    foreground: false,
+                    reload_after: true,
+                    label: format!("daemon:{sub}:{name}"),
+                },
+            };
         }
         Action::DepsSync => {
             let args = vec!["deps".into()];
@@ -1383,6 +1407,7 @@ pub fn apply_action(
                 ConfirmAction::SetEnv(Box::new(Overlay::EnvSetForm {
                     mode: EnvFormMode::Edit {
                         fixed_key: key.into(),
+                        masked: false,
                     },
                     value: TextInput::new(value),
                     sensitive_value: false,
@@ -1447,8 +1472,7 @@ pub fn execute_confirmed(state: &mut AppState, action: ConfirmAction, runner: &B
                 sensitive_value,
                 ..
             } = form.as_ref()
-                && let Some(error) =
-                    state.env_save_error(mode.key_str(), &value.value, *sensitive_value)
+                && let Some(error) = state.env_save_error(mode, &value.value, *sensitive_value)
             {
                 state.push_toast(ToastLevel::Warning, error);
                 state.overlay = *form;
@@ -1625,7 +1649,7 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent, loader: &MiseLo
         _ => (None, None),
     };
     if target.is_some()
-        && !matches!(state.domain_states.get_target(ev.domain, target), crate::app::state::DomainLoadState::Loading { request_id: Some(active), .. } if Some(*active) == log_id)
+        && !matches!(state.domain_states.get_target(ev.domain, target), DomainLoadState::Loading { request_id: Some(active), .. } if Some(*active) == log_id)
     {
         return;
     }
@@ -1643,27 +1667,46 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent, loader: &MiseLo
         state.protect_task_draft();
     }
     invalidate_confirmation(state, Some(ev.domain));
-    state
+    let previous_load = state
         .domain_states
         .finish(ev.domain, target, ev.generation, error);
+    let stale_summary = |name: &str| matches!(&previous_load, DomainLoadState::Loading { stale_summaries, .. } if stale_summaries.contains(name));
 
     match ev.payload {
-        MisePayload::Tasks(tasks) => {
+        MisePayload::Tasks(mut tasks) => {
+            for task in &mut tasks {
+                if stale_summary(&task.name) {
+                    task.history = None;
+                }
+            }
             let had_none = state.tasks.is_empty();
             if had_none && tasks.iter().any(|t| !t.global) {
                 state.collapsed_groups.insert("[global]".to_string());
             }
-            state.tasks = tasks;
-            state.rebuild_task_rows();
-            let missing = match &state.overlay {
-                Overlay::TaskArgsForm { task_name, .. } => state.current_task(task_name).is_none(),
-                Overlay::TemplateScaffold { .. } => !state
-                    .current_task("new")
-                    .is_some_and(|t| should_open_template_scaffold(state, t)),
-                _ => false,
+            let bound_name = match &state.overlay {
+                Overlay::TaskArgsForm { task_name, .. } => Some(task_name.as_str()),
+                Overlay::TemplateScaffold { .. } => Some("new"),
+                Overlay::GenerateMenu { items, selected }
+                    if matches!(
+                        items.get(*selected).map(|i| &i.kind),
+                        Some(crate::app::state::GenerateKind::WorkspaceTemplate { .. })
+                    ) =>
+                {
+                    Some("new")
+                }
+                _ => None,
             };
-            if missing {
-                state.overlay = Overlay::Invalidated("Task no longer available");
+            let previous = bound_name
+                .and_then(|name| state.current_task(name))
+                .map(task_identity);
+            state.tasks = tasks;
+            let changed = bound_name.is_some_and(|name| {
+                let current = state.current_task(name).map(task_identity);
+                current.is_none() || previous != current
+            });
+            state.rebuild_task_rows();
+            if changed {
+                state.overlay = Overlay::Invalidated("Task changed or no longer available");
             }
             if had_none
                 && let Some(pos) = state.task_rows.iter().position(|r| r.as_task().is_some())
@@ -1675,7 +1718,13 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent, loader: &MiseLo
                 ensure_active_data_loaded(state, loader);
             }
         }
-        MisePayload::TaskInfo { task_name, task } => {
+        MisePayload::TaskInfo {
+            task_name,
+            mut task,
+        } => {
+            if stale_summary(&task_name) {
+                task.history = None;
+            }
             if let Overlay::TaskArgsForm {
                 task_name: open_task,
                 fields,
@@ -1691,30 +1740,36 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent, loader: &MiseLo
                     .map(build_arg_fields)
                     .unwrap_or_default();
                 let mut active = None;
-                for (index, field) in next.iter_mut().enumerate() {
-                    if let Some((i, old)) = fields
-                        .iter()
+                let restored = fields.iter().enumerate().all(|(i, old)| {
+                    let Some((index, field)) = next
+                        .iter_mut()
                         .enumerate()
-                        .find(|(_, old)| old.name == field.name && old.flag == field.flag)
-                    {
-                        field.preserve_input(old);
-                        if *focus == ArgsFocus::Field(i) {
-                            active = Some(index);
-                        }
-                    }
-                }
-                if matches!(focus, ArgsFocus::Field(_))
-                    || (fields.is_empty()
-                        && extra_args.value.is_empty()
-                        && *focus == ArgsFocus::ExtraArgs)
-                {
-                    *focus = if next.is_empty() {
-                        ArgsFocus::ExtraArgs
-                    } else {
-                        ArgsFocus::Field(active.unwrap_or(0))
+                        .find(|(_, field)| old.name == field.name && old.flag == field.flag)
+                    else {
+                        return !old.edited;
                     };
+                    if *focus == ArgsFocus::Field(i) {
+                        active = Some(index);
+                    }
+                    field.preserve_input(old)
+                });
+                if !restored {
+                    state.overlay =
+                        Overlay::Invalidated("Task inputs changed. Re-enter arguments.");
+                } else {
+                    if matches!(focus, ArgsFocus::Field(_))
+                        || (fields.is_empty()
+                            && extra_args.value.is_empty()
+                            && *focus == ArgsFocus::ExtraArgs)
+                    {
+                        *focus = if next.is_empty() {
+                            ArgsFocus::ExtraArgs
+                        } else {
+                            ArgsFocus::Field(active.unwrap_or(0))
+                        };
+                    }
+                    *fields = next;
                 }
-                *fields = next;
             }
             state.task_info_cache.insert(task_name, *task);
         }
@@ -1879,6 +1934,7 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent, loader: &MiseLo
             let domain = ev.domain;
             match domain {
                 Domain::Daemons => state.config_vm.daemons.clear(),
+                Domain::Deps => state.config_vm.deps.clear(),
                 Domain::Tasks => {
                     state.tasks.clear();
                     state.rebuild_task_rows();
@@ -1914,6 +1970,22 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent, loader: &MiseLo
         }
     }
 
+    if matches!(ev.domain, Domain::Tasks | Domain::TaskInfo)
+        && matches!(
+            state.overlay,
+            Overlay::TemplateScaffold { .. }
+                | Overlay::Confirm {
+                    action: ConfirmAction::ScaffoldTemplate { .. },
+                    ..
+                }
+        )
+        && state.domain_ready(Domain::Tasks)
+        && !state
+            .current_task("new")
+            .is_some_and(|t| should_open_template_scaffold(state, t))
+    {
+        state.overlay = Overlay::Invalidated("Task definition changed. Select the template again.");
+    }
     if matches!(ev.domain, Domain::TaskInfo | Domain::Tasks | Domain::Env)
         && let Overlay::TaskArgsForm {
             task_name,
@@ -1928,14 +2000,15 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent, loader: &MiseLo
         state.overlay = Overlay::Invalidated("Re-enter sensitive arguments");
     }
     if menu != menu_target(state) {
-        state.overlay = Overlay::Invalidated("Selection changed. Reopen the actions menu.");
+        state.overlay = Overlay::Invalidated("Selection changed. Reopen the menu.");
     }
     state.dirty = true;
 }
 
 pub(super) fn invalidate_history(state: &mut AppState, loader: &MiseLoader, name: &str) {
     state.task_history_cache.remove(name);
-    if let Some(task) = state.tasks.iter_mut().find(|task| task.name == name) {
+    state.domain_states.invalidate_task_summary(name);
+    for task in state.tasks.iter_mut().filter(|task| task.name == name) {
         task.history = None;
     }
     for row in &mut state.task_rows {
@@ -2355,6 +2428,7 @@ fn toggle_current_task_group(state: &mut AppState) {
 pub fn should_open_template_scaffold(state: &AppState, task: &MiseTask) -> bool {
     task.global
         && task.name == "new"
+        && !state.task_definition_unresolved(task)
         && (!state.templates_ready() || !state.templates.is_empty())
         && task
             .usage_spec
@@ -2747,10 +2821,9 @@ fn start_task(
     let force = action == Action::TaskRunForce;
     let cached = state.task_info_cache.get(&task.name);
     let info = cached.unwrap_or(task);
-    let unresolved = cached.is_none() && task.usage_spec.is_none() && !task.usage.trim().is_empty();
-    if !unresolved && should_open_template_scaffold(state, task) {
+    if should_open_template_scaffold(state, task) {
         open_template_scaffold(state, None, background, force);
-    } else if unresolved
+    } else if state.task_definition_unresolved(task)
         || action == Action::TaskRunWithArgs
         || info
             .usage_spec
