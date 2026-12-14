@@ -94,7 +94,7 @@ Below `NARROW_WIDTH_THRESHOLD` (96 columns):
 During `ui::render`, every interactive region registers its exact `Rect` into `LayoutMap` (`HeaderProfile`, `HeaderPanel`, `SidebarPanel` outer + inner list excluding filter/scope headers, `MainSubTab`, `MainBody`, `LogDrawer`, `Overlay`):
 - **Single click**: Focuses panel, selects row, switches sub-view tab, or opens Profile Switcher; clicking outside a modal overlay dismisses it.
 - **Double click (400ms window)**: Triggers the panel's primary action (Tasks: same action as `Enter`; Tools: upgrade; Env: toggle reveal; Config: edit; Jobs: inspect).
-- **Hover wheel scroll**: Scrolls the region directly under the cursor without stealing keyboard focus.
+- **Mouse wheel**: With no modal open, the wheel targets the region under the pointer. An open modal handles wheel input itself (see [Unified Keymap & Overlays](#unified-keymap--overlays)).
 
 ---
 
@@ -106,6 +106,9 @@ Implementation: [`src/app/keymap.rs`](../src/app/keymap.rs), [`src/app/reducer.r
 
 - `all_bindings()` exposes the normal-mode bindings used for dispatch, footer hints, and searchable, executable Help. The `x` menu inherits applicable shortcuts and adds menu-only keys from the same registry. The command palette combines curated registry entries, actions for the focused panel, and task jumps. It ranks matches by label, command preview, and description. Unit tests check reachability and conflicts across panels and focus areas. Overlay text editing retains its own input rules.
 - Ten modal overlays (`Help`, `Filter`, `ContextMenu`, `CommandPalette`, `ProfileSwitcher`, `Confirm`, `TaskArgsForm`, `RegistryPicker`, `EnvSetForm`, `GenerateMenu`) share a Unicode-safe `TextInput` supporting cursor navigation, `Ctrl-w` word delete, and `Ctrl-u` clear.
+- In the task arguments form, the wheel cycles through the fields and `Extra args` without changing the draft. It has no effect when `Extra args` is the only field or when editing recalled arguments (`Full args`). To recall recent arguments, press `↑` or `↓` in `Extra args`.
+- For an unset required choice, `←`, `→`, or `Space` selects the first option. Subsequent presses cycle backward with `←` and forward with `→` or `Space`. Empty lists ignore these keys.
+- In the profile switcher, `Enter` applies the selected row, including a custom name offered by `Use typed name`. If the selection points to no row, the switcher stays open and redraws with the query and active profile unchanged.
 
 ### Command Preview & Confirmation Guardrails
 
