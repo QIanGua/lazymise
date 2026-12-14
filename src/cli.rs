@@ -54,7 +54,7 @@ pub enum Command {
     /// View local mise & lazymise usage frequency analytics (global or per-project)
     Stats {
         /// Show stats for a specific project directory (defaults to global; pass `.` for cwd)
-        #[arg(short = 'p', long = "project")]
+        #[arg(short = 'p', long = "project", conflicts_with = "cwd")]
         project: Option<PathBuf>,
 
         /// Show stats for the current working directory

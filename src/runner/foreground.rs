@@ -143,6 +143,24 @@ pub fn split_shell_words(input: &str) -> Result<Vec<String>> {
     Ok(words)
 }
 
+pub fn join_shell_words(words: &[String]) -> String {
+    words
+        .iter()
+        .map(|word| {
+            if !word.is_empty()
+                && word
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "_@%+=:,./-".contains(c))
+            {
+                word.clone()
+            } else {
+                format!("'{}'", word.replace('\'', "'\\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Check whether an executable exists on `PATH` (or as an explicit executable file path).
 /// Useful for pre-checking optional tools like `watchexec` before `mise watch`.
 pub fn command_exists(cmd: &str) -> bool {
@@ -320,11 +338,6 @@ pub fn find_task_line_in_file(path: &Path, task_name: &str) -> Option<usize> {
 /// Pure TOML scanner locating `[tasks.<name>]` or `<name> =` inside `[tasks]`.
 pub fn find_task_line_in_toml(content: &str, task_name: &str) -> Option<usize> {
     let mut in_tasks_section = false;
-    let leaf = task_name
-        .rsplit_once(':')
-        .map(|(_, l)| l)
-        .unwrap_or(task_name);
-
     for (idx, raw_line) in content.lines().enumerate() {
         let line_no = idx + 1;
         let trimmed = raw_line.trim();
@@ -335,7 +348,7 @@ pub fn find_task_line_in_toml(content: &str, task_name: &str) -> Option<usize> {
             in_tasks_section = header == "tasks";
             if let Some(rest) = header.strip_prefix("tasks.") {
                 let key = unquote_toml_key(rest);
-                if key == task_name || key == leaf {
+                if key == task_name {
                     return Some(line_no);
                 }
             }
@@ -343,7 +356,7 @@ pub fn find_task_line_in_toml(content: &str, task_name: &str) -> Option<usize> {
         }
         if in_tasks_section && let Some((lhs, _)) = trimmed.split_once('=') {
             let key = unquote_toml_key(lhs.trim());
-            if key == task_name || key == leaf {
+            if key == task_name {
                 return Some(line_no);
             }
         }
@@ -583,5 +596,13 @@ lint = "cargo clippy"
         assert_eq!(find_task_line_in_toml(toml, "exp:baseline"), Some(17));
         assert_eq!(find_task_line_in_toml(toml, "lint"), Some(21));
         assert_eq!(find_task_line_in_toml(toml, "missing"), None);
+        assert_eq!(
+            find_task_line_in_toml("[tasks.build]\n[tasks.\"web:build\"]", "web:build"),
+            Some(2)
+        );
+        assert_eq!(
+            find_task_line_in_toml("[tasks]\nbuild = 1\n'web:build' = 2", "web:build"),
+            Some(3)
+        );
     }
 }

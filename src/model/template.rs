@@ -223,7 +223,7 @@ pub fn build_scaffold_catalog(custom_templates: &[WorkspaceTemplate]) -> Vec<Sca
         items.push(ScaffoldEntry {
             label: format!("template: {}", tpl.name),
             description: format!("Custom workspace template ({} files)", tpl.files.len()),
-            command_preview: format!("mise run new {} <name>", tpl.name),
+            command_preview: format!("mise run new -- {} <name>", tpl.name),
             kind: ScaffoldKind::WorkspaceTemplate {
                 template_name: tpl.name.clone(),
                 path: tpl.path.clone(),

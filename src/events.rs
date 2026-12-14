@@ -159,7 +159,7 @@ pub enum MisePayload {
     Deps(Vec<DepEntry>),
     Templates(Vec<WorkspaceTemplate>),
     Error {
-        domain: Domain,
+        target: Option<String>,
         message: String,
     },
 }

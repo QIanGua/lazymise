@@ -50,13 +50,62 @@ pub fn trigger_hot_reload(state: &mut AppState, loader: &MiseLoader, warmup_tier
 
     if warmup_tier2 {
         // Warm up fast 20ms registry + slow background diagnostics without blocking startup
-        for d in [Domain::Registry, Domain::Outdated, Domain::Doctor] {
-            state.domain_states.mark_loading(d, generation);
-            loader.request_domain(generation, state.profile.clone(), d, None);
-        }
+        state.tools_vm.audit = None;
+        state.domain_states.invalidate(Domain::Audit, None);
+        state
+            .domain_states
+            .mark_loading(Domain::Registry, generation);
+        loader.request_domain(generation, state.profile.clone(), Domain::Registry, None);
+        request_check(state, loader, Domain::Outdated);
+        request_check(state, loader, Domain::Doctor);
     }
 
     state.dirty = true;
+}
+
+fn request_check(state: &mut AppState, loader: &MiseLoader, domain: Domain) {
+    if state.domain_states.is_loading(domain) {
+        return;
+    }
+    match domain {
+        Domain::Doctor => state.config_vm.doctor = None,
+        Domain::Audit => {
+            state.tools_vm.audit = None;
+            state.rebuild_tools();
+        }
+        Domain::Outdated => {
+            state.tools_vm.outdated.clear();
+            state.rebuild_tools();
+        }
+        _ => unreachable!(),
+    }
+    state.domain_states.invalidate(domain, None);
+    state.domain_states.mark_loading(domain, state.generation);
+    loader.request_domain(state.generation, state.profile.clone(), domain, None);
+}
+
+pub(super) fn request_target(
+    state: &mut AppState,
+    loader: &MiseLoader,
+    domain: Domain,
+    target: &str,
+) {
+    if state
+        .domain_states
+        .get_target(domain, Some(target))
+        .is_loading()
+    {
+        return;
+    }
+    let id = loader.request_domain(
+        state.generation,
+        state.profile.clone(),
+        domain,
+        Some(target.to_string()),
+    );
+    state
+        .domain_states
+        .start(domain, Some(target), state.generation, id);
 }
 
 /// Ensure lazy/on-demand domains for the active panel, subview, and selection are fetched.
@@ -73,37 +122,17 @@ pub fn ensure_active_data_loaded(state: &mut AppState, loader: &MiseLoader) {
                         if !state.task_info_cache.contains_key(&task.name)
                             && !task.usage.trim().is_empty()
                         {
-                            state.domain_states.mark_loading(Domain::TaskInfo, gen_id);
-                            loader.request_domain(
-                                gen_id,
-                                profile.clone(),
-                                Domain::TaskInfo,
-                                Some(task.name.clone()),
-                            );
+                            request_target(state, loader, Domain::TaskInfo, &task.name);
                         }
                     }
                     TaskSubView::Deps => {
                         if !state.task_deps_cache.contains_key(&task.name) {
-                            state.domain_states.mark_loading(Domain::TaskDeps, gen_id);
-                            loader.request_domain(
-                                gen_id,
-                                profile.clone(),
-                                Domain::TaskDeps,
-                                Some(task.name.clone()),
-                            );
+                            request_target(state, loader, Domain::TaskDeps, &task.name);
                         }
                     }
                     TaskSubView::History => {
                         if !state.task_history_cache.contains_key(&task.name) {
-                            state
-                                .domain_states
-                                .mark_loading(Domain::TaskHistory, gen_id);
-                            loader.request_domain(
-                                gen_id,
-                                profile.clone(),
-                                Domain::TaskHistory,
-                                Some(task.name.clone()),
-                            );
+                            request_target(state, loader, Domain::TaskHistory, &task.name);
                         }
                     }
                     TaskSubView::Output => {}
@@ -114,12 +143,10 @@ pub fn ensure_active_data_loaded(state: &mut AppState, loader: &MiseLoader) {
             if let Some(tool) = state.selected_tool().cloned()
                 && !state.tools_vm.details_cache.contains_key(&tool.name)
             {
-                state.domain_states.mark_loading(Domain::ToolDetail, gen_id);
-                loader.request_domain(gen_id, profile.clone(), Domain::ToolDetail, Some(tool.name));
+                request_target(state, loader, Domain::ToolDetail, &tool.name);
             }
             if state.domain_states.needs_fetch(Domain::Outdated, gen_id) {
-                state.domain_states.mark_loading(Domain::Outdated, gen_id);
-                loader.request_domain(gen_id, profile.clone(), Domain::Outdated, None);
+                request_check(state, loader, Domain::Outdated);
             }
             if state.tool_subview == ToolSubView::Lock
                 && state.tools_vm.lock_preview.is_none()
@@ -145,8 +172,7 @@ pub fn ensure_active_data_loaded(state: &mut AppState, loader: &MiseLoader) {
                 }
                 ConfigSubView::Doctor => {
                     if state.domain_states.needs_fetch(Domain::Doctor, gen_id) {
-                        state.domain_states.mark_loading(Domain::Doctor, gen_id);
-                        loader.request_domain(gen_id, profile, Domain::Doctor, None);
+                        request_check(state, loader, Domain::Doctor);
                     }
                 }
                 ConfigSubView::Settings => {
@@ -370,6 +396,7 @@ pub fn apply_action(
             if !state.filters.get(panel).is_empty() {
                 state.filters.get_mut(panel).clear();
                 state.rebuild_panel(panel);
+                move_panel_selection(state, panel, 0, loader);
                 state.push_toast(ToastLevel::Info, "Filter cleared");
             }
         }
@@ -433,72 +460,37 @@ pub fn apply_action(
         }
 
         // ---- Tasks panel ----
-        Action::TaskRunForeground => {
-            let Some(idx) = state.list_states.tasks.selected() else {
-                return;
-            };
-            match state.task_rows.get(idx).cloned() {
-                Some(TaskRow::Group { .. }) => toggle_current_task_group(state),
-                Some(TaskRow::Task { task, .. }) => {
-                    let info = state
-                        .task_info_cache
-                        .get(&task.name)
-                        .cloned()
-                        .unwrap_or(*task);
-                    if should_open_template_scaffold(state, &info) {
-                        open_template_scaffold(state, None, false, false);
-                    } else if info
-                        .usage_spec
-                        .as_ref()
-                        .is_some_and(|u| u.has_required_inputs())
-                    {
-                        open_task_args_form(state, &info, false, false, loader);
-                    } else {
-                        launch_task_execution(state, runner, info.name, Vec::new(), false, false);
-                    }
-                }
-                None => {}
-            }
-        }
-        Action::TaskRunBackground => {
-            let Some(idx) = state.list_states.tasks.selected() else {
-                return;
-            };
-            match state.task_rows.get(idx).cloned() {
-                Some(TaskRow::Group { .. }) => toggle_current_task_group(state),
-                Some(TaskRow::Task { task, .. }) => {
-                    let info = state
-                        .task_info_cache
-                        .get(&task.name)
-                        .cloned()
-                        .unwrap_or(*task);
-                    if should_open_template_scaffold(state, &info) {
-                        open_template_scaffold(state, None, true, false);
-                    } else if info
-                        .usage_spec
-                        .as_ref()
-                        .is_some_and(|u| u.has_required_inputs())
-                    {
-                        open_task_args_form(state, &info, true, false, loader);
-                    } else {
-                        launch_task_execution(state, runner, info.name, Vec::new(), true, false);
-                    }
-                }
-                None => {}
-            }
-        }
-        Action::TaskRunWithArgs => {
-            if let Some(task) = state.selected_task().cloned() {
-                let info = state
-                    .task_info_cache
-                    .get(&task.name)
-                    .cloned()
-                    .unwrap_or(task);
-                if should_open_template_scaffold(state, &info) {
-                    open_template_scaffold(state, None, true, false);
+        Action::TaskRunForeground | Action::TaskRunBackground | Action::TaskRunWithArgs => {
+            let background = action != Action::TaskRunForeground;
+            if let Some(task) = state.selected_task() {
+                if should_open_template_scaffold(state, task) {
+                    open_template_scaffold(state, None, background, false);
                 } else {
-                    open_task_args_form(state, &info, true, false, loader);
+                    let info = state
+                        .task_info_cache
+                        .get(&task.name)
+                        .unwrap_or(task)
+                        .clone();
+                    if action == Action::TaskRunWithArgs
+                        || info
+                            .usage_spec
+                            .as_ref()
+                            .is_some_and(|u| u.has_required_inputs())
+                    {
+                        open_task_args_form(state, &info, background, false, loader);
+                    } else {
+                        launch_task_execution(
+                            state,
+                            runner,
+                            info.name,
+                            Vec::new(),
+                            background,
+                            false,
+                        );
+                    }
                 }
+            } else if action != Action::TaskRunWithArgs {
+                toggle_current_task_group(state);
             }
         }
         Action::TaskRunForce => {
@@ -803,22 +795,11 @@ pub fn apply_action(
         Action::ToolRunAudit => {
             state.active_panel = Panel::Tools;
             state.tool_subview = ToolSubView::Audit;
-            state
-                .domain_states
-                .mark_loading(Domain::Audit, state.generation);
-            loader.request_domain(state.generation, state.profile.clone(), Domain::Audit, None);
+            request_check(state, loader, Domain::Audit);
             state.push_toast(ToastLevel::Info, "Running OSV.dev security audit...");
         }
         Action::ToolRefreshOutdated => {
-            state
-                .domain_states
-                .mark_loading(Domain::Outdated, state.generation);
-            loader.request_domain(
-                state.generation,
-                state.profile.clone(),
-                Domain::Outdated,
-                None,
-            );
+            request_check(state, loader, Domain::Outdated);
             state.push_toast(ToastLevel::Info, "Checking outdated tools...");
         }
         Action::ToolCycleScope => {
@@ -879,7 +860,7 @@ pub fn apply_action(
 
         // ---- Env panel ----
         Action::EnvAddNew => {
-            let (target_files, target_idx) = build_env_target_files_for(state, None);
+            let (target_files, target_idx) = env_target_files(state, None);
             state.overlay = Overlay::EnvSetForm {
                 mode: EnvFormMode::Create {
                     key: TextInput::default(),
@@ -894,7 +875,7 @@ pub fn apply_action(
         Action::EnvAddOrEdit => {
             if let Some(row) = state.selected_env().cloned() {
                 let (target_files, target_idx) =
-                    build_env_target_files_for(state, row.source.as_deref());
+                    env_target_files(state, Some(row.source.as_deref().unwrap_or_default()));
                 let masked_secret = row.sensitive && !state.is_env_revealed(&row.key);
                 let initial_val = if masked_secret {
                     state.push_toast(
@@ -917,7 +898,7 @@ pub fn apply_action(
                     focus: EnvFormFocus::Value,
                 };
             } else {
-                let (target_files, target_idx) = build_env_target_files_for(state, None);
+                let (target_files, target_idx) = env_target_files(state, None);
                 state.overlay = Overlay::EnvSetForm {
                     mode: EnvFormMode::Create {
                         key: TextInput::default(),
@@ -1050,15 +1031,7 @@ pub fn apply_action(
         Action::ConfigRefreshDoctor => {
             state.active_panel = Panel::Config;
             state.config_subview = ConfigSubView::Doctor;
-            state
-                .domain_states
-                .mark_loading(Domain::Doctor, state.generation);
-            loader.request_domain(
-                state.generation,
-                state.profile.clone(),
-                Domain::Doctor,
-                None,
-            );
+            request_check(state, loader, Domain::Doctor);
             state.push_toast(ToastLevel::Info, "Running `mise doctor --json`...");
         }
         Action::ConfigDoctorReshim => {
@@ -1179,24 +1152,14 @@ pub fn apply_action(
             if let Some(id) = target_id {
                 match runner.kill_job_checked(id) {
                     KillOutcome::SentSigterm => {
-                        if let Some(rec) = state.jobs.get_mut(&id) {
-                            rec.status = JobStatus::Terminating;
-                        }
-                        state
-                            .command_log
-                            .update_job_status(id, JobStatus::Terminating);
+                        state.update_job_status(id, JobStatus::Terminating);
                         state.push_toast(
                             ToastLevel::Warning,
                             format!("Sent SIGTERM to job #{}...", id.0),
                         );
                     }
                     KillOutcome::CancelledBeforeSpawn => {
-                        if let Some(rec) = state.jobs.get_mut(&id) {
-                            rec.status = JobStatus::Terminating;
-                        }
-                        state
-                            .command_log
-                            .update_job_status(id, JobStatus::Terminating);
+                        state.update_job_status(id, JobStatus::Terminating);
                         state.push_toast(
                             ToastLevel::Warning,
                             format!("Cancelled pending job #{}...", id.0),
@@ -1300,20 +1263,21 @@ pub fn execute_confirmed(
                 );
             }
         }
-        ConfirmAction::ScaffoldTemplate { template, name } => {
-            let label = format!("scaffold:{template}/{name}");
-            spawn_user_mise_job(
+        ConfirmAction::ScaffoldTemplate {
+            template,
+            name,
+            background,
+        } => match validate_scaffold_project_name(&state.workdir, &name) {
+            Ok(_) => launch_task_execution(
                 state,
                 runner,
-                vec!["run".into(), "new".into(), template, name],
-                label.clone(),
-                None,
-            );
-            state.push_toast(
-                ToastLevel::Info,
-                format!("Running `{label}` in background..."),
-            );
-        }
+                "new".into(),
+                vec![template, name],
+                background,
+                false,
+            ),
+            Err(reason) => state.push_toast(ToastLevel::Warning, reason),
+        },
     }
     state.dirty = true;
 }
@@ -1346,16 +1310,7 @@ pub fn launch_task_execution(
         return;
     }
 
-    let mut cmd_args = vec!["run".to_string()];
-    if force {
-        cmd_args.push("--force".to_string());
-    }
-    cmd_args.push(task_name.clone());
-    if !extra_args.is_empty() {
-        cmd_args.push("--".to_string());
-        cmd_args.extend(extra_args.iter().cloned());
-    }
-
+    let cmd_args = BackgroundRunner::task_args(task_name.clone(), extra_args.clone(), force);
     let cmd_display = state.format_mise_command(&cmd_args);
     let job_id = runner.spawn_mise_task(
         state.workdir.clone(),
@@ -1403,14 +1358,31 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent) {
     if ev.generation != state.generation {
         return;
     }
+    let log_id = ev.log_entry.as_ref().map(|log| log.id);
     if let Some(log) = ev.log_entry {
         state.command_log.push(log);
         state.clamp_panel_selection(Panel::Jobs);
     }
 
-    if !matches!(ev.payload, MisePayload::Error { .. }) {
-        state.domain_states.mark_ready(ev.domain, ev.generation);
+    let (target, error) = match &ev.payload {
+        MisePayload::TaskInfo { task_name, .. }
+        | MisePayload::TaskDeps { task_name, .. }
+        | MisePayload::TaskHistory { task_name, .. } => (Some(task_name.as_str()), None),
+        MisePayload::ToolDetail { tool_name, .. } | MisePayload::ToolVersions { tool_name, .. } => {
+            (Some(tool_name.as_str()), None)
+        }
+        MisePayload::Error { target, message } => (target.as_deref(), Some(message.clone())),
+        _ => (None, None),
+    };
+    if target.is_some()
+        && let Some(id) = log_id
+        && !matches!(state.domain_states.get_target(ev.domain, target), crate::app::state::DomainLoadState::Loading { request_id: Some(active), .. } if *active == id)
+    {
+        return;
     }
+    state
+        .domain_states
+        .finish(ev.domain, target, ev.generation, error);
 
     match ev.payload {
         MisePayload::Tasks(tasks) => {
@@ -1486,17 +1458,12 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent) {
             choices.extend(versions);
             if let Overlay::RegistryPicker {
                 step:
-                    RegistryStep::PickVersion {
-                        ref tool,
-                        versions: ref mut existing,
-                        ref mut loading,
-                        ..
-                    },
-            } = state.overlay
+                    RegistryStep::PickVersion { tool, versions, .. }
+                    | RegistryStep::PickScope { tool, versions, .. },
+            } = &mut state.overlay
                 && tool == &tool_name
             {
-                *existing = choices;
-                *loading = false;
+                *versions = choices;
             }
         }
         MisePayload::Registry(entries) => {
@@ -1531,6 +1498,15 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent) {
         } => {
             state.env_vm.raw_extended = extended;
             state.env_vm.redacted_keys = redacted_keys;
+            if let Overlay::EnvSetForm {
+                mode: EnvFormMode::Create { key },
+                target_policy: TargetFilePolicy::AutoRouted,
+                target_idx,
+                ..
+            } = &mut state.overlay
+            {
+                *target_idx = Some(usize::from(state.env_vm.is_sensitive(key.value.trim())));
+            }
             state.env_vm.paths = paths;
             state.env_vm.vars = vars;
             state.rebuild_env();
@@ -1567,18 +1543,58 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent) {
         MisePayload::Templates(templates) => {
             state.templates = templates;
         }
-        MisePayload::Error { domain, message } => {
-            state
-                .domain_states
-                .mark_failed(domain, ev.generation, message.clone());
+        MisePayload::Error { message, target } => {
+            let domain = ev.domain;
             // Silently ignore optional experimental probes if unsupported
             if !matches!(domain, Domain::Daemons | Domain::Deps) {
-                state.push_toast(ToastLevel::Error, format!("{domain}: {message}"));
+                let subject =
+                    target.map_or_else(|| domain.to_string(), |t| format!("{domain} ({t})"));
+                state.push_toast(ToastLevel::Error, format!("{subject}: {message}"));
             }
         }
     }
 
     state.dirty = true;
+}
+
+pub(super) fn invalidate_history(state: &mut AppState, loader: &MiseLoader, name: &str) {
+    state.task_history_cache.remove(name);
+    if let Some(task) = state.tasks.iter_mut().find(|task| task.name == name) {
+        task.history = None;
+    }
+    for row in &mut state.task_rows {
+        if let TaskRow::Task { task, .. } = row
+            && task.name == name
+        {
+            task.history = None;
+        }
+    }
+    if let Some(task) = state.task_info_cache.get_mut(name) {
+        task.history = None;
+    }
+    state
+        .domain_states
+        .invalidate(Domain::TaskHistory, Some(name));
+    let mut visible = state.active_panel == Panel::Tasks
+        && state.task_subview == TaskSubView::History
+        && state.selected_task().is_some_and(|t| t.name == name);
+    if let Overlay::TaskArgsForm {
+        task_name,
+        recent_args,
+        focus,
+        ..
+    } = &mut state.overlay
+        && task_name == name
+    {
+        recent_args.clear();
+        if let ArgsFocus::ExtraArgs { history_idx } = focus {
+            *history_idx = None;
+        }
+        visible = true;
+    }
+    if visible {
+        request_target(state, loader, Domain::TaskHistory, name);
+    }
 }
 
 /// Apply an incoming `RunnerEvent` to job records, command log, auto-follow, and reload hooks.
@@ -1590,14 +1606,7 @@ pub fn apply_runner_event(state: &mut AppState, ev: RunnerEvent, loader: &MiseLo
             }
         }
         RunnerEvent::Terminating { job_id } => {
-            if let Some(rec) = state.jobs.get_mut(&job_id)
-                && rec.status.is_running()
-            {
-                rec.status = JobStatus::Terminating;
-            }
-            state
-                .command_log
-                .update_job_status(job_id, JobStatus::Terminating);
+            state.update_job_status(job_id, JobStatus::Terminating);
         }
         RunnerEvent::Output {
             job_id,
@@ -1636,16 +1645,16 @@ pub fn apply_runner_event(state: &mut AppState, ev: RunnerEvent, loader: &MiseLo
                     duration_ms,
                 }
             };
-            let mut label = format!("job #{}", job_id.0);
-            let mut is_mutation = false;
-            if let Some(rec) = state.jobs.get_mut(&job_id) {
-                rec.status = status.clone();
-                label = rec.label.clone();
-                is_mutation = rec.task_name.is_none()
-                    && !rec.label.starts_with("tasks:validate")
-                    && !rec.label.starts_with("doctor:");
+            let Some(rec) = state.update_job_status(job_id, status.clone()) else {
+                return;
+            };
+            let label = rec.label.clone();
+            let is_mutation = rec.task_name.is_none()
+                && !label.starts_with("tasks:validate")
+                && !label.starts_with("doctor:");
+            if let Some(task) = rec.task_name.clone() {
+                invalidate_history(state, loader, &task);
             }
-            state.command_log.update_job_status(job_id, status.clone());
             let secs = duration_ms as f64 / 1000.0;
             match status {
                 JobStatus::Success { .. } => {
@@ -1852,17 +1861,8 @@ fn move_cursor_or_scroll(state: &mut AppState, delta: isize, loader: &MiseLoader
                 state.auto_follow = false;
             }
         }
-        FocusArea::Log => {
-            move_panel_selection(state, Panel::Jobs, delta);
-            state.selected_job_id = state.selected_command_log_entry().and_then(|e| e.job_id);
-        }
-        FocusArea::Sidebar => {
-            let panel = state.active_panel;
-            move_panel_selection(state, panel, delta);
-            state.detail_scroll.scroll_top();
-            state.preload_selected_content();
-            ensure_active_data_loaded(state, loader);
-        }
+        FocusArea::Log => move_panel_selection(state, Panel::Jobs, delta, loader),
+        FocusArea::Sidebar => move_panel_selection(state, state.active_panel, delta, loader),
     }
 }
 
@@ -1929,15 +1929,28 @@ fn move_bottom(state: &mut AppState, loader: &MiseLoader) {
     }
 }
 
-fn move_panel_selection(state: &mut AppState, panel: Panel, delta: isize) {
+pub(super) fn move_panel_selection(
+    state: &mut AppState,
+    panel: Panel,
+    delta: isize,
+    loader: &MiseLoader,
+) {
     let len = state.current_list_len(panel);
-    if len == 0 {
-        state.list_states.get_mut(panel).select(None);
-        return;
+    let list = state.list_states.get_mut(panel);
+    let next = (len > 0).then(|| {
+        list.selected()
+            .unwrap_or(0)
+            .saturating_add_signed(delta)
+            .min(len - 1)
+    });
+    list.select(next);
+    if panel == Panel::Jobs {
+        state.selected_job_id = state.selected_command_log_entry().and_then(|e| e.job_id);
+    } else {
+        state.detail_scroll.scroll_top();
+        state.preload_selected_content();
+        ensure_active_data_loaded(state, loader);
     }
-    let cur = state.list_states.get(panel).selected().unwrap_or(0) as isize;
-    let next = (cur + delta).clamp(0, (len - 1) as isize) as usize;
-    state.list_states.get_mut(panel).select(Some(next));
 }
 
 fn toggle_current_task_group(state: &mut AppState) {
@@ -1967,11 +1980,17 @@ fn toggle_current_task_group(state: &mut AppState) {
 }
 
 pub fn should_open_template_scaffold(state: &AppState, task: &MiseTask) -> bool {
-    task.name == "new"
+    task.global
+        && task.name == "new"
         && !state.templates.is_empty()
         && task
             .usage_spec
             .as_ref()
+            .is_none_or(|spec| !spec.has_any_inputs())
+        && state
+            .task_info_cache
+            .get(&task.name)
+            .and_then(|info| info.usage_spec.as_ref())
             .is_none_or(|spec| !spec.has_any_inputs())
 }
 
@@ -1993,7 +2012,7 @@ pub fn open_template_scaffold(
     };
 }
 
-/// Validate a project directory name for `mise run new <template> <name>`.
+/// Validate a project directory name for `mise run new -- <template> <name>`.
 #[allow(clippy::disallowed_methods)] // explicit I/O boundary
 pub fn validate_scaffold_project_name(
     workdir: &std::path::Path,
@@ -2012,10 +2031,11 @@ pub fn validate_scaffold_project_name(
         return Err("Project name cannot contain spaces");
     }
     let target = workdir.join(name);
-    if target.exists() {
-        return Err("Target directory already exists");
+    match target.symlink_metadata() {
+        Ok(_) => Err("Target directory already exists"),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(target),
+        Err(_) => Err("Cannot inspect target directory"),
     }
-    Ok(target)
 }
 
 fn collect_recent_args(entries: &[crate::mise::schema::TaskHistoryEntry]) -> Vec<String> {
@@ -2024,10 +2044,9 @@ fn collect_recent_args(entries: &[crate::mise::schema::TaskHistoryEntry]) -> Vec
         if entry.args.is_empty() {
             continue;
         }
-        let joined = entry.args.join(" ");
-        let trimmed = joined.trim();
-        if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
-            out.push(trimmed.to_string());
+        let joined = crate::runner::foreground::join_shell_words(&entry.args);
+        if !out.contains(&joined) {
+            out.push(joined);
             if out.len() >= 8 {
                 break;
             }
@@ -2050,15 +2069,7 @@ fn open_task_args_form(
         .unwrap_or_default();
 
     if fields.is_empty() && !state.task_info_cache.contains_key(&task.name) {
-        state
-            .domain_states
-            .mark_loading(Domain::TaskInfo, state.generation);
-        loader.request_domain(
-            state.generation,
-            state.profile.clone(),
-            Domain::TaskInfo,
-            Some(task.name.clone()),
-        );
+        request_target(state, loader, Domain::TaskInfo, &task.name);
     }
 
     let recent_args = state
@@ -2067,16 +2078,8 @@ fn open_task_args_form(
         .map(|entries| collect_recent_args(entries))
         .unwrap_or_default();
 
-    if recent_args.is_empty() && !state.task_history_cache.contains_key(&task.name) {
-        state
-            .domain_states
-            .mark_loading(Domain::TaskHistory, state.generation);
-        loader.request_domain(
-            state.generation,
-            state.profile.clone(),
-            Domain::TaskHistory,
-            Some(task.name.clone()),
-        );
+    if !state.task_history_cache.contains_key(&task.name) {
+        request_target(state, loader, Domain::TaskHistory, &task.name);
     }
 
     let focus = if fields.is_empty() {
@@ -2103,7 +2106,7 @@ fn build_arg_fields(spec: &crate::mise::schema::TaskUsageSpec) -> Vec<ArgField> 
                 .default
                 .as_deref()
                 .and_then(|d| arg.choices.iter().position(|c| c == d))
-                .unwrap_or(0);
+                .or(arg.required.then_some(0));
             (
                 ArgFieldKind::Choice {
                     choices: arg.choices.clone(),
@@ -2145,7 +2148,7 @@ fn build_arg_fields(spec: &crate::mise::schema::TaskUsageSpec) -> Vec<ArgField> 
                 let default_val = flag.default.as_deref().or(arg.default.as_deref());
                 let selected = default_val
                     .and_then(|d| arg.choices.iter().position(|c| c == d))
-                    .unwrap_or(0);
+                    .or(flag.required.then_some(0));
                 (
                     ArgFieldKind::Choice {
                         choices: arg.choices.clone(),
@@ -2175,7 +2178,7 @@ fn build_arg_fields(spec: &crate::mise::schema::TaskUsageSpec) -> Vec<ArgField> 
     fields
 }
 
-fn build_env_target_files_for(state: &AppState, source_path: Option<&str>) -> (Vec<String>, usize) {
+fn env_target_files(state: &AppState, source_path: Option<&str>) -> (Vec<String>, Option<usize>) {
     let mut targets = vec!["mise.toml".to_string(), "mise.local.toml".to_string()];
     if let Some(env_name) = state.profile.as_deref().filter(|s| !s.contains(',')) {
         let candidate = format!("mise.{env_name}.toml");
@@ -2184,30 +2187,26 @@ fn build_env_target_files_for(state: &AppState, source_path: Option<&str>) -> (V
         }
     }
 
-    let mut default_idx = 0;
-    if let Some(src) = source_path.filter(|s| !s.is_empty()) {
-        let src_path = std::path::Path::new(src);
-        let rel = src_path
-            .strip_prefix(&state.workdir)
-            .ok()
-            .map(|p| p.to_string_lossy().to_string())
-            .or_else(|| {
-                src_path
-                    .file_name()
-                    .map(|f| f.to_string_lossy().to_string())
-                    .filter(|f| f.starts_with("mise.") && f.ends_with(".toml"))
-            });
-        if let Some(rel_name) = rel {
-            if let Some(pos) = targets.iter().position(|t| t == &rel_name) {
-                default_idx = pos;
-            } else if rel_name.ends_with(".toml") {
-                default_idx = targets.len();
-                targets.push(rel_name);
-            }
-        }
+    let Some(source) = source_path else {
+        return (targets, Some(0));
+    };
+    let path = std::path::Path::new(source);
+    if !path.is_absolute() || !source.ends_with(".toml") {
+        return (targets, None);
     }
-
-    (targets, default_idx)
+    let target = path
+        .strip_prefix(&state.workdir)
+        .unwrap_or(path)
+        .display()
+        .to_string();
+    let idx = targets
+        .iter()
+        .position(|t| t == &target)
+        .unwrap_or_else(|| {
+            targets.push(target);
+            targets.len() - 1
+        });
+    (targets, Some(idx))
 }
 
 fn spawn_user_mise_job(

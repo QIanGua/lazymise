@@ -6,7 +6,7 @@ use crate::action::{
     Action, ConfigSubView, EnvSubView, FocusArea, Panel, TaskSubView, ToolSubView,
 };
 use crate::app::overlay::handle_overlay_key;
-use crate::app::reducer::apply_action;
+use crate::app::reducer::{apply_action, move_panel_selection};
 use crate::app::state::{AppState, DOUBLE_CLICK_WINDOW, Overlay};
 use crate::mise::loader::MiseLoader;
 use crate::runner::BackgroundRunner;
@@ -84,11 +84,7 @@ fn handle_wheel(
             state.dirty = true;
         }
         FocusArea::Log => {
-            let prev_focus = state.focus;
-            state.focus = FocusArea::Log;
-            let step = if delta > 0 { 1 } else { -1 };
-            move_panel_cursor(state, Panel::Jobs, step);
-            state.focus = prev_focus;
+            move_panel_selection(state, Panel::Jobs, delta.signum(), loader);
             state.dirty = true;
         }
         FocusArea::Sidebar => {
@@ -102,9 +98,7 @@ fn handle_wheel(
             if hovered_panel != state.active_panel {
                 apply_action(state, Action::FocusPanel(hovered_panel), loader, runner);
             }
-            let step = if delta > 0 { 1 } else { -1 };
-            move_panel_cursor(state, hovered_panel, step);
-            state.preload_selected_content();
+            move_panel_selection(state, hovered_panel, delta.signum(), loader);
             state.dirty = true;
         }
     }
@@ -221,21 +215,5 @@ fn handle_left_click(
             }
             state.dirty = true;
         }
-    }
-}
-
-fn move_panel_cursor(state: &mut AppState, panel: Panel, delta: isize) {
-    let len = state.current_list_len(panel);
-    if len == 0 {
-        state.list_states.get_mut(panel).select(None);
-        return;
-    }
-    let cur = state.list_states.get(panel).selected().unwrap_or(0) as isize;
-    let next = (cur + delta).clamp(0, (len - 1) as isize) as usize;
-    state.list_states.get_mut(panel).select(Some(next));
-    if panel == Panel::Jobs {
-        state.selected_job_id = state.selected_command_log_entry().and_then(|e| e.job_id);
-    } else {
-        state.detail_scroll.scroll_top();
     }
 }

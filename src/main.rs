@@ -78,27 +78,15 @@ fn spawn_input_thread(tx: mpsc::Sender<AppEvent>) -> InputPauseHandle {
         loop {
             {
                 let mut st = lock.lock().expect("input control mutex poisoned");
-                match *st {
-                    InputThreadState::ShuttingDown => break,
-                    InputThreadState::Pausing => {
+                while *st != InputThreadState::Running {
+                    if *st == InputThreadState::ShuttingDown {
+                        return;
+                    }
+                    if *st == InputThreadState::Pausing {
                         *st = InputThreadState::Paused;
                         cvar.notify_all();
-                        while *st == InputThreadState::Paused {
-                            st = cvar.wait(st).expect("input control condvar poisoned");
-                        }
-                        if *st == InputThreadState::ShuttingDown {
-                            break;
-                        }
                     }
-                    InputThreadState::Paused => {
-                        while *st == InputThreadState::Paused {
-                            st = cvar.wait(st).expect("input control condvar poisoned");
-                        }
-                        if *st == InputThreadState::ShuttingDown {
-                            break;
-                        }
-                    }
-                    InputThreadState::Running => {}
+                    st = cvar.wait(st).expect("input control condvar poisoned");
                 }
             }
 
@@ -134,7 +122,7 @@ fn main() -> Result<()> {
         reset,
     }) = cli.command
     {
-        return run_stats_cli(project, cwd, top, json, reset);
+        return run_stats_cli(cli.dir, project, cwd, top, json, reset);
     }
 
     if std::env::var_os("LAZYMISE_NESTED").is_some_and(|v| !v.is_empty() && v != "0") {
@@ -148,7 +136,7 @@ fn main() -> Result<()> {
         );
     }
     let workdir = match cli.dir {
-        Some(d) => d,
+        Some(d) => std::path::absolute(d)?,
         None => std::env::current_dir()?,
     };
 
@@ -170,9 +158,14 @@ fn main() -> Result<()> {
     let input_handle = spawn_input_thread(tx.clone());
 
     let mut app = App::new(workdir, cli.env, cli.tab.into(), tx);
-    app.state.stats.enable_persistence(default_stats_path());
+    if let Err(err) = app.state.stats.enable_persistence(default_stats_path()) {
+        app.state.push_toast(
+            ToastLevel::Error,
+            format!("Failed to load usage stats: {err:#}"),
+        );
+    }
     let (res, mut app) = run_app(&mut terminal, app, rx, &input_handle);
-    let _ = app.state.stats.flush();
+    let saved = app.state.stats.flush();
 
     input_handle.shutdown();
 
@@ -184,10 +177,12 @@ fn main() -> Result<()> {
     )?;
     terminal.show_cursor()?;
 
-    res
+    res.and(saved)
 }
 
+#[allow(clippy::disallowed_methods)]
 fn run_stats_cli(
+    dir: Option<std::path::PathBuf>,
     project: Option<std::path::PathBuf>,
     cwd: bool,
     top: usize,
@@ -195,24 +190,36 @@ fn run_stats_cli(
     reset: bool,
 ) -> Result<()> {
     let path = default_stats_path();
-    let project_filter = if let Some(p) = project {
-        Some(p)
-    } else if cwd {
-        Some(std::env::current_dir()?)
-    } else {
-        None
+    anyhow::ensure!(
+        !reset || dir.is_none() || cwd || project.is_some(),
+        "stats --reset with -C requires --cwd or --project"
+    );
+    let directory = |p: std::path::PathBuf| -> Result<std::path::PathBuf> {
+        anyhow::ensure!(p.is_dir(), "invalid project directory: {}", p.display());
+        let canonical = p.canonicalize()?;
+        anyhow::ensure!(canonical.to_str().is_some(), "project path is not UTF-8");
+        Ok(canonical)
+    };
+    let base = match dir {
+        Some(d) => directory(d)?,
+        None => std::env::current_dir()?,
+    };
+    let project_filter = match project {
+        Some(p) => {
+            anyhow::ensure!(!p.as_os_str().is_empty(), "empty project directory");
+            Some(directory(base.join(p))?)
+        }
+        None if cwd => Some(directory(base)?),
+        None => None,
     };
 
     if reset {
-        let mut store = UsageStore::load_from(&path).unwrap_or_default();
-        if let Some(ref proj) = project_filter {
-            let key = normalize_project_key(proj);
-            store.projects.remove(&key);
-            store.save_atomic(&path)?;
+        let project = project_filter.as_ref().map(|p| p.to_string_lossy());
+        let project = project.as_deref();
+        UsageStore::reset_at(&path, project)?;
+        if let Some(key) = project {
             println!("Cleared usage stats for project: {key}");
         } else {
-            store = UsageStore::default();
-            store.save_atomic(&path)?;
             println!("Cleared all usage stats at {}", path.display());
         }
         return Ok(());
@@ -279,7 +286,9 @@ fn run_app_loop(
                 match rx.recv_timeout(wait) {
                     Ok(ev) => {
                         app.handle_event(ev);
-                        while let Ok(more) = rx.try_recv() {
+                        while !app.state.is_exiting()
+                            && let Ok(more) = rx.try_recv()
+                        {
                             app.handle_event(more);
                         }
                         if last_tick.elapsed() >= TICK_INTERVAL {
@@ -300,7 +309,9 @@ fn run_app_loop(
                 match rx.recv_timeout(wait) {
                     Ok(ev) => {
                         app.handle_event(ev);
-                        while let Ok(more) = rx.try_recv() {
+                        while !app.state.is_exiting()
+                            && let Ok(more) = rx.try_recv()
+                        {
                             app.handle_event(more);
                         }
                         last_tick = Instant::now();
@@ -317,7 +328,9 @@ fn run_app_loop(
                 match rx.recv() {
                     Ok(ev) => {
                         app.handle_event(ev);
-                        while let Ok(more) = rx.try_recv() {
+                        while !app.state.is_exiting()
+                            && let Ok(more) = rx.try_recv()
+                        {
                             app.handle_event(more);
                         }
                         last_tick = Instant::now();
@@ -345,15 +358,7 @@ fn handle_foreground(
 
     let result = match &req {
         ForegroundRequest::RunTask { name, args, force } => {
-            let mut mise_args = vec!["run".to_string()];
-            if *force {
-                mise_args.push("--force".to_string());
-            }
-            mise_args.push(name.clone());
-            if !args.is_empty() {
-                mise_args.push("--".to_string());
-                mise_args.extend(args.iter().cloned());
-            }
+            let mise_args = BackgroundRunner::task_args(name.clone(), args.clone(), *force);
             let full = BackgroundRunner::build_mise_args(&workdir, &profile, &mise_args);
             run_foreground(terminal, &workdir, "mise", &full, true, true)
                 .map(|(code, ms)| (code, ms, false))

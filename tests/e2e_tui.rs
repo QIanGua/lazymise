@@ -703,7 +703,6 @@ fn e2e_overlays_help_context_palette_registry_args_env_and_generate() {
     assert!(top_header.contains("[⠋ deploy "));
     app.runner.kill_all();
 
-    // 7. Config `g` Generate & Templates modal -> TemplateScaffold direct execution
     app.handle_event(key(KeyCode::Char('4')));
     app.handle_event(key(KeyCode::Char('g')));
     let gen_frame = render_frame(&mut app, 140, 40);
@@ -722,7 +721,19 @@ fn e2e_overlays_help_context_palette_registry_args_env_and_generate() {
     assert!(scaffold_frame.contains("Cargo.toml"));
     send_str(&mut app, "my-app");
     let ready_frame = render_frame(&mut app, 140, 40);
-    assert!(ready_frame.contains("mise -E staging,local run new rust-cli my-app"));
+    let expected = "mise -C /tmp/lazymise-e2e -E staging,local run new -- rust-cli my-app";
+    assert!(ready_frame.contains(expected));
+    app.handle_event(key(KeyCode::Enter));
+    assert!(
+        matches!(&app.state.overlay, Overlay::Confirm { command_preview, detail, .. }
+        if command_preview == expected && detail.contains("/tmp/lazymise-e2e/my-app"))
+    );
+    assert!(
+        app.state
+            .jobs
+            .values()
+            .all(|job| job.task_name.as_deref() != Some("new"))
+    );
     app.handle_event(key(KeyCode::Enter));
     assert!(matches!(app.state.overlay, Overlay::None));
     assert!(app.state.jobs.values().any(|j| {
@@ -835,7 +846,7 @@ fn e2e_streamlined_modals_template_scaffold_args_env_profile_registry_and_filter
     let tpl_frame = render_frame(&mut app, 120, 32);
     assert!(tpl_frame.contains("noisy-opt/"));
     assert!(tpl_frame.contains("├── experiments/"));
-    assert!(tpl_frame.contains("mise run new research noisy-opt"));
+    assert!(tpl_frame.contains("mise -C /tmp/lazymise-e2e-ux run new -- research noisy-opt"));
     // Invalid slash name keeps modal open with warning
     send_str(&mut app, "/bad");
     app.handle_event(key(KeyCode::Enter));
@@ -878,7 +889,7 @@ fn e2e_streamlined_modals_template_scaffold_args_env_profile_registry_and_filter
     assert!(matches!(
         app.state.overlay,
         Overlay::EnvSetForm {
-            target_idx: 1,
+            target_idx: Some(1),
             focus: EnvFormFocus::Value,
             mode: EnvFormMode::Edit { .. },
             ..
@@ -900,7 +911,10 @@ fn e2e_streamlined_modals_template_scaffold_args_env_profile_registry_and_filter
     // Sensitive key automatically targets mise.local.toml (index 1)
     assert!(matches!(
         app.state.overlay,
-        Overlay::EnvSetForm { target_idx: 1, .. }
+        Overlay::EnvSetForm {
+            target_idx: Some(1),
+            ..
+        }
     ));
     // Pressing Enter on KEY with empty VALUE smoothly advances to VALUE
     app.handle_event(key(KeyCode::Enter));
@@ -951,13 +965,29 @@ fn e2e_streamlined_modals_template_scaffold_args_env_profile_registry_and_filter
     // 6. Filter bar allows ↑/↓ live cursor navigation while typing
     app.handle_event(key(KeyCode::Char('1')));
     app.handle_event(key(KeyCode::Char('/')));
-    let before = app.state.list_states.tasks.selected().unwrap_or(0);
+    assert!(matches!(
+        app.state.overlay,
+        Overlay::Filter {
+            panel: Panel::Tasks,
+            ..
+        }
+    ));
+    let first = app
+        .state
+        .task_rows
+        .iter()
+        .position(|row| row.as_task().is_some_and(|t| t.name == "check"))
+        .unwrap();
+    app.state.list_states.tasks.select(Some(first));
+    app.state.task_subview = TaskSubView::History;
     app.handle_event(key(KeyCode::Down));
-    let after = app.state.list_states.tasks.selected().unwrap_or(0);
-    assert!(after >= before);
-    app.handle_event(key(KeyCode::Esc));
+    assert_eq!(app.state.list_states.tasks.selected(), Some(first + 1));
+    assert_eq!(app.state.selected_task().unwrap().name, "deploy");
+    assert!(app.state.is_domain_loading(Domain::TaskHistory));
+    app.handle_event(key(KeyCode::Enter));
+    assert!(matches!(app.state.overlay, Overlay::None));
+    assert_eq!(app.state.selected_task().unwrap().name, "deploy");
 
-    // 7. Avy-style Jump Hints (`;`) highlight sub-views (`a`-`f`), panels (`1`-`5`), env (`e`), and visible rows (`g`-`m`)
     render_frame(&mut app, 140, 40);
     app.handle_event(key(KeyCode::Char(';')));
     assert!(matches!(
@@ -1311,6 +1341,30 @@ fn e2e_verifier_regressions_palette_jump_secret_guard_daemon_and_mouse_offset() 
     assert!(!confirm_frame.contains("new-super-secret-999"));
     app.handle_event(key(KeyCode::Esc));
 
+    app.state.env_vm.redacted_keys.insert("CUSTOM_VALUE".into());
+    app.handle_event(key(KeyCode::Char('a')));
+    send_str(&mut app, "CUSTOM_VALUE");
+    app.handle_event(key(KeyCode::Enter));
+    send_str(&mut app, "private-content");
+    let masked = render_frame(&mut app, 140, 40);
+    assert!(!masked.contains("private-content"));
+    assert!(masked.contains("mise.local.toml"));
+    app.handle_event(key(KeyCode::Enter));
+    assert!(
+        matches!(&app.state.overlay, Overlay::Confirm { command_preview, .. }
+        if command_preview.contains("--file mise.local.toml") && !command_preview.contains("private-content"))
+    );
+    app.handle_event(key(KeyCode::Esc));
+
+    app.handle_event(key(KeyCode::Char('S')));
+    app.handle_event(key(KeyCode::Char('e')));
+    app.state
+        .revealed_env_keys
+        .insert("API_TOKEN".into(), Instant::now());
+    app.handle_event(AppEvent::Tick);
+    assert!(!render_frame(&mut app, 140, 40).contains("secret-token-xyz"));
+    app.handle_event(key(KeyCode::Esc));
+
     // 3. Config -> Services daemon navigation (`j`/`k` in Main focus)
     let gen_id = app.state.generation;
     app.handle_event(AppEvent::MiseData(MiseDataEvent {
@@ -1370,4 +1424,56 @@ fn e2e_verifier_regressions_palette_jump_secret_guard_daemon_and_mouse_offset() 
     let gen_before = app.state.generation;
     app.handle_event(key(KeyCode::Char('H')));
     assert!(app.state.generation > gen_before);
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn review_stats_cli_project_scope_and_global_reset() {
+    use lazymise::stats::{UsageStore, normalize_project_key};
+    use std::{fs, process::Command};
+    let root = std::env::temp_dir().join(format!("lazymise-cli-stats-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let project = root.join("repo");
+    fs::create_dir(&project).unwrap();
+    let path = root.join("usage.json");
+    let mut store = UsageStore::default();
+    store.record_task(&normalize_project_key(&root), "shared", 3);
+    store.record_task(&normalize_project_key(&project), "shared", 8);
+    store.record_task(&normalize_project_key(&project), "private", 9);
+    let original = serde_json::to_vec(&store).unwrap();
+    fs::write(&path, &original).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_lazymise"))
+            .current_dir(&root)
+            .env("LAZYMISE_STATS_PATH", &path)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for args in [
+        &["-C", "repo", "stats", "--reset"][..],
+        &["stats", "--cwd", "--project", "repo", "--reset"],
+        &["stats", "--project", "missing", "--reset"],
+        &["-C", "missing", "stats", "--cwd", "--reset"],
+    ] {
+        assert!(!run(args).status.success());
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+    let output = run(&["-C", "repo", "stats", "--cwd", "--json"]);
+    assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["total_events"], 2);
+    assert!(
+        run(&["-C", "repo", "stats", "--cwd", "--reset"])
+            .status
+            .success()
+    );
+    let kept = UsageStore::load_from(&path).unwrap();
+    assert_eq!(kept.global.tasks.len(), 1);
+    assert_eq!(kept.global.tasks["shared"].count, 1);
+    assert_eq!(kept.global.tasks["shared"].last_used_unix, 3);
+    assert_eq!(kept.global.last_active_unix, 3);
+    assert!(run(&["stats", "--reset"]).status.success());
+    assert_eq!(UsageStore::load_from(&path).unwrap(), UsageStore::default());
+    fs::remove_dir_all(root).unwrap();
 }

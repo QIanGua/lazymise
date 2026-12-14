@@ -132,7 +132,7 @@ lazymise stats                    # 查看全局与按项目维度的功能使�
 | `r` | 重新运行上次任务（或在 Jobs 面板中重跑选中命令） <!-- key:RerunLastTask --> |
 | `?` | 打开可搜索的快捷键帮助（按 `Enter` 直接执行高亮操作） <!-- key:OpenHelp --> |
 | `q` / `Ctrl-c` | 退出（有后台作业运行时 `q` 会二次确认；3 秒内连按两次 `Ctrl-c` 强制退出） <!-- key:Quit,ForceQuit --> |
-| `;` | Avy 风格一键跳转提示（`a`–`f` 子视图、`1`–`5` 面板、`e` 环境配置档、`g`–`m` 当前可见列表行） <!-- key:OpenJumpHints --> |
+| `;` | Avy 风格跳转提示（`a` / `s` / `d` / `f` 子视图、`1`–`5` 面板、`e` 环境配置档、用一或两个字母跳转到可见行） <!-- key:OpenJumpHints --> |
 
 ### 面板 `[1]` Tasks
 

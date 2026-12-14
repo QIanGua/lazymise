@@ -32,6 +32,9 @@ pub fn render_summary_card(
     layout.register_sidebar_panel(Panel::Config, area, Rect::default());
 
     let stats = state.config_vm.stats();
+    let current_doctor = state.config_vm.doctor.is_some()
+        && !state.is_domain_loading(Domain::Doctor)
+        && state.domain_error(Domain::Doctor).is_none();
     let loading =
         state.is_domain_loading(Domain::Config) || state.is_domain_loading(Domain::Doctor);
 
@@ -60,7 +63,7 @@ pub fn render_summary_card(
             ),
             theme::warning(),
         ));
-    } else if stats.doctor_errors == 0 && state.config_vm.doctor.is_some() {
+    } else if stats.doctor_errors == 0 && current_doctor {
         badge_spans.push(Span::styled(
             format!(" {} {}", glyphs::BULLET, glyphs::OK),
             theme::success(),
@@ -124,7 +127,7 @@ pub fn render_summary_card(
                     theme::warning(),
                 ));
             }
-        } else if state.config_vm.doctor.is_some() {
+        } else if current_doctor {
             spans.push(Span::styled(
                 format!("  {} healthy", glyphs::OK),
                 theme::success(),
@@ -473,9 +476,8 @@ fn build_doctor_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
             format!("  {} Running `mise doctor --json`…", state.spinner_char()),
             theme::accent(),
         )));
-    } else if let Some(err) = state.domain_error(Domain::Doctor)
-        && state.config_vm.doctor_summary().is_none()
-    {
+        return lines;
+    } else if let Some(err) = state.domain_error(Domain::Doctor) {
         lines.extend(empty_state_lines(
             &format!("{} Doctor Check Failed", glyphs::FAIL),
             err,

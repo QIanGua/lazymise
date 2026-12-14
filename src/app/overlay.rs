@@ -7,7 +7,7 @@ use crate::action::{
 use crate::app::keymap::{KeyContext, help_entries, palette_items, resolve_menu_key};
 use crate::app::reducer::{
     apply_action, ensure_active_data_loaded, execute_confirmed, jump_to_task,
-    launch_task_execution, open_template_scaffold, trigger_hot_reload,
+    launch_task_execution, move_panel_selection, open_template_scaffold, trigger_hot_reload,
     validate_scaffold_project_name,
 };
 use crate::app::state::{
@@ -16,7 +16,6 @@ use crate::app::state::{
     TextInput,
 };
 use crate::mise::loader::MiseLoader;
-use crate::model::env::EnvRow;
 use crate::model::fuzzy::fuzzy_match;
 use crate::runner::{BackgroundRunner, split_shell_words};
 use crate::ui::layout::LayoutMap;
@@ -395,32 +394,35 @@ pub fn handle_overlay_key(
             KeyCode::Enter => {
                 *state.filters.get_mut(panel) = input.value;
                 state.rebuild_panel(panel);
+                move_panel_selection(state, panel, 0, loader);
             }
             KeyCode::Esc => {
                 state.filters.get_mut(panel).clear();
                 state.rebuild_panel(panel);
+                move_panel_selection(state, panel, 0, loader);
                 state.push_toast(ToastLevel::Info, "Filter cleared");
             }
             KeyCode::Down => {
-                move_filter_selection(state, panel, 1);
+                move_panel_selection(state, panel, 1, loader);
                 state.overlay = Overlay::Filter { panel, input };
             }
             KeyCode::Up => {
-                move_filter_selection(state, panel, -1);
+                move_panel_selection(state, panel, -1, loader);
                 state.overlay = Overlay::Filter { panel, input };
             }
             KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                move_filter_selection(state, panel, 1);
+                move_panel_selection(state, panel, 1, loader);
                 state.overlay = Overlay::Filter { panel, input };
             }
             KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                move_filter_selection(state, panel, -1);
+                move_panel_selection(state, panel, -1, loader);
                 state.overlay = Overlay::Filter { panel, input };
             }
             _ => {
                 if handle_text_input(&mut input, key) {
                     *state.filters.get_mut(panel) = input.value.clone();
                     state.rebuild_panel(panel);
+                    move_panel_selection(state, panel, 0, loader);
                 }
                 state.overlay = Overlay::Filter { panel, input };
             }
@@ -774,34 +776,30 @@ pub fn handle_overlay_key(
                     }
                 }
                 _ => match focus {
-                    ArgsFocus::Field(idx) if idx < fields.len() => match &mut fields[idx].kind {
-                        ArgFieldKind::Bool { enabled } => match key.code {
-                            KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right => {
-                                *enabled = !*enabled;
-                            }
-                            _ => {}
-                        },
-                        ArgFieldKind::Choice { choices, selected } => {
-                            if !choices.is_empty() {
-                                match key.code {
-                                    KeyCode::Left => {
-                                        *selected = if *selected == 0 {
-                                            choices.len() - 1
-                                        } else {
-                                            *selected - 1
-                                        };
-                                    }
-                                    KeyCode::Right | KeyCode::Char(' ') => {
-                                        *selected = (*selected + 1) % choices.len();
-                                    }
-                                    _ => {}
+                    ArgsFocus::Field(idx) if idx < fields.len() => {
+                        let field = &mut fields[idx];
+                        match &mut field.kind {
+                            ArgFieldKind::Bool { enabled } => match key.code {
+                                KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right => {
+                                    *enabled = !*enabled;
                                 }
+                                _ => {}
+                            },
+                            ArgFieldKind::Choice { choices, selected } => {
+                                let count = choices.len() + usize::from(!field.required);
+                                let current = selected.unwrap_or(choices.len());
+                                let next = match key.code {
+                                    KeyCode::Left => (current + count - 1) % count,
+                                    KeyCode::Right | KeyCode::Char(' ') => (current + 1) % count,
+                                    _ => current,
+                                };
+                                *selected = (next < choices.len()).then_some(next);
+                            }
+                            ArgFieldKind::Text => {
+                                handle_text_input(&mut field.input, key);
                             }
                         }
-                        ArgFieldKind::Text => {
-                            handle_text_input(&mut fields[idx].input, key);
-                        }
-                    },
+                    }
                     _ => {
                         if handle_text_input(&mut extra_args, key) {
                             focus = ArgsFocus::ExtraArgs { history_idx: None };
@@ -869,21 +867,17 @@ pub fn handle_overlay_key(
                     KeyCode::Enter => {
                         if let Some(m) = matches.get(selected) {
                             let tool = m.entry.short.clone();
-                            state
-                                .domain_states
-                                .mark_loading(Domain::ToolVersions, state.generation);
-                            loader.request_domain(
-                                state.generation,
-                                state.profile.clone(),
+                            crate::app::reducer::request_target(
+                                state,
+                                loader,
                                 Domain::ToolVersions,
-                                Some(tool.clone()),
+                                &tool,
                             );
                             next_step = Some(RegistryStep::PickVersion {
                                 tool,
                                 query: TextInput::default(),
                                 selected: 0,
                                 versions: vec!["latest".to_string()],
-                                loading: true,
                             });
                         } else {
                             next_step = Some(RegistryStep::SearchTool { query, selected });
@@ -905,7 +899,6 @@ pub fn handle_overlay_key(
                 mut query,
                 mut selected,
                 versions,
-                loading,
             } => {
                 let filtered: Vec<&String> = if query.value.trim().is_empty() {
                     versions.iter().collect()
@@ -929,7 +922,6 @@ pub fn handle_overlay_key(
                             query,
                             selected,
                             versions,
-                            loading,
                         }
                     }
                     KeyCode::Up => {
@@ -939,7 +931,6 @@ pub fn handle_overlay_key(
                             query,
                             selected,
                             versions,
-                            loading,
                         }
                     }
                     KeyCode::PageDown => {
@@ -951,7 +942,6 @@ pub fn handle_overlay_key(
                             query,
                             selected,
                             versions,
-                            loading,
                         }
                     }
                     KeyCode::PageUp => {
@@ -961,7 +951,6 @@ pub fn handle_overlay_key(
                             query,
                             selected,
                             versions,
-                            loading,
                         }
                     }
                     KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -973,7 +962,6 @@ pub fn handle_overlay_key(
                             query,
                             selected,
                             versions,
-                            loading,
                         }
                     }
                     KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -989,7 +977,6 @@ pub fn handle_overlay_key(
                             query,
                             selected,
                             versions,
-                            loading,
                         }
                     }
                     KeyCode::Enter => {
@@ -1017,7 +1004,6 @@ pub fn handle_overlay_key(
                             query,
                             selected,
                             versions,
-                            loading,
                         }
                     }
                 };
@@ -1062,7 +1048,6 @@ pub fn handle_overlay_key(
                                 query: TextInput::default(),
                                 selected: prev_sel,
                                 versions,
-                                loading: false,
                             },
                         };
                     }
@@ -1116,7 +1101,7 @@ pub fn handle_overlay_key(
                     if key.modifiers.contains(KeyModifiers::CONTROL)
                         && !target_files.is_empty() =>
                 {
-                    target_idx = (target_idx + 1) % target_files.len();
+                    target_idx = Some(target_idx.map_or(0, |i| (i + 1) % target_files.len()));
                     target_policy = TargetFilePolicy::UserPinned;
                 }
                 KeyCode::Tab | KeyCode::Down => {
@@ -1126,22 +1111,20 @@ pub fn handle_overlay_key(
                     focus = mode.prev_focus(focus);
                 }
                 KeyCode::Left if focus == EnvFormFocus::TargetFile && !target_files.is_empty() => {
-                    target_idx = if target_idx == 0 {
-                        target_files.len() - 1
-                    } else {
-                        target_idx - 1
-                    };
+                    target_idx = Some(
+                        (target_idx.unwrap_or(0) + target_files.len() - 1) % target_files.len(),
+                    );
                     target_policy = TargetFilePolicy::UserPinned;
                 }
                 KeyCode::Right | KeyCode::Char(' ')
                     if focus == EnvFormFocus::TargetFile && !target_files.is_empty() =>
                 {
-                    target_idx = (target_idx + 1) % target_files.len();
+                    target_idx = Some(target_idx.map_or(0, |i| (i + 1) % target_files.len()));
                     target_policy = TargetFilePolicy::UserPinned;
                 }
                 KeyCode::Enter => {
                     let k = mode.key_str().trim().to_string();
-                    let v = value.value.clone();
+                    let v = &value.value;
                     if k.is_empty() || k.contains('=') || k.chars().any(char::is_whitespace) {
                         state.push_toast(
                             ToastLevel::Warning,
@@ -1153,17 +1136,8 @@ pub fn handle_overlay_key(
                     } else if !mode.is_edit() && focus == EnvFormFocus::Key && v.is_empty() {
                         // Advance smoothly from KEY to VALUE when value hasn't been entered yet
                         focus = EnvFormFocus::Value;
-                    } else {
-                        let target = target_files
-                            .get(target_idx)
-                            .cloned()
-                            .unwrap_or_else(|| "mise.toml".to_string());
-                        let mut args = vec!["set".to_string()];
-                        if target != "mise.toml" {
-                            args.push("--file".to_string());
-                            args.push(target.clone());
-                        }
-                        args.push(format!("{k}={v}"));
+                    } else if let Some(target) = target_idx.and_then(|i| target_files.get(i)) {
+                        let args = mode.set_args(target, v);
                         let preview = state.format_mise_command_safe(&args);
                         state.overlay = Overlay::Confirm {
                             title: format!("Set `{k}` in `{target}`"),
@@ -1177,6 +1151,12 @@ pub fn handle_overlay_key(
                             },
                         };
                         keep_open = false;
+                    } else {
+                        focus = EnvFormFocus::TargetFile;
+                        state.push_toast(
+                            ToastLevel::Warning,
+                            "Select a target file with Ctrl-t before saving",
+                        );
                     }
                 }
                 _ => match focus {
@@ -1184,13 +1164,8 @@ pub fn handle_overlay_key(
                         if let EnvFormMode::Create {
                             key: ref mut env_key,
                         } = mode
-                            && handle_text_input(env_key, key)
-                            && target_policy == TargetFilePolicy::AutoRouted
-                            && EnvRow::is_sensitive_key(&env_key.value)
-                            && let Some(local_idx) =
-                                target_files.iter().position(|f| f == "mise.local.toml")
                         {
-                            target_idx = local_idx;
+                            handle_text_input(env_key, key);
                         }
                     }
                     EnvFormFocus::Value => {
@@ -1200,6 +1175,11 @@ pub fn handle_overlay_key(
                 },
             }
             if keep_open {
+                if !mode.is_edit() && target_policy == TargetFilePolicy::AutoRouted {
+                    target_idx = Some(usize::from(
+                        state.env_vm.is_sensitive(mode.key_str().trim()),
+                    ));
+                }
                 state.overlay = Overlay::EnvSetForm {
                     mode,
                     value,
@@ -1349,16 +1329,18 @@ pub fn handle_overlay_key(
                         return true;
                     };
                     match validate_scaffold_project_name(&state.workdir, &project_name.value) {
-                        Ok(_) => {
+                        Ok(target) => {
                             let name = project_name.value.trim().to_string();
-                            launch_task_execution(
-                                state,
-                                runner,
-                                "new".to_string(),
-                                vec![tpl.name, name],
-                                background,
-                                false,
-                            );
+                            state.overlay = Overlay::Confirm {
+                                title: "Create workspace".into(),
+                                detail: format!("Create workspace at {}", target.display()),
+                                command_preview: state.scaffold_command(&tpl.name, &name),
+                                action: ConfirmAction::ScaffoldTemplate {
+                                    template: tpl.name,
+                                    name,
+                                    background,
+                                },
+                            };
                         }
                         Err(reason) => {
                             state.push_toast(ToastLevel::Warning, reason);
@@ -1456,20 +1438,6 @@ fn execute_jump_target(
             }
         }
     }
-}
-
-/// Move the underlying panel's list cursor while typing inside `Overlay::Filter`.
-fn move_filter_selection(state: &mut AppState, panel: crate::action::Panel, delta: isize) {
-    let len = state.current_list_len(panel);
-    if len == 0 {
-        state.list_states.get_mut(panel).select(None);
-        return;
-    }
-    let cur = state.list_states.get(panel).selected().unwrap_or(0) as isize;
-    let next = (cur + delta).clamp(0, (len - 1) as isize) as usize;
-    state.list_states.get_mut(panel).select(Some(next));
-    state.detail_scroll.scroll_top();
-    state.preload_selected_content();
 }
 
 /// Shared Unicode-safe text input key handler (cursor movement, delete word, clear line).

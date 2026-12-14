@@ -119,6 +119,11 @@ impl BackgroundRunner {
         extra_args: Vec<String>,
         force: bool,
     ) -> JobId {
+        let args = Self::task_args(task_name, extra_args, force);
+        self.spawn_mise_command(workdir, profile, args)
+    }
+
+    pub fn task_args(task_name: String, extra_args: Vec<String>, force: bool) -> Vec<String> {
         let mut args = vec!["run".to_string()];
         if force {
             args.push("--force".to_string());
@@ -128,7 +133,7 @@ impl BackgroundRunner {
             args.push("--".to_string());
             args.extend(extra_args);
         }
-        self.spawn_mise_command(workdir, profile, args)
+        args
     }
 
     /// Spawn an arbitrary background command with process-group isolation and live output streaming.
@@ -230,11 +235,7 @@ impl BackgroundRunner {
                     let _ = tx.send(AppEvent::Runner(RunnerEvent::Output {
                         job_id,
                         line: JobOutputLine {
-                            text: format!(
-                                "error: failed to spawn `{} {}`: {err}",
-                                program,
-                                args.join(" ")
-                            ),
+                            text: format!("error: failed to spawn {program}: {err}"),
                             is_stderr: true,
                         },
                         overwrite_last: false,

@@ -683,6 +683,10 @@ fn build_deps_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
         return lines;
     }
 
+    if let Some(error) = state.domain_error(Domain::TaskDeps) {
+        lines.push(Line::from(Span::styled(error.to_owned(), theme::danger())));
+        return lines;
+    }
     if let Some(tree_lines) = state.task_deps_cache.get(&task.name)
         && !tree_lines.is_empty()
     {
@@ -782,6 +786,10 @@ fn build_history_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
         return lines;
     }
 
+    if let Some(error) = state.domain_error(Domain::TaskHistory) {
+        lines.push(Line::from(Span::styled(error.to_owned(), theme::danger())));
+        return lines;
+    }
     let Some(entries) = state.task_history_cache.get(&task.name) else {
         lines.push(Line::from(Span::styled(
             "  No detailed history records loaded yet.",
@@ -833,7 +841,7 @@ fn build_history_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
         let args = if entry.args.is_empty() {
             "—".to_string()
         } else {
-            entry.args.join(" ")
+            crate::runner::foreground::join_shell_words(&entry.args)
         };
 
         lines.push(Line::from(vec![

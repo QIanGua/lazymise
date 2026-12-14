@@ -201,6 +201,7 @@ pub enum ConfirmAction {
     ScaffoldTemplate {
         template: String,
         name: String,
+        background: bool,
     },
 }
 
@@ -234,7 +235,6 @@ pub enum RegistryStep {
         query: TextInput,
         selected: usize,
         versions: Vec<String>,
-        loading: bool,
     },
     PickScope {
         tool: String,
@@ -273,6 +273,15 @@ impl EnvFormMode {
             EnvFormMode::Create { key } => &key.value,
             EnvFormMode::Edit { fixed_key } => fixed_key,
         }
+    }
+
+    pub fn set_args(&self, target: &str, value: &str) -> Vec<String> {
+        let mut args = vec!["set".to_string()];
+        if self.is_edit() || target != "mise.toml" {
+            args.extend(["--file".into(), target.into()]);
+        }
+        args.push(format!("{}={value}", self.key_str().trim()));
+        args
     }
 
     pub fn is_edit(&self) -> bool {
@@ -321,7 +330,7 @@ pub enum ArgFieldKind {
     },
     Choice {
         choices: Vec<String>,
-        selected: usize,
+        selected: Option<usize>,
     },
 }
 
@@ -337,20 +346,6 @@ pub struct ArgField {
 }
 
 impl ArgField {
-    /// Current effective string value (if any) for CLI building and live preview.
-    pub fn effective_value(&self) -> Option<&str> {
-        match &self.kind {
-            ArgFieldKind::Text => {
-                let v = self.input.value.trim();
-                (!v.is_empty()).then_some(v)
-            }
-            ArgFieldKind::Bool { enabled } => enabled.then_some("true"),
-            ArgFieldKind::Choice { choices, selected } => {
-                choices.get(*selected).map(String::as_str)
-            }
-        }
-    }
-
     pub fn is_missing_required(&self) -> bool {
         if !self.required {
             return false;
@@ -358,7 +353,9 @@ impl ArgField {
         match &self.kind {
             ArgFieldKind::Text => self.input.value.trim().is_empty(),
             ArgFieldKind::Bool { enabled } => !*enabled,
-            ArgFieldKind::Choice { choices, .. } => choices.is_empty(),
+            ArgFieldKind::Choice { choices, selected } => {
+                selected.is_none_or(|i| i >= choices.len())
+            }
         }
     }
 
@@ -370,7 +367,7 @@ impl ArgField {
                 }
             }
             ArgFieldKind::Choice { choices, selected } => {
-                if let Some(val) = choices.get(*selected) {
+                if let Some(val) = selected.and_then(|i| choices.get(i)) {
                     if let Some(flag) = &self.flag {
                         out.push(flag.clone());
                     }
@@ -502,7 +499,7 @@ pub enum Overlay {
         mode: EnvFormMode,
         value: TextInput,
         target_files: Vec<String>,
-        target_idx: usize,
+        target_idx: Option<usize>,
         target_policy: TargetFilePolicy,
         focus: EnvFormFocus,
     },
@@ -632,6 +629,7 @@ pub enum DomainLoadState {
     Idle,
     Loading {
         generation: u64,
+        request_id: Option<u64>,
         has_stale_data: bool,
     },
     Ready {
@@ -675,12 +673,18 @@ impl DomainLoadState {
 /// Per-domain explicit async loading state machine table.
 #[derive(Debug, Default, Clone)]
 pub struct DomainStates {
-    inner: BTreeMap<Domain, DomainLoadState>,
+    inner: BTreeMap<(Domain, Option<String>), DomainLoadState>,
 }
 
 impl DomainStates {
     pub fn get(&self, domain: Domain) -> &DomainLoadState {
-        self.inner.get(&domain).unwrap_or(&DomainLoadState::Idle)
+        self.get_target(domain, None)
+    }
+
+    pub fn get_target(&self, domain: Domain, target: Option<&str>) -> &DomainLoadState {
+        self.inner
+            .get(&(domain, target.map(str::to_owned)))
+            .unwrap_or(&DomainLoadState::Idle)
     }
 
     pub fn is_loading(&self, domain: Domain) -> bool {
@@ -699,11 +703,11 @@ impl DomainStates {
         self.inner
             .iter()
             .filter(|(_, st)| st.is_loading())
-            .map(|(d, _)| *d)
+            .map(|((d, _), _)| *d)
     }
 
-    pub fn error(&self, domain: Domain) -> Option<&str> {
-        self.get(domain).error()
+    pub fn invalidate(&mut self, domain: Domain, target: Option<&str>) {
+        self.inner.remove(&(domain, target.map(str::to_owned)));
     }
 
     pub fn needs_fetch(&self, domain: Domain, current_gen: u64) -> bool {
@@ -715,31 +719,43 @@ impl DomainStates {
     }
 
     pub fn mark_loading(&mut self, domain: Domain, generation: u64) {
-        let has_stale_data = self.get(domain).has_data();
+        self.start(domain, None, generation, None);
+    }
+
+    pub fn start(
+        &mut self,
+        domain: Domain,
+        target: Option<&str>,
+        generation: u64,
+        request_id: Option<u64>,
+    ) {
+        let has_stale_data = self.get_target(domain, target).has_data();
         self.inner.insert(
-            domain,
+            (domain, target.map(str::to_owned)),
             DomainLoadState::Loading {
                 generation,
+                request_id,
                 has_stale_data,
             },
         );
     }
 
-    pub fn mark_ready(&mut self, domain: Domain, generation: u64) {
-        self.inner
-            .insert(domain, DomainLoadState::Ready { generation });
-    }
-
-    pub fn mark_failed(&mut self, domain: Domain, generation: u64, error: String) {
-        let has_stale_data = self.get(domain).has_data();
-        self.inner.insert(
-            domain,
-            DomainLoadState::Failed {
+    pub fn finish(
+        &mut self,
+        domain: Domain,
+        target: Option<&str>,
+        generation: u64,
+        error: Option<String>,
+    ) {
+        let next = match error {
+            Some(error) => DomainLoadState::Failed {
                 generation,
                 error,
-                has_stale_data,
+                has_stale_data: self.get_target(domain, target).has_data(),
             },
-        );
+            None => DomainLoadState::Ready { generation },
+        };
+        self.inner.insert((domain, target.map(str::to_owned)), next);
     }
 
     /// Revert in-flight `Loading` entries from older generations to `Idle` so
@@ -968,7 +984,9 @@ impl AppState {
     }
 
     pub fn request_foreground(&mut self, req: ForegroundRequest) {
-        self.session = SessionPhase::ForegroundHandoff(req);
+        if !self.is_exiting() {
+            self.session = SessionPhase::ForegroundHandoff(req);
+        }
     }
 
     pub fn pending_foreground(&self) -> Option<&ForegroundRequest> {
@@ -999,16 +1017,44 @@ impl AppState {
         self.toasts.last()
     }
 
+    pub fn update_job_status(&mut self, id: JobId, status: JobStatus) -> Option<&JobRecord> {
+        let job = self.jobs.get_mut(&id)?;
+        if !job.status.is_running() {
+            return None;
+        }
+        job.status = status.clone();
+        self.command_log.update_job_status(id, status);
+        Some(job)
+    }
+
     pub fn running_jobs_count(&self) -> usize {
         self.jobs.values().filter(|j| j.status.is_running()).count()
     }
 
     pub fn is_domain_loading(&self, domain: Domain) -> bool {
-        self.domain_states.is_loading(domain)
+        self.active_load(domain).is_loading()
     }
 
     pub fn domain_error(&self, domain: Domain) -> Option<&str> {
-        self.domain_states.error(domain)
+        self.active_load(domain).error()
+    }
+
+    fn active_load(&self, domain: Domain) -> &DomainLoadState {
+        let target = match domain {
+            Domain::TaskInfo | Domain::TaskDeps | Domain::TaskHistory => {
+                self.selected_task().map(|t| t.name.as_str())
+            }
+            Domain::ToolDetail => self.selected_tool().map(|t| t.name.as_str()),
+            Domain::ToolVersions => match &self.overlay {
+                Overlay::RegistryPicker {
+                    step:
+                        RegistryStep::PickVersion { tool, .. } | RegistryStep::PickScope { tool, .. },
+                } => Some(tool.as_str()),
+                _ => None,
+            },
+            _ => None,
+        };
+        self.domain_states.get_target(domain, target)
     }
 
     pub fn wakeup_schedule(&self) -> WakeupSchedule {
@@ -1025,8 +1071,14 @@ impl AppState {
         for toast in &self.toasts {
             consider(toast.expires_at);
         }
+        let now = Instant::now();
         for &exp in self.revealed_env_keys.values() {
-            consider(exp);
+            let remaining = exp.saturating_duration_since(now);
+            consider(
+                exp - Duration::from_secs(
+                    remaining.saturating_sub(Duration::from_nanos(1)).as_secs(),
+                ),
+            );
         }
         if let QuitGuard::Armed { expires_at } = self.quit_guard {
             consider(expires_at);
@@ -1041,14 +1093,29 @@ impl AppState {
         matches!(self.wakeup_schedule(), WakeupSchedule::Animate)
     }
 
+    pub fn scaffold_command(&self, template: &str, name: &str) -> String {
+        use crate::runner::BackgroundRunner;
+        let args =
+            BackgroundRunner::task_args("new".into(), vec![template.into(), name.into()], false);
+        let full = BackgroundRunner::build_mise_args(&self.workdir, &self.profile, &args);
+        format!(
+            "mise {}",
+            crate::runner::foreground::join_shell_words(&full)
+        )
+    }
+
     pub fn format_mise_command(&self, args: &[String]) -> String {
         let mut parts = vec!["mise".to_string()];
-        if let Some(env_name) = self.profile.as_deref().filter(|s| !s.trim().is_empty()) {
-            parts.push("-E".to_string());
-            parts.push(env_name.to_string());
+        if let Some(profile) = self
+            .profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            parts.extend(["-E".to_string(), profile.to_string()]);
         }
-        parts.extend(args.iter().cloned());
-        parts.join(" ")
+        parts.extend_from_slice(args);
+        crate::runner::foreground::join_shell_words(&parts)
     }
 
     /// Format a `mise` CLI command for display / Command Log while redacting sensitive
@@ -1062,8 +1129,7 @@ impl AppState {
             .iter()
             .map(|arg| {
                 if let Some((k, _)) = arg.split_once('=')
-                    && (crate::model::env::EnvRow::is_sensitive_key(k)
-                        || self.env_vm.redacted_keys.contains(k))
+                    && self.env_vm.is_sensitive(k)
                 {
                     return format!("{k}=••••••••");
                 }
@@ -1230,7 +1296,7 @@ impl AppState {
     pub fn env_reveal_remaining_secs(&self, key: &str) -> Option<u64> {
         let exp = self.revealed_env_keys.get(key)?;
         let now = Instant::now();
-        (*exp > now).then(|| exp.saturating_duration_since(now).as_secs().max(1))
+        (*exp > now).then(|| exp.duration_since(now).as_secs_f64().ceil() as u64)
     }
 
     pub fn filtered_registry(&self, query: &str) -> Vec<RegistryMatch> {
@@ -1264,7 +1330,12 @@ impl AppState {
             .map(|entry| GenerateItem {
                 label: entry.label,
                 description: entry.description,
-                command_preview: entry.command_preview,
+                command_preview: match &entry.kind {
+                    ScaffoldKind::WorkspaceTemplate { template_name, .. } => {
+                        self.scaffold_command(template_name, "<name>")
+                    }
+                    ScaffoldKind::MiseGenerate { .. } => entry.command_preview,
+                },
                 kind: match entry.kind {
                     ScaffoldKind::MiseGenerate { args, .. } => GenerateKind::MiseGenerate { args },
                     ScaffoldKind::WorkspaceTemplate { template_name, .. } => {
@@ -1289,15 +1360,8 @@ impl AppState {
         };
         let (label, task_name, command_display) = match req {
             ForegroundRequest::RunTask { name, args, force } => {
-                let mut cmd = vec!["run".to_string()];
-                if *force {
-                    cmd.push("--force".to_string());
-                }
-                cmd.push(name.clone());
-                if !args.is_empty() {
-                    cmd.push("--".to_string());
-                    cmd.extend(args.iter().cloned());
-                }
+                let cmd =
+                    crate::runner::BackgroundRunner::task_args(name.clone(), args.clone(), *force);
                 (
                     format!("task:{name}"),
                     Some(name.clone()),

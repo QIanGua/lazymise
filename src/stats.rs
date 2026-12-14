@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -130,7 +131,6 @@ impl ScopeStats {
 
 /// Persistent JSON usage store holding both global totals and per-project breakdowns.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
 pub struct UsageStore {
     pub version: u32,
     pub global: ScopeStats,
@@ -206,23 +206,50 @@ impl UsageStore {
     pub fn load_from(path: &Path) -> Result<Self> {
         #[cfg(test)]
         crate::render_contract::record_io();
-        if !path.exists() {
-            return Ok(Self::default());
+        match fs::symlink_metadata(path) {
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("failed to inspect usage stats at {}", path.display())
+                });
+            }
+            Ok(meta) => anyhow::ensure!(
+                meta.is_file(),
+                "expected a regular usage stats file at {}",
+                path.display()
+            ),
         }
         let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read usage stats from {}", path.display()))?;
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Ok(Self::default());
-        }
-        let mut store: UsageStore = serde_json::from_str(trimmed)
+        let store: Self = serde_json::from_str(&raw)
             .with_context(|| format!("failed to parse usage stats JSON at {}", path.display()))?;
-        store.version = STORE_VERSION;
+        anyhow::ensure!(
+            store.version == STORE_VERSION,
+            "unsupported usage stats version {} at {}",
+            store.version,
+            path.display()
+        );
         Ok(store)
     }
 
-    #[allow(clippy::disallowed_methods)] // explicit I/O boundary
-    pub fn save_atomic(&self, path: &Path) -> Result<()> {
+    fn reset(&mut self, project: Option<&str>) {
+        if let Some(key) = project {
+            self.projects.remove(key);
+            self.global = ScopeStats::default();
+            for scope in self.projects.values() {
+                self.global.merge_from(scope);
+            }
+        } else {
+            *self = Self::default();
+        }
+    }
+
+    pub fn reset_at(path: &Path, project: Option<&str>) -> Result<Self> {
+        Self::update(path, |store| store.reset(project))
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn update(path: &Path, change: impl FnOnce(&mut Self)) -> Result<Self> {
         #[cfg(test)]
         crate::render_contract::record_io();
         if let Some(parent) = path.parent() {
@@ -230,13 +257,51 @@ impl UsageStore {
                 format!("failed to create stats directory {}", parent.display())
             })?;
         }
-        let json = serde_json::to_string_pretty(self)?;
-        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-        fs::write(&tmp, json)
-            .with_context(|| format!("failed to write temporary stats file {}", tmp.display()))?;
-        fs::rename(&tmp, path)
-            .with_context(|| format!("failed to commit stats file {}", path.display()))?;
-        Ok(())
+        let mut lock_path = path.as_os_str().to_owned();
+        lock_path.push(".lock");
+        let mut options = fs::OpenOptions::new();
+        options.write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(0);
+        }
+        let _lock = options
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("failed to open usage stats lock for {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            if unsafe { libc::flock(_lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+                return Err(std::io::Error::last_os_error()).context("failed to lock usage stats");
+            }
+        }
+        let mut store = Self::load_from(path)?;
+        change(&mut store);
+        let json = serde_json::to_vec_pretty(&store)?;
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(format!(".tmp.{}", std::process::id()));
+        let mut file = options.create_new(true).open(&tmp).with_context(|| {
+            format!(
+                "failed to create temporary usage stats for {}",
+                path.display()
+            )
+        })?;
+        let result = file.write_all(&json);
+        drop(file);
+        if let Err(err) = result.and_then(|_| fs::rename(&tmp, path)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err)
+                .with_context(|| format!("failed to commit stats file {}", path.display()));
+        }
+        Ok(store)
     }
 }
 
@@ -262,15 +327,13 @@ impl UsageTracker {
         }
     }
 
-    /// Enable disk-backed persistence at `path` (loads existing store without failing if corrupt/missing).
-    pub fn enable_persistence(&mut self, path: PathBuf) {
-        if !self.enabled {
-            return;
+    pub fn enable_persistence(&mut self, path: PathBuf) -> Result<()> {
+        if self.enabled {
+            let loaded = UsageStore::load_from(&path);
+            self.persist_path = Some(path);
+            self.base = loaded?;
         }
-        if let Ok(loaded) = UsageStore::load_from(&path) {
-            self.base = loaded;
-        }
-        self.persist_path = Some(path);
+        Ok(())
     }
 
     pub fn project_key(&self) -> &str {
@@ -320,22 +383,13 @@ impl UsageTracker {
 
     /// Reset either all stats or only the current project's stats (persisting immediately if enabled).
     pub fn reset_scope(&mut self, current_project_only: bool) -> Result<()> {
-        if current_project_only {
-            self.base.projects.remove(&self.project_key);
-            self.pending.projects.remove(&self.project_key);
-            if let Some(path) = &self.persist_path {
-                let mut disk = UsageStore::load_from(path).unwrap_or_default();
-                disk.projects.remove(&self.project_key);
-                disk.save_atomic(path)?;
-                self.base = disk;
-            }
+        let project = current_project_only.then_some(self.project_key.as_str());
+        if let Some(path) = &self.persist_path {
+            self.base = UsageStore::reset_at(path, project)?;
         } else {
-            self.base = UsageStore::default();
-            self.pending = UsageStore::default();
-            if let Some(path) = &self.persist_path {
-                self.base.save_atomic(path)?;
-            }
+            self.base.reset(project);
         }
+        self.pending.reset(project);
         Ok(())
     }
 
@@ -344,13 +398,10 @@ impl UsageTracker {
         if !self.enabled || self.pending.global.total_events == 0 {
             return Ok(());
         }
-        let Some(path) = self.persist_path.clone() else {
+        let Some(path) = &self.persist_path else {
             return Ok(());
         };
-        let mut disk = UsageStore::load_from(&path).unwrap_or_default();
-        disk.merge_from(&self.pending);
-        disk.save_atomic(&path)?;
-        self.base = disk;
+        self.base = UsageStore::update(path, |store| store.merge_from(&self.pending))?;
         self.pending = UsageStore::default();
         Ok(())
     }
@@ -601,21 +652,23 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "lazymise-stats-test-{}-{nanos}.json",
+        let root = std::env::temp_dir().join(format!(
+            "lazymise-stats-test-{}-{nanos}",
             std::process::id()
         ));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("usage.json");
 
         let mut t1 = UsageTracker::in_memory(Path::new("/tmp/proj-a"));
         t1.enabled = true;
-        t1.enable_persistence(path.clone());
+        t1.enable_persistence(path.clone()).unwrap();
         t1.record_mise_feature("run");
         t1.record_task("check");
         t1.record_ui_action("JumpHints");
 
         let mut t2 = UsageTracker::in_memory(Path::new("/tmp/proj-b"));
         t2.enabled = true;
-        t2.enable_persistence(path.clone());
+        t2.enable_persistence(path.clone()).unwrap();
         t2.record_mise_feature("run");
         t2.record_mise_feature("audit");
 
@@ -633,6 +686,79 @@ mod tests {
         assert!(report.contains("Top mise Features"));
         assert!(report.contains("Top Projects"));
 
-        let _ = fs::remove_file(&path);
+        t1.record_task("pending");
+        t1.reset_scope(true).unwrap();
+        t1.flush().unwrap();
+        let remaining = UsageStore::load_from(&path).unwrap();
+        assert_eq!(remaining, t1.effective_store());
+        assert_eq!(remaining.global, remaining.projects[t2.project_key()]);
+        assert_eq!(remaining.global.total_events, 2);
+        assert!(remaining.global.tasks.is_empty());
+        for invalid in ["", "{", "{}", r#"{"version":2,"projects":{},"global":{}}"#] {
+            fs::write(&path, invalid).unwrap();
+            t1.record_task("more");
+            assert!(t1.flush().is_err());
+            assert!(t1.reset_scope(true).is_err());
+            assert!(t1.reset_scope(false).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_processes_merge_private_stats() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+        if let Some(root) = std::env::var_os("LAZYMISE_STATS_TEST_CHILD") {
+            let root = PathBuf::from(root);
+            let mut tracker = UsageTracker::in_memory(&root);
+            tracker.enabled = true;
+            tracker.enable_persistence(root.join("usage.json")).unwrap();
+            for _ in 0..12 {
+                tracker.record_task("shared");
+                tracker.flush().unwrap();
+            }
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "lazymise-concurrent-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        fs::create_dir(&root).unwrap();
+        let children: Vec<_> = (0..6)
+            .map(|_| {
+                Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "stats::tests::concurrent_processes_merge_private_stats",
+                    ])
+                    .env("LAZYMISE_STATS_TEST_CHILD", &root)
+                    .stdout(Stdio::null())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for mut child in children {
+            assert!(child.wait().unwrap().success());
+        }
+        let path = root.join("usage.json");
+        let store = UsageStore::load_from(&path).unwrap();
+        assert_eq!(store.global.tasks["shared"].count, 72);
+        assert_eq!(
+            store.projects[&normalize_project_key(&root)].total_events,
+            72
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        UsageStore::reset_at(&path, None).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 }

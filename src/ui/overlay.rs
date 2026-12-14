@@ -15,7 +15,6 @@ use crate::app::state::{
     GenerateItem, GenerateKind, InstallScope, MenuItem, Overlay, RegistryStep, StatsScope,
     TextInput,
 };
-use crate::model::env::EnvRow;
 use crate::model::fuzzy::fuzzy_match;
 use crate::stats::{CounterEntry, ScopeStats, ascii_bar};
 use crate::ui::layout::LayoutMap;
@@ -101,6 +100,7 @@ pub fn render(frame: &mut Frame, state: &AppState, layout_map: &mut LayoutMap) {
         } => {
             render_env_set_form(
                 frame,
+                state,
                 mode,
                 value,
                 target_files,
@@ -235,14 +235,14 @@ fn render_jump_hints(
         Line::from(vec![
             Span::styled(" ; JUMP ", badge_style),
             Span::styled(" ", theme::muted()),
-            Span::styled("a-f", theme::label()),
+            Span::styled("asdf", theme::label()),
             Span::styled(":sub-view  ", theme::muted()),
             Span::styled("1-5", theme::label()),
             Span::styled(":panel  ", theme::muted()),
             Span::styled("e", theme::label()),
             Span::styled(":env  ", theme::muted()),
-            Span::styled("g-m", theme::label()),
-            Span::styled(":row (2-key if >21)  ", theme::muted()),
+            Span::styled("labels", theme::label()),
+            Span::styled(":row (1–2 keys)  ", theme::muted()),
             Span::styled("Esc", theme::label()),
             Span::styled(":cancel", theme::muted()),
         ])
@@ -1184,8 +1184,8 @@ fn render_task_args_form(
                 }
             }
             ArgFieldKind::Choice { choices, selected } => {
-                let cur = choices
-                    .get(*selected)
+                let cur = selected
+                    .and_then(|i| choices.get(i))
                     .map(String::as_str)
                     .unwrap_or("(none)");
                 row_spans.push(Span::styled(
@@ -1196,7 +1196,7 @@ fn render_task_args_form(
                         theme::primary()
                     },
                 ));
-                if !choices.is_empty() {
+                if let Some(selected) = selected {
                     row_spans.push(Span::styled(
                         format!("  ({}/{})", selected + 1, choices.len()),
                         theme::muted(),
@@ -1274,27 +1274,23 @@ fn render_task_args_form(
         ]));
     }
 
-    let mut cmd_parts = vec!["mise".to_string(), "run".to_string()];
-    if force {
-        cmd_parts.push("--force".to_string());
-    }
-    cmd_parts.push(task_name.to_string());
     let mut task_args = Vec::new();
     for f in fields {
         f.append_cli_args(&mut task_args);
     }
-    if !task_args.is_empty() || !extra_args.value.trim().is_empty() {
-        cmd_parts.push("--".to_string());
-        cmd_parts.extend(task_args);
-        if !extra_args.value.trim().is_empty() {
-            cmd_parts.push(extra_args.value.trim().to_string());
-        }
+    let extra_only = task_args.is_empty();
+    let args = crate::runner::BackgroundRunner::task_args(task_name.into(), task_args, force);
+    let extra = extra_args.value.trim();
+    let mut preview = state.format_mise_command(&args);
+    if !extra.is_empty() {
+        preview.push_str(if extra_only { " -- " } else { " " });
+        preview.push_str(extra);
     }
 
     lines.push(Line::from(""));
     lines.push(Line::from(vec![
         Span::styled("  $ ", theme::accent()),
-        Span::styled(cmd_parts.join(" "), theme::warning()),
+        Span::styled(preview, theme::warning()),
     ]));
 
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
@@ -1506,13 +1502,13 @@ fn render_registry_picker(
             query,
             selected,
             versions,
-            loading,
         } => {
+            let loading = state.is_domain_loading(Domain::ToolVersions);
             let selected = *selected;
             let block = modal_block(
                 &format!(
                     "Add `{tool}` — Step 2/3: Pick Version{}",
-                    if *loading { " (loading…)" } else { "" }
+                    if loading { " (loading…)" } else { "" }
                 ),
                 "Enter: scope  ↑/↓: move  PgUp/Dn: page  type: filter  Esc: back",
                 theme::border(true),
@@ -1557,7 +1553,7 @@ fn render_registry_picker(
             };
 
             if filtered.is_empty() {
-                let msg = if *loading {
+                let msg = if loading {
                     format!(
                         "  {} Fetching available versions via `mise ls-remote {tool}`…",
                         state.spinner_char()
@@ -1681,10 +1677,11 @@ fn render_registry_picker(
 #[allow(clippy::too_many_arguments)]
 fn render_env_set_form(
     frame: &mut Frame,
+    state: &AppState,
     mode: &EnvFormMode,
     value: &TextInput,
     target_files: &[String],
-    target_idx: usize,
+    target_idx: Option<usize>,
     focus: EnvFormFocus,
     layout_map: &mut LayoutMap,
 ) {
@@ -1710,10 +1707,10 @@ fn render_env_set_form(
     }
 
     let val_budget = (inner.width as usize).saturating_sub(18).max(8);
-    let target_file = target_files
-        .get(target_idx)
-        .map(String::as_str)
-        .unwrap_or("mise.toml");
+    let target = target_idx.and_then(|i| target_files.get(i));
+    let target_file = target.map(String::as_str).unwrap_or("Select a file");
+    let key_str = mode.key_str().trim();
+    let sensitive = state.env_vm.is_sensitive(key_str);
 
     let mut key_row = vec![
         Span::styled(
@@ -1758,12 +1755,17 @@ fn render_env_set_form(
         Span::styled(format!("{:<10} ", "VALUE"), theme::accent()),
         Span::styled("[", theme::subtle()),
     ];
-    val_row.extend(text_input_spans(
-        value,
-        "value",
-        focus == EnvFormFocus::Value,
-        val_budget,
-    ));
+    if sensitive && !value.value.is_empty() && (!mode.is_edit() || !state.is_env_revealed(key_str))
+    {
+        val_row.push(Span::styled("••••••••", theme::muted()));
+    } else {
+        val_row.extend(text_input_spans(
+            value,
+            "value",
+            focus == EnvFormFocus::Value,
+            val_budget,
+        ));
+    }
     val_row.push(Span::styled("]", theme::subtle()));
 
     let target_row = Line::from(vec![
@@ -1788,9 +1790,7 @@ fn render_env_set_form(
     ]);
 
     let mut lines = vec![Line::from(key_row), Line::from(val_row), target_row];
-    let key_str = mode.key_str();
-
-    if EnvRow::is_sensitive_key(key_str) {
+    if sensitive {
         if target_file == "mise.local.toml" {
             lines.push(Line::from(vec![
                 Span::styled(format!("  {} ", glyphs::OK), theme::success()),
@@ -1810,21 +1810,14 @@ fn render_env_set_form(
         }
     }
 
-    let preview_val = if EnvRow::is_sensitive_key(key_str) && !value.value.is_empty() {
-        "••••••••"
-    } else {
-        &value.value
-    };
-    let cmd_preview = if target_file == "mise.toml" {
-        format!("mise set {key_str}={preview_val}")
-    } else {
-        format!("mise set --file {target_file} {key_str}={preview_val}")
-    };
-    lines.push(Line::from(""));
-    lines.push(Line::from(vec![
-        Span::styled("  $ ", theme::accent()),
-        Span::styled(cmd_preview, theme::warning()),
-    ]));
+    if let Some(target) = target {
+        let cmd_preview = state.format_mise_command_safe(&mode.set_args(target, &value.value));
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled("  $ ", theme::accent()),
+            Span::styled(cmd_preview, theme::warning()),
+        ]));
+    }
 
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
@@ -2001,7 +1994,7 @@ fn render_template_scaffold(frame: &mut Frame, state: &AppState, layout_map: &mu
     let esc_label = if return_to_generate { "back" } else { "cancel" };
     let block = modal_block(
         &format!("New Workspace from Template [{mode_tag}]"),
-        &format!("↑/↓: template  Ctrl-b: bg/fg  Enter: create  Esc: {esc_label}"),
+        &format!("↑/↓: template  Ctrl-b: bg/fg  Enter: review  Esc: {esc_label}"),
         theme::border(true),
     );
     let inner = block.inner(modal);
@@ -2127,12 +2120,7 @@ fn render_template_scaffold(frame: &mut Frame, state: &AppState, layout_map: &mu
     } else {
         trimmed
     };
-    let cmd = state.format_mise_command(&[
-        "run".into(),
-        "new".into(),
-        tpl.name.clone(),
-        name_arg.to_string(),
-    ]);
+    let cmd = state.scaffold_command(&tpl.name, name_arg);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled("  $ ", theme::accent()),

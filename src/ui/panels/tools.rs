@@ -517,6 +517,8 @@ fn build_details_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
             ),
             theme::accent(),
         )));
+    } else if let Some(error) = state.domain_error(Domain::ToolDetail) {
+        lines.push(Line::from(Span::styled(error.to_owned(), theme::danger())));
     } else {
         lines.push(Line::from(Span::styled(
             "  Tool metadata not loaded yet.",
@@ -541,6 +543,7 @@ fn build_outdated_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
             ),
             theme::accent(),
         )));
+        return lines;
     } else if let Some(err) = state.domain_error(Domain::Outdated) {
         lines.extend(empty_state_lines(
             &format!("{} Outdated Check Failed", glyphs::FAIL),
@@ -550,6 +553,10 @@ fn build_outdated_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
         return lines;
     }
 
+    if !state.domain_states.get(Domain::Outdated).has_data() {
+        lines.push(Line::from("  Press O to check for outdated tools."));
+        return lines;
+    }
     if state.tools_vm.outdated.is_empty() {
         lines.extend(empty_state_lines(
             &format!("{} All Checked Tools Are Up To Date", glyphs::OK),
@@ -638,6 +645,7 @@ fn build_audit_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
             format!("  {} Running `mise audit --json`…", state.spinner_char()),
             theme::accent(),
         )));
+        return lines;
     } else if let Some(err) = state.domain_error(Domain::Audit) {
         lines.extend(empty_state_lines(
             &format!("{} Security Audit Failed", glyphs::FAIL),

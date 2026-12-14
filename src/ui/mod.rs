@@ -955,7 +955,6 @@ mod tests {
                     query: TextInput::default(),
                     selected: 0,
                     versions: vec!["14.1.1".to_string()],
-                    loading: false,
                 },
             },
             Overlay::RegistryPicker {
@@ -972,7 +971,7 @@ mod tests {
                 },
                 value: TextInput::new("super-secret"),
                 target_files: vec!["mise.toml".to_string(), "mise.local.toml".to_string()],
-                target_idx: 1,
+                target_idx: Some(1),
                 target_policy: TargetFilePolicy::AutoRouted,
                 focus: EnvFormFocus::Value,
             },
@@ -1079,5 +1078,44 @@ mod tests {
         let (wide_fail, _) = render_to_string(&mut state, 140, 40);
         let fail_header = wide_fail.lines().next().unwrap_or("");
         assert!(fail_header.contains("[✗ build exit 2]"));
+    }
+
+    #[test]
+    fn review_diagnostics_do_not_show_stale_success() {
+        use crate::action::Domain;
+        let mut state = sample_rich_state();
+        state.active_panel = Panel::Config;
+        state.config_subview = ConfigSubView::Doctor;
+        state.config_vm.doctor = Some(DoctorReport::default());
+        state.domain_states.mark_loading(Domain::Doctor, 1);
+        let (loading, _) = render_to_string(&mut state, 140, 40);
+        assert!(loading.contains("Running `mise doctor"));
+        assert!(!loading.contains("HEALTHY"));
+        state
+            .domain_states
+            .finish(Domain::Doctor, None, 1, Some("check unavailable".into()));
+        let (failed, _) = render_to_string(&mut state, 140, 40);
+        assert!(failed.contains("Doctor Check Failed"));
+        assert!(!failed.contains("HEALTHY"));
+        state.active_panel = Panel::Tools;
+        state.tools_vm.outdated.clear();
+        state.tools_vm.audit = Some(AuditReport::default());
+        for (domain, view, success) in [
+            (
+                Domain::Audit,
+                ToolSubView::Audit,
+                "No known vulnerabilities",
+            ),
+            (
+                Domain::Outdated,
+                ToolSubView::Outdated,
+                "All Checked Tools Are Up To Date",
+            ),
+        ] {
+            state.tool_subview = view;
+            state.domain_states.mark_loading(domain, 1);
+            let (frame, _) = render_to_string(&mut state, 140, 40);
+            assert!(!frame.contains(success));
+        }
     }
 }

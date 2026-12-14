@@ -23,6 +23,7 @@ pub struct MiseLoader {
     tx: Sender<AppEvent>,
     current_gen: Arc<AtomicU64>,
     log_seq: Arc<AtomicU64>,
+    request: Option<(u64, String)>,
 }
 
 impl MiseLoader {
@@ -32,6 +33,7 @@ impl MiseLoader {
             tx,
             current_gen: Arc::new(AtomicU64::new(0)),
             log_seq: Arc::new(AtomicU64::new(1)),
+            request: None,
         }
     }
 
@@ -55,8 +57,11 @@ impl MiseLoader {
         MiseClient::with_profile(&self.workdir, profile)
     }
 
-    fn next_log_id(&self) -> u64 {
-        self.log_seq.fetch_add(1, Ordering::Relaxed)
+    fn log_id(&self) -> u64 {
+        self.request.as_ref().map_or_else(
+            || self.log_seq.fetch_add(1, Ordering::Relaxed),
+            |(id, _)| *id,
+        )
     }
 
     /// Emit a single `MiseDataEvent` unconditionally (kept for compatibility).
@@ -155,8 +160,10 @@ impl MiseLoader {
         profile: ProfileSpec,
         domain: Domain,
         target: Option<String>,
-    ) {
-        let loader = self.clone();
+    ) -> Option<u64> {
+        let mut loader = self.clone();
+        let id = target.as_ref().map(|_| self.log_id());
+        loader.request = id.zip(target.clone());
         thread::spawn(move || {
             if loader.is_stale(generation) {
                 return;
@@ -191,6 +198,7 @@ impl MiseLoader {
                 }
             }
         });
+        id
     }
 
     // -------------------------------------------------------------------------
@@ -218,11 +226,8 @@ impl MiseLoader {
         match client.tasks_ls_with_output(include_hidden, all_monorepo) {
             Ok((tasks, out)) => {
                 let summary = Some(format!("{} tasks", tasks.len()));
-                let log = out.to_log_entry_with_summary(
-                    self.next_log_id(),
-                    CommandSource::Internal,
-                    summary,
-                );
+                let log =
+                    out.to_log_entry_with_summary(self.log_id(), CommandSource::Internal, summary);
                 self.emit_if_current(MiseDataEvent {
                     generation,
                     domain: Domain::Tasks,
@@ -252,7 +257,7 @@ impl MiseLoader {
 
         match client.task_info_with_output(&task_name) {
             Ok((task, out)) => {
-                let log = out.to_log_entry(self.next_log_id(), CommandSource::Internal);
+                let log = out.to_log_entry(self.log_id(), CommandSource::Internal);
                 self.emit_if_current(MiseDataEvent {
                     generation,
                     domain: Domain::TaskInfo,
@@ -283,7 +288,7 @@ impl MiseLoader {
 
         match client.task_deps_with_output(&task_name) {
             Ok((tree_lines, out)) => {
-                let log = out.to_log_entry(self.next_log_id(), CommandSource::Internal);
+                let log = out.to_log_entry(self.log_id(), CommandSource::Internal);
                 self.emit_if_current(MiseDataEvent {
                     generation,
                     domain: Domain::TaskDeps,
@@ -321,11 +326,8 @@ impl MiseLoader {
         match client.task_history_with_output(task_opt) {
             Ok((entries, out)) => {
                 let summary = Some(format!("{} runs", entries.len()));
-                let log = out.to_log_entry_with_summary(
-                    self.next_log_id(),
-                    CommandSource::Internal,
-                    summary,
-                );
+                let log =
+                    out.to_log_entry_with_summary(self.log_id(), CommandSource::Internal, summary);
                 self.emit_if_current(MiseDataEvent {
                     generation,
                     domain: Domain::TaskHistory,
@@ -347,11 +349,8 @@ impl MiseLoader {
         match client.tools_ls_with_output() {
             Ok((tools, out)) => {
                 let summary = Some(format!("{} tools", tools.len()));
-                let log = out.to_log_entry_with_summary(
-                    self.next_log_id(),
-                    CommandSource::Internal,
-                    summary,
-                );
+                let log =
+                    out.to_log_entry_with_summary(self.log_id(), CommandSource::Internal, summary);
                 self.emit_if_current(MiseDataEvent {
                     generation,
                     domain: Domain::Tools,
@@ -379,7 +378,7 @@ impl MiseLoader {
 
         match client.tool_detail_with_output(&tool_name) {
             Ok((detail, out)) => {
-                let log = out.to_log_entry(self.next_log_id(), CommandSource::Internal);
+                let log = out.to_log_entry(self.log_id(), CommandSource::Internal);
                 self.emit_if_current(MiseDataEvent {
                     generation,
                     domain: Domain::ToolDetail,
@@ -411,11 +410,8 @@ impl MiseLoader {
         match client.tool_versions_with_output(&tool_name) {
             Ok((versions, out)) => {
                 let summary = Some(format!("{} versions", versions.len()));
-                let log = out.to_log_entry_with_summary(
-                    self.next_log_id(),
-                    CommandSource::Internal,
-                    summary,
-                );
+                let log =
+                    out.to_log_entry_with_summary(self.log_id(), CommandSource::Internal, summary);
                 self.emit_if_current(MiseDataEvent {
                     generation,
                     domain: Domain::ToolVersions,
@@ -443,11 +439,8 @@ impl MiseLoader {
         match client.registry_with_output() {
             Ok((entries, out)) => {
                 let summary = Some(format!("{} registry tools", entries.len()));
-                let log = out.to_log_entry_with_summary(
-                    self.next_log_id(),
-                    CommandSource::Internal,
-                    summary,
-                );
+                let log =
+                    out.to_log_entry_with_summary(self.log_id(), CommandSource::Internal, summary);
                 self.emit_if_current(MiseDataEvent {
                     generation,
                     domain: Domain::Registry,
@@ -472,11 +465,8 @@ impl MiseLoader {
         match client.outdated_with_output() {
             Ok((outdated, out)) => {
                 let summary = Some(format!("{} outdated", outdated.len()));
-                let log = out.to_log_entry_with_summary(
-                    self.next_log_id(),
-                    CommandSource::Internal,
-                    summary,
-                );
+                let log =
+                    out.to_log_entry_with_summary(self.log_id(), CommandSource::Internal, summary);
                 self.emit_if_current(MiseDataEvent {
                     generation,
                     domain: Domain::Outdated,
@@ -502,11 +492,8 @@ impl MiseLoader {
                     report.vulnerabilities.len(),
                     report.unchecked.len()
                 ));
-                let log = out.to_log_entry_with_summary(
-                    self.next_log_id(),
-                    CommandSource::Internal,
-                    summary,
-                );
+                let log =
+                    out.to_log_entry_with_summary(self.log_id(), CommandSource::Internal, summary);
                 self.emit_if_current(MiseDataEvent {
                     generation,
                     domain: Domain::Audit,
@@ -530,7 +517,7 @@ impl MiseLoader {
 
         match client.lock_dry_run_with_output() {
             Ok((text, out)) => {
-                let log = out.to_log_entry(self.next_log_id(), CommandSource::Internal);
+                let log = out.to_log_entry(self.log_id(), CommandSource::Internal);
                 self.emit_if_current(MiseDataEvent {
                     generation,
                     domain: Domain::LockDryRun,
@@ -577,11 +564,8 @@ impl MiseLoader {
                 let paths = paths_res.ok().and_then(Result::ok).unwrap_or_default();
                 let vars = vars_res.ok().and_then(Result::ok).unwrap_or_default();
                 let summary = Some(format!("{} vars, {} paths", extended.len(), paths.len()));
-                let log = out.to_log_entry_with_summary(
-                    self.next_log_id(),
-                    CommandSource::Internal,
-                    summary,
-                );
+                let log =
+                    out.to_log_entry_with_summary(self.log_id(), CommandSource::Internal, summary);
                 self.emit_if_current(MiseDataEvent {
                     generation,
                     domain: Domain::Env,
@@ -623,11 +607,8 @@ impl MiseLoader {
             Ok((files, out)) => {
                 let trust = trust_res.ok().and_then(Result::ok).unwrap_or_default();
                 let summary = Some(format!("{} configs", files.len()));
-                let log = out.to_log_entry_with_summary(
-                    self.next_log_id(),
-                    CommandSource::Internal,
-                    summary,
-                );
+                let log =
+                    out.to_log_entry_with_summary(self.log_id(), CommandSource::Internal, summary);
                 self.emit_if_current(MiseDataEvent {
                     generation,
                     domain: Domain::Config,
@@ -654,11 +635,8 @@ impl MiseLoader {
         match client.config_explain_with_output() {
             Ok((items, out)) => {
                 let summary = Some(format!("{} keys", items.len()));
-                let log = out.to_log_entry_with_summary(
-                    self.next_log_id(),
-                    CommandSource::Internal,
-                    summary,
-                );
+                let log =
+                    out.to_log_entry_with_summary(self.log_id(), CommandSource::Internal, summary);
                 self.emit_if_current(MiseDataEvent {
                     generation,
                     domain: Domain::ConfigExplain,
@@ -687,11 +665,8 @@ impl MiseLoader {
                     report.errors.len(),
                     report.warnings.len()
                 ));
-                let log = out.to_log_entry_with_summary(
-                    self.next_log_id(),
-                    CommandSource::Internal,
-                    summary,
-                );
+                let log =
+                    out.to_log_entry_with_summary(self.log_id(), CommandSource::Internal, summary);
                 self.emit_if_current(MiseDataEvent {
                     generation,
                     domain: Domain::Doctor,
@@ -718,11 +693,8 @@ impl MiseLoader {
         match client.settings_extended_with_output() {
             Ok((entries, out)) => {
                 let summary = Some(format!("{} settings", entries.len()));
-                let log = out.to_log_entry_with_summary(
-                    self.next_log_id(),
-                    CommandSource::Internal,
-                    summary,
-                );
+                let log =
+                    out.to_log_entry_with_summary(self.log_id(), CommandSource::Internal, summary);
                 self.emit_if_current(MiseDataEvent {
                     generation,
                     domain: Domain::Settings,
@@ -752,7 +724,7 @@ impl MiseLoader {
                     Some(format!("{} daemons", daemons.len()))
                 };
                 let log = CommandLogEntry {
-                    id: self.next_log_id(),
+                    id: self.log_id(),
                     timestamp: std::time::SystemTime::now(),
                     source: CommandSource::Internal,
                     command: out.command_display,
@@ -787,11 +759,8 @@ impl MiseLoader {
                 } else {
                     Some(format!("{} providers", deps.len()))
                 };
-                let log = out.to_log_entry_with_summary(
-                    self.next_log_id(),
-                    CommandSource::Internal,
-                    summary,
-                );
+                let log =
+                    out.to_log_entry_with_summary(self.log_id(), CommandSource::Internal, summary);
                 self.emit_if_current(MiseDataEvent {
                     generation,
                     domain: Domain::Deps,
@@ -815,7 +784,7 @@ impl MiseLoader {
     ) {
         let message = format!("{err:#}");
         let log = MiseExecOutput::error_log_entry(
-            self.next_log_id(),
+            self.log_id(),
             CommandSource::Internal,
             command_display,
             start.elapsed().as_millis(),
@@ -824,7 +793,10 @@ impl MiseLoader {
         self.emit_if_current(MiseDataEvent {
             generation,
             domain,
-            payload: MisePayload::Error { domain, message },
+            payload: MisePayload::Error {
+                target: self.request.as_ref().map(|(_, name)| name.clone()),
+                message,
+            },
             log_entry: Some(log),
         });
     }
@@ -834,7 +806,7 @@ impl MiseLoader {
             generation,
             domain,
             payload: MisePayload::Error {
-                domain,
+                target: self.request.as_ref().map(|(_, name)| name.clone()),
                 message: format!("missing target argument for `{domain}`"),
             },
             log_entry: None,
