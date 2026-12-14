@@ -28,6 +28,21 @@ use crate::ui::widgets::{
 pub fn render(frame: &mut Frame, state: &AppState, layout_map: &mut LayoutMap) {
     match &state.overlay {
         Overlay::None => {}
+        Overlay::Invalidated(reason) => {
+            let area = centered_rect(frame.area(), 62, 6);
+            layout_map.overlay_area = Some(area);
+            frame.render_widget(Clear, area);
+            frame.render_widget(
+                Paragraph::new(*reason)
+                    .wrap(Wrap { trim: true })
+                    .block(modal_block(
+                        "Action unavailable",
+                        "Esc: dismiss",
+                        theme::danger(),
+                    )),
+                area,
+            );
+        }
         Overlay::JumpHints { prefix } => {
             render_jump_hints(frame, state, *prefix, layout_map);
         }
@@ -1127,11 +1142,8 @@ fn render_task_args_form(
     layout_map: &mut LayoutMap,
 ) {
     let area = frame.area();
-    let definition = state
-        .domain_states
-        .get_target(Domain::TaskInfo, Some(task_name));
     let preview = focus
-        .build_args(fields, &extra_args.value, definition)
+        .build_args(fields, &extra_args.value, state, task_name)
         .and_then(|args| {
             if state.current_task(task_name).is_none() {
                 Err((focus, "Waiting for current task list".into()))
@@ -1230,7 +1242,8 @@ fn render_task_args_form(
                 },
             ),
         ];
-        let sensitive = state.sensitive_arg_key(&field.name)
+        let sensitive = !state.argument_metadata_ready(task_name)
+            || state.sensitive_arg_key(&field.name)
             || field.flag.as_ref().is_some_and(|flag| {
                 state.sensitive_task_args(task_name, std::slice::from_ref(flag))
             });
@@ -1327,10 +1340,8 @@ fn render_task_args_form(
         Span::styled("[", theme::subtle()),
     ];
     if !extra_args.value.is_empty()
-        && (definition.is_loading()
-            || definition.error().is_some()
-            || !crate::runner::split_shell_words(&extra_args.value)
-                .is_ok_and(|args| !state.sensitive_task_args(task_name, &args)))
+        && !crate::runner::split_shell_words(&extra_args.value)
+            .is_ok_and(|args| !state.sensitive_task_args(task_name, &args))
     {
         extra_spans.push(Span::styled("••••••••", theme::warning()));
     } else {
@@ -1352,6 +1363,7 @@ fn render_task_args_form(
     if let ArgsFocus::Field(idx) = focus
         && let Some(field) = fields.get(idx)
         && !field.help.is_empty()
+        && state.argument_metadata_ready(task_name)
         && !state.sensitive_arg_key(&field.name)
     {
         lines.push(Line::from(""));
@@ -2034,12 +2046,11 @@ fn render_generate_menu(
                     theme::primary(),
                 ),
             ]));
-        } else {
-            let target_hint = generate_target_output_hint(&item.label);
+        } else if let GenerateKind::MiseGenerate { output_hint, .. } = &item.kind {
             preview_lines.push(Line::from(vec![
                 Span::styled("Outputs: ", theme::accent()),
                 Span::styled(
-                    truncate_display(target_hint, pa.width.saturating_sub(10) as usize),
+                    truncate_display(output_hint, pa.width.saturating_sub(10) as usize),
                     theme::primary(),
                 ),
             ]));
@@ -2052,26 +2063,6 @@ fn render_generate_menu(
             ),
         ]));
         frame.render_widget(Paragraph::new(preview_lines), pa);
-    }
-}
-
-fn generate_target_output_hint(label: &str) -> &'static str {
-    if label.contains("config") {
-        "mise.toml"
-    } else if label.contains("devcontainer") {
-        ".devcontainer/devcontainer.json"
-    } else if label.contains("github-action") {
-        ".github/workflows/ (CI workflow)"
-    } else if label.contains("git-pre-commit") {
-        ".git/hooks/pre-commit"
-    } else if label.contains("task-docs") {
-        "Markdown task docs (stdout / README)"
-    } else if label.contains("task-stubs") {
-        "bin/ executable task stubs"
-    } else if label.contains("tool-stub") {
-        "lazy tool stub script"
-    } else {
-        "project scaffold files"
     }
 }
 

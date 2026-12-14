@@ -252,7 +252,7 @@ pub enum RegistryStep {
 pub enum ArgsFocus {
     Field(usize),
     ExtraArgs,
-    History(usize),
+    History(Option<usize>),
 }
 
 /// Explicit focus target inside `Overlay::EnvSetForm` (replaces raw `0 | 1 | 2` indices).
@@ -352,6 +352,12 @@ pub struct ArgField {
 }
 
 impl ArgsFocus {
+    pub fn detach_history(&mut self) {
+        if let Self::History(index) = self {
+            *index = None;
+        }
+    }
+
     pub fn leave_history(&mut self, fields: &[ArgField], extra: &mut TextInput) {
         if matches!(self, Self::History(_)) {
             *extra = TextInput::default();
@@ -375,14 +381,22 @@ impl ArgsFocus {
         self,
         fields: &[ArgField],
         extra: &str,
-        definition: &DomainLoadState,
+        state: &AppState,
+        name: &str,
     ) -> Result<Vec<String>, (Self, String)> {
+        let definition = state.domain_states.get_target(Domain::TaskInfo, Some(name));
         let mut args = Vec::new();
         if definition.is_loading() {
             return Err((self, "Loading task definition…".into()));
         }
         if let Some(error) = definition.error() {
             return Err((self, format!("Task info failed: {error}")));
+        }
+        if matches!(self, Self::History(_)) && !state.argument_metadata_ready(name) {
+            return Err((
+                self,
+                "Cannot verify argument privacy. Wait for task and Env data.".into(),
+            ));
         }
         let mut gap = None;
         for (i, field) in self.active_fields(fields, extra).iter().enumerate() {
@@ -556,6 +570,7 @@ impl StatsScope {
 pub enum Overlay {
     #[default]
     None,
+    Invalidated(&'static str),
     JumpHints {
         prefix: Option<char>,
     },
@@ -636,8 +651,13 @@ pub struct GenerateItem {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GenerateKind {
-    MiseGenerate { args: Vec<String> },
-    WorkspaceTemplate { template_name: String },
+    MiseGenerate {
+        args: Vec<String>,
+        output_hint: &'static str,
+    },
+    WorkspaceTemplate {
+        template_name: String,
+    },
 }
 
 /// Foreground terminal handoff request executed by `main.rs` via `TerminalGuard`.
@@ -1230,7 +1250,22 @@ impl AppState {
                 .is_sensitive(&key.replace('-', "_").to_ascii_uppercase())
     }
 
+    pub fn argument_metadata_ready(&self, name: &str) -> bool {
+        let definition = self.domain_states.get_target(Domain::TaskInfo, Some(name));
+        self.env_ready()
+            && !definition.is_loading()
+            && definition.error().is_none()
+            && self.current_task(name).is_some_and(|task| {
+                task.usage_spec.is_some() || self.task_info_cache.contains_key(name)
+            })
+    }
+
     pub fn sensitive_task_args(&self, name: &str, args: &[String]) -> bool {
+        !args.is_empty()
+            && (!self.argument_metadata_ready(name) || self.known_sensitive_args(name, args))
+    }
+
+    fn known_sensitive_args(&self, name: &str, args: &[String]) -> bool {
         if args.is_empty() {
             return false;
         }
@@ -1271,13 +1306,45 @@ impl AppState {
             })
     }
 
+    pub(super) fn protect_task_draft(&mut self) {
+        if let Overlay::TaskArgsForm {
+            task_name,
+            fields,
+            extra_args,
+            ..
+        } = &self.overlay
+        {
+            let mut args = Vec::new();
+            for field in fields {
+                field.append_cli_args(&mut args);
+            }
+            let extra = crate::runner::split_shell_words(&extra_args.value);
+            if self.known_sensitive_args(task_name, &args)
+                || extra.is_err()
+                || extra.is_ok_and(|a| self.known_sensitive_args(task_name, &a))
+            {
+                self.overlay = Overlay::Invalidated(
+                    "Argument metadata changed. Re-enter sensitive arguments.",
+                );
+            }
+        }
+    }
+
     pub fn can_recall_args(&self, name: &str, entry: &str) -> bool {
         crate::runner::split_shell_words(entry)
-            .is_ok_and(|args| !args.is_empty() && !self.sensitive_task_args(name, &args))
+            .is_ok_and(|args| !args.is_empty() && !self.known_sensitive_args(name, &args))
     }
 
     pub fn task_display_args(&self, name: &str, args: &[String], force: bool) -> Vec<String> {
-        let safe = if self.sensitive_task_args(name, args) {
+        let scaffold = name == "new"
+            && self.env_ready()
+            && self.templates_ready()
+            && !self.known_sensitive_args(name, args)
+            && matches!(args, [template, _] if self.templates.iter().any(|t| &t.name == template))
+            && self
+                .current_task(name)
+                .is_some_and(|task| crate::app::reducer::should_open_template_scaffold(self, task));
+        let safe = if !scaffold && self.sensitive_task_args(name, args) {
             vec!["••••••••".into()]
         } else {
             args.to_vec()
@@ -1421,6 +1488,24 @@ impl AppState {
         }
     }
 
+    pub(super) fn update_log(&mut self, change: impl FnOnce(&mut Self)) {
+        let selected = self.selected_command_log_entry().map(|e| (e.source, e.id));
+        change(self);
+        let index = selected.and_then(|key| {
+            self.filtered_command_log()
+                .iter()
+                .position(|e| (e.source, e.id) == key)
+        });
+        if selected.is_some() {
+            self.list_states.jobs.select(index);
+        } else {
+            self.clamp_panel_selection(Panel::Jobs);
+        }
+        if self.active_panel == Panel::Jobs || self.focus == FocusArea::Log {
+            self.selected_job_id = self.selected_command_log_entry().and_then(|e| e.job_id);
+        }
+    }
+
     pub fn filtered_command_log(&self) -> Vec<&CommandLogEntry> {
         let raw = self.command_log.filtered(self.show_internal_commands);
         let q = self.filters.jobs.trim();
@@ -1503,18 +1588,9 @@ impl AppState {
     }
 
     pub fn selected_job_record(&self) -> Option<&JobRecord> {
-        if let Some(id) = self.selected_job_id
-            && let Some(rec) = self.jobs.get(&id)
-        {
-            return Some(rec);
-        }
-        if let Some(entry) = self.selected_command_log_entry()
-            && let Some(job_id) = entry.job_id
-            && let Some(rec) = self.jobs.get(&job_id)
-        {
-            return Some(rec);
-        }
-        self.selected_task_job()
+        self.selected_command_log_entry()
+            .and_then(|entry| entry.job_id)
+            .and_then(|id| self.jobs.get(&id))
     }
 
     pub fn is_env_revealed(&self, key: &str) -> bool {
@@ -1569,7 +1645,9 @@ impl AppState {
                     } => (*command_preview).into(),
                 },
                 kind: match entry.kind {
-                    ScaffoldKind::MiseGenerate { args, .. } => GenerateKind::MiseGenerate { args },
+                    ScaffoldKind::MiseGenerate {
+                        args, output_hint, ..
+                    } => GenerateKind::MiseGenerate { args, output_hint },
                     ScaffoldKind::WorkspaceTemplate { template_name, .. } => {
                         GenerateKind::WorkspaceTemplate { template_name }
                     }
@@ -1635,14 +1713,15 @@ impl AppState {
         if let Some(t) = task_name {
             self.latest_task_job.insert(t, job_id);
         }
-        self.command_log.record(
-            CommandSource::User,
-            command_display,
-            Some(job_id),
-            status,
-            Some(summary.clone()),
-        );
-        self.clamp_panel_selection(Panel::Jobs);
+        self.update_log(|state| {
+            state.command_log.record(
+                CommandSource::User,
+                command_display,
+                Some(job_id),
+                status,
+                Some(summary.clone()),
+            );
+        });
 
         let level = if code == 0 {
             ToastLevel::Success

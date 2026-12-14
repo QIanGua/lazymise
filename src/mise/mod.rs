@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 
 use crate::action::ProfileSpec;
@@ -38,7 +38,22 @@ pub struct MiseExecOutput {
     pub command_display: String,
 }
 
+#[derive(Debug)]
+struct QueryExit(i32, String);
+
+impl std::error::Error for QueryExit {}
+
+impl std::fmt::Display for QueryExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+
 impl MiseExecOutput {
+    fn failure(&self, message: impl Into<String>) -> QueryExit {
+        QueryExit(self.exit_code, message.into())
+    }
+
     pub fn to_log_entry(&self, id: u64, source: CommandSource) -> CommandLogEntry {
         self.to_log_entry_with_summary(id, source, None)
     }
@@ -76,7 +91,7 @@ impl MiseExecOutput {
         source: CommandSource,
         command_display: String,
         duration_ms: u128,
-        summary: String,
+        err: &anyhow::Error,
     ) -> CommandLogEntry {
         CommandLogEntry {
             id,
@@ -85,10 +100,10 @@ impl MiseExecOutput {
             command: command_display,
             job_id: None,
             status: JobStatus::Failed {
-                code: -1,
+                code: err.downcast_ref::<QueryExit>().map_or(-1, |e| e.0),
                 duration_ms,
             },
-            summary: Some(summary),
+            summary: Some(format!("{err:#}")),
         }
     }
 }
@@ -164,8 +179,8 @@ impl MiseClient {
         if out.stdout.trim().is_empty() {
             return Ok((Vec::new(), out));
         }
-        let tasks =
-            serde_json::from_str(&out.stdout).context("failed to parse `mise tasks ls --json`")?;
+        let tasks = serde_json::from_str(&out.stdout)
+            .with_context(|| out.failure("failed to parse `mise tasks ls --json`"))?;
         Ok((tasks, out))
     }
 
@@ -213,7 +228,7 @@ impl MiseClient {
             return Ok((Vec::new(), out));
         }
         let entries = serde_json::from_str(&out.stdout)
-            .context("failed to parse `mise tasks history --json`")?;
+            .with_context(|| out.failure("failed to parse `mise tasks history --json`"))?;
         Ok((entries, out))
     }
 
@@ -230,8 +245,8 @@ impl MiseClient {
         if out.stdout.trim().is_empty() {
             return Ok((MiseToolsMap::new(), out));
         }
-        let tools =
-            serde_json::from_str(&out.stdout).context("failed to parse `mise ls --json`")?;
+        let tools = serde_json::from_str(&out.stdout)
+            .with_context(|| out.failure("failed to parse `mise ls --json`"))?;
         Ok((tools, out))
     }
 
@@ -250,7 +265,7 @@ impl MiseClient {
             return Ok((MiseToolsMap::new(), out));
         }
         let tools = serde_json::from_str(&out.stdout)
-            .context("failed to parse `mise ls --no-global --json`")?;
+            .with_context(|| out.failure("failed to parse `mise ls --no-global --json`"))?;
         Ok((tools, out))
     }
 
@@ -267,8 +282,8 @@ impl MiseClient {
         if out.stdout.trim().is_empty() {
             return Ok((Vec::new(), out));
         }
-        let list =
-            serde_json::from_str(&out.stdout).context("failed to parse `mise registry --json`")?;
+        let list = serde_json::from_str(&out.stdout)
+            .with_context(|| out.failure("failed to parse `mise registry --json`"))?;
         Ok((list, out))
     }
 
@@ -305,8 +320,8 @@ impl MiseClient {
         if out.stdout.trim().is_empty() {
             return Ok((OutdatedMap::new(), out));
         }
-        let map =
-            serde_json::from_str(&out.stdout).context("failed to parse `mise outdated --json`")?;
+        let map = serde_json::from_str(&out.stdout)
+            .with_context(|| out.failure("failed to parse `mise outdated --json`"))?;
         Ok((map, out))
     }
 
@@ -355,7 +370,7 @@ impl MiseClient {
             return Ok((MiseEnvExtendedMap::new(), out));
         }
         let map = serde_json::from_str(&out.stdout)
-            .context("failed to parse `mise env --json-extended`")?;
+            .with_context(|| out.failure("failed to parse `mise env --json-extended`"))?;
         Ok((map, out))
     }
 
@@ -403,8 +418,8 @@ impl MiseClient {
         if out.stdout.trim().is_empty() {
             return Ok((MiseVarsMap::new(), out));
         }
-        let map =
-            serde_json::from_str(&out.stdout).context("failed to parse `mise vars --json`")?;
+        let map = serde_json::from_str(&out.stdout)
+            .with_context(|| out.failure("failed to parse `mise vars --json`"))?;
         Ok((map, out))
     }
 
@@ -425,8 +440,8 @@ impl MiseClient {
         if out.stdout.trim().is_empty() {
             return Ok((Vec::new(), out));
         }
-        let files =
-            serde_json::from_str(&out.stdout).context("failed to parse `mise config ls --json`")?;
+        let files = serde_json::from_str(&out.stdout)
+            .with_context(|| out.failure("failed to parse `mise config ls --json`"))?;
         Ok((files, out))
     }
 
@@ -458,7 +473,7 @@ impl MiseClient {
             return Ok((Vec::new(), out));
         }
         let items = serde_json::from_str(&out.stdout)
-            .context("failed to parse `mise config explain --json`")?;
+            .with_context(|| out.failure("failed to parse `mise config explain --json`"))?;
         Ok((items, out))
     }
 
@@ -484,7 +499,8 @@ impl MiseClient {
         if out.stdout.trim().is_empty() {
             return Ok((Vec::new(), out));
         }
-        let entries = parse_settings_extended_json(&out.stdout)?;
+        let entries = parse_settings_extended_json(&out.stdout)
+            .with_context(|| out.failure("failed to parse settings"))?;
         Ok((entries, out))
     }
 
@@ -544,7 +560,7 @@ impl MiseClient {
     ) -> Result<(T, MiseExecOutput)> {
         let out = self.run_checked(args, timeout)?;
         let parsed = serde_json::from_str(&out.stdout)
-            .with_context(|| format!("failed to parse `{label}`"))?;
+            .with_context(|| out.failure(format!("failed to parse `{label}`")))?;
         Ok((parsed, out))
     }
 
@@ -572,23 +588,23 @@ impl MiseClient {
         {
             return Ok(parsed);
         }
-        bail!(
+        Err(anyhow::Error::new(out.failure(format!(
             "`{}` exited {} (failed to parse `{label}`): {}",
             out.command_display,
             out.exit_code,
             out.stderr.trim()
-        );
+        ))))
     }
 
     fn run_checked(&self, args: &[&str], timeout: Duration) -> Result<MiseExecOutput> {
         let out = self.run_raw(args, timeout)?;
         if out.exit_code != 0 {
-            bail!(
+            return Err(anyhow::Error::new(out.failure(format!(
                 "`{}` exited {}: {}",
                 out.command_display,
                 out.exit_code,
                 out.stderr.trim()
-            );
+            ))));
         }
         Ok(out)
     }
@@ -684,7 +700,7 @@ pub fn run_command_with_timeout(
     Ok(MiseExecOutput {
         stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
         stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
-        exit_code: exit_status.code().unwrap_or(1),
+        exit_code: exit_status.code().unwrap_or(-1),
         duration_ms: start.elapsed().as_millis(),
         command_display,
     })

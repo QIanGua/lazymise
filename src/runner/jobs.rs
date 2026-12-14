@@ -22,15 +22,11 @@ const KILL_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_LINE_BYTES: usize = 65_536;
 
 /// Explicit lifecycle phase for an active background process inside `BackgroundRunner`.
-///
-/// Replaces the implicit `(pid: Option<u32>, killed: AtomicBool)` pair so every transition
-/// (`Spawning -> Running -> Terminating` or `Spawning -> CancelledBeforeSpawn`) happens
-/// atomically under the mutex and `kill_job` is strictly idempotent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum JobPhase {
-    /// Registered in `active_jobs`, waiting for `Command::spawn()` to return a PID.
+    Queued,
     Spawning,
-    /// `kill_job` / `kill_all` arrived before `Command::spawn()` completed.
+    StopOnStart,
     CancelledBeforeSpawn,
     /// Process group `pid` is live.
     Running {
@@ -51,11 +47,23 @@ impl JobPhase {
         }
     }
 
-    fn was_killed(self) -> bool {
-        matches!(
-            self,
-            JobPhase::Terminating { .. } | JobPhase::Escalated | JobPhase::CancelledBeforeSpawn
-        )
+    fn request_stop(&mut self) -> (KillOutcome, Option<u32>) {
+        match *self {
+            Self::Queued => {
+                *self = Self::CancelledBeforeSpawn;
+                (KillOutcome::CancelledBeforeSpawn, None)
+            }
+            Self::Spawning => {
+                *self = Self::StopOnStart;
+                (KillOutcome::StopOnStart, None)
+            }
+            Self::Running { pid } => {
+                *self = Self::Terminating { pid };
+                send_process_group_signal(pid, SignalKind::Term);
+                (KillOutcome::SentSigterm, Some(pid))
+            }
+            _ => (KillOutcome::AlreadyTerminating, None),
+        }
     }
 }
 
@@ -64,9 +72,8 @@ impl JobPhase {
 pub enum KillOutcome {
     /// Transitioned `Running -> Terminating`, sent `SIGTERM`, and scheduled `SIGKILL` escalation.
     SentSigterm,
-    /// Transitioned `Spawning -> CancelledBeforeSpawn` before the process started.
+    StopOnStart,
     CancelledBeforeSpawn,
-    /// Job was already in `Terminating` or `CancelledBeforeSpawn` (idempotent no-op).
     AlreadyTerminating,
     /// Job is no longer active.
     NotRunning,
@@ -170,7 +177,7 @@ impl BackgroundRunner {
         #[cfg(test)]
         crate::render_contract::record_io();
         if let Ok(mut map) = self.active_jobs.lock() {
-            map.insert(job_id, JobPhase::Spawning);
+            map.insert(job_id, JobPhase::Queued);
         }
 
         let tx = self.tx.clone();
@@ -178,34 +185,6 @@ impl BackgroundRunner {
 
         thread::spawn(move || {
             let start = Instant::now();
-
-            // Check if killed before `Command::spawn()` ran.
-            let cancelled_before_spawn = active_jobs
-                .lock()
-                .ok()
-                .map(|mut map| {
-                    if matches!(
-                        map.get(&job_id),
-                        Some(JobPhase::CancelledBeforeSpawn) | None
-                    ) {
-                        map.remove(&job_id);
-                        true
-                    } else {
-                        false
-                    }
-                })
-                .unwrap_or(false);
-
-            if cancelled_before_spawn {
-                let _ = tx.send(AppEvent::Runner(RunnerEvent::Started { job_id, pid: None }));
-                let _ = tx.send(AppEvent::Runner(RunnerEvent::Finished {
-                    job_id,
-                    exit_code: 143,
-                    duration_ms: 0,
-                    killed: true,
-                }));
-                return;
-            }
 
             let mut cmd = Command::new(&program);
             cmd.args(&args)
@@ -235,6 +214,26 @@ impl BackgroundRunner {
                 });
             }
 
+            let may_start = active_jobs.lock().is_ok_and(|mut map| {
+                if let Some(phase @ JobPhase::Queued) = map.get_mut(&job_id) {
+                    *phase = JobPhase::Spawning;
+                    true
+                } else {
+                    map.remove(&job_id);
+                    false
+                }
+            });
+            if !may_start {
+                let _ = tx.send(AppEvent::Runner(RunnerEvent::Started { job_id, pid: None }));
+                let _ = tx.send(AppEvent::Runner(RunnerEvent::Finished {
+                    job_id,
+                    exit_code: 143,
+                    duration_ms: 0,
+                    killed: true,
+                }));
+                return;
+            }
+
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(err) => {
@@ -259,15 +258,13 @@ impl BackgroundRunner {
             };
 
             let pid = child.id();
-            // Atomic transition under mutex: either Spawning -> Running{pid}, or
-            // CancelledBeforeSpawn -> Terminating{pid} if kill raced with Command::spawn().
             let raced_kill = if let Ok(mut map) = active_jobs.lock() {
                 match map.get_mut(&job_id) {
                     Some(phase @ JobPhase::Spawning) => {
                         *phase = JobPhase::Running { pid };
                         false
                     }
-                    Some(phase @ JobPhase::CancelledBeforeSpawn) => {
+                    Some(phase @ JobPhase::StopOnStart) => {
                         *phase = JobPhase::Terminating { pid };
                         true
                     }
@@ -289,7 +286,7 @@ impl BackgroundRunner {
             }
 
             let finished = AtomicBool::new(false);
-            let (exit_code, final_phase) = thread::scope(|scope| {
+            let (exit_code, was_killed) = thread::scope(|scope| {
                 if let Some(out) = child.stdout.take() {
                     scope.spawn(|| {
                         stream_pipe(
@@ -341,15 +338,15 @@ impl BackgroundRunner {
                 } else {
                     None
                 };
-                let code = child.wait().map(exit_status_code).unwrap_or(1);
+                let status = child.wait();
                 finished.store(true, Ordering::Release);
-                (
-                    code,
-                    phase.or_else(|| remove_active_job(&active_jobs, job_id, None)),
-                )
+                let phase = phase.or_else(|| remove_active_job(&active_jobs, job_id, None));
+                let killed = matches!(
+                    phase,
+                    Some(JobPhase::Terminating { .. } | JobPhase::Escalated)
+                ) && status.as_ref().is_ok_and(|s| s.code().is_none());
+                (status.map(exit_status_code).unwrap_or(1), killed)
             });
-
-            let was_killed = final_phase.is_some_and(JobPhase::was_killed);
 
             let _ = tx.send(AppEvent::Runner(RunnerEvent::Finished {
                 job_id,
@@ -367,26 +364,9 @@ impl BackgroundRunner {
             let Ok(mut map) = self.active_jobs.lock() else {
                 return KillOutcome::NotRunning;
             };
-            match map.get_mut(&job_id) {
-                Some(phase @ JobPhase::Running { .. }) => {
-                    let JobPhase::Running { pid } = *phase else {
-                        unreachable!()
-                    };
-                    *phase = JobPhase::Terminating { pid };
-                    send_process_group_signal(pid, SignalKind::Term);
-                    (KillOutcome::SentSigterm, Some(pid))
-                }
-                Some(phase @ JobPhase::Spawning) => {
-                    *phase = JobPhase::CancelledBeforeSpawn;
-                    (KillOutcome::CancelledBeforeSpawn, None)
-                }
-                Some(
-                    JobPhase::Terminating { .. }
-                    | JobPhase::Escalated
-                    | JobPhase::CancelledBeforeSpawn,
-                ) => (KillOutcome::AlreadyTerminating, None),
-                None => (KillOutcome::NotRunning, None),
-            }
+            map.get_mut(&job_id)
+                .map(JobPhase::request_stop)
+                .unwrap_or((KillOutcome::NotRunning, None))
         };
 
         if let (KillOutcome::SentSigterm, Some(pid)) = transition {
@@ -403,7 +383,7 @@ impl BackgroundRunner {
     pub fn kill_job(&self, job_id: JobId) -> bool {
         matches!(
             self.kill_job_checked(job_id),
-            KillOutcome::SentSigterm | KillOutcome::CancelledBeforeSpawn
+            KillOutcome::SentSigterm | KillOutcome::CancelledBeforeSpawn | KillOutcome::StopOnStart
         )
     }
 
@@ -415,16 +395,7 @@ impl BackgroundRunner {
                 return;
             };
             for phase in map.values_mut() {
-                match *phase {
-                    JobPhase::Running { pid } => {
-                        *phase = JobPhase::Terminating { pid };
-                        send_process_group_signal(pid, SignalKind::Term);
-                    }
-                    JobPhase::Spawning => *phase = JobPhase::CancelledBeforeSpawn,
-                    JobPhase::Terminating { .. }
-                    | JobPhase::Escalated
-                    | JobPhase::CancelledBeforeSpawn => {}
-                }
+                phase.request_stop();
             }
         }
 
@@ -672,6 +643,56 @@ mod tests {
 
     use super::*;
     use crate::events::{JobRecord, JobStatus};
+
+    #[test]
+    fn review_only_queued_jobs_can_be_cancelled_before_spawn() {
+        let (tx, _rx) = mpsc::channel();
+        let runner = BackgroundRunner::new(tx);
+        let id = runner.allocate_job_id();
+        for (phase, outcome) in [
+            (JobPhase::Queued, KillOutcome::CancelledBeforeSpawn),
+            (JobPhase::Spawning, KillOutcome::StopOnStart),
+        ] {
+            runner.active_jobs.lock().unwrap().insert(id, phase);
+            assert_eq!(runner.kill_job_checked(id), outcome);
+            assert_eq!(runner.kill_job_checked(id), KillOutcome::AlreadyTerminating);
+        }
+        runner.active_jobs.lock().unwrap().remove(&id);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_normal_exit_status_after_stop_request_is_preserved() {
+        let (tx, rx) = mpsc::channel();
+        let runner = BackgroundRunner::new(tx);
+        let id = runner.spawn_command(
+            std::env::temp_dir(),
+            "sh".into(),
+            vec![
+                "-c".into(),
+                "trap 'exit 7' TERM; echo ready; while :; do :; done".into(),
+            ],
+            vec![],
+        );
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            match rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap()
+            {
+                AppEvent::Runner(RunnerEvent::Output { line, .. }) if line.text == "ready" => {
+                    assert_eq!(runner.kill_job_checked(id), KillOutcome::SentSigterm)
+                }
+                AppEvent::Runner(RunnerEvent::Finished {
+                    exit_code, killed, ..
+                }) => {
+                    assert_eq!((exit_code, killed), (7, false));
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
 
     fn collect_until_finished(
         rx: &mpsc::Receiver<AppEvent>,

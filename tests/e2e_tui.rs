@@ -2193,7 +2193,7 @@ fn review_failed_subqueries_and_explicit_audit() {
                 "trust --show"
             };
             assert!(log.command.ends_with(suffix), "{log:?}");
-            assert!(matches!(log.status, JobStatus::Failed { .. }));
+            assert!(matches!(log.status, JobStatus::Failed { code: 7, .. }));
             failures += 1;
         }
         app.handle_event(ev);
@@ -2359,7 +2359,10 @@ fn review_template_discovery_and_selection_by_name() {
         matches!(&app.state.overlay,Overlay::Confirm{command_preview,..} if command_preview.ends_with("run --force new -- rust-cli demo"))
     );
     app.handle_event(update(vec![other.clone()]));
-    assert!(matches!(app.state.overlay, Overlay::None));
+    app.handle_event(key(KeyCode::Enter));
+    assert!(matches!(app.state.overlay, Overlay::Invalidated(_)));
+    assert!(app.state.jobs.is_empty() && app.state.pending_foreground().is_none());
+    app.handle_event(key(KeyCode::Esc));
     send_str(&mut app, "4gk");
     app.handle_event(update(vec![rust.clone(), other]));
     app.handle_event(key(KeyCode::Enter));
@@ -2372,7 +2375,10 @@ fn review_template_discovery_and_selection_by_name() {
     ));
     app.handle_event(key(KeyCode::Esc));
     app.handle_event(update(vec![rust]));
-    assert!(matches!(app.state.overlay, Overlay::None));
+    app.handle_event(key(KeyCode::Enter));
+    assert!(matches!(app.state.overlay, Overlay::Invalidated(_)));
+    assert!(app.state.jobs.is_empty() && app.state.pending_foreground().is_none());
+    app.handle_event(key(KeyCode::Esc));
     app.handle_event(update(vec![]));
     send_str(&mut app, "1T");
     assert!(
@@ -2536,13 +2542,37 @@ fn review_refresh_blocks_stale_actions_and_removes_missing_form() {
     apply(&mut app, Action::TaskRunWithArgs);
     reducer::trigger_hot_reload(&mut app.state, &app.loader, false);
     assert!(matches!(app.state.overlay, Overlay::TaskArgsForm { .. }));
-    app.handle_event(AppEvent::MiseData(MiseDataEvent {
-        generation: app.state.generation,
-        domain: Domain::Tasks,
-        payload: MisePayload::Tasks(vec![]),
-        log_entry: None,
-    }));
-    assert!(matches!(app.state.overlay, Overlay::None));
+    let replace = |generation, name: &str| {
+        AppEvent::MiseData(MiseDataEvent {
+            generation,
+            domain: Domain::Tasks,
+            log_entry: None,
+            payload: MisePayload::Tasks(vec![MiseTask {
+                name: name.into(),
+                interactive: true,
+                ..Default::default()
+            }]),
+        })
+    };
+    let (tx, rx) = mpsc::channel();
+    for (event, name) in [
+        (KeyCode::Enter, "build"),
+        (KeyCode::Char('T'), "deploy"),
+        (KeyCode::Enter, "build"),
+    ] {
+        tx.send(key(event)).unwrap();
+        app.handle_batch(replace(app.state.generation, name), &rx);
+        assert!(matches!(app.state.overlay, Overlay::Invalidated(_)));
+        assert!(render_frame(&mut app, 120, 32).contains("Esc: dismiss"));
+        assert!(app.state.jobs.is_empty() && app.state.pending_foreground().is_none());
+        app.handle_event(key(KeyCode::Esc));
+        app.state.list_states.tasks.select(Some(1));
+        app.handle_event(key(KeyCode::Char('x')));
+        assert!(matches!(app.state.overlay, Overlay::ContextMenu { .. }));
+    }
+    app.handle_event(replace(app.state.generation, "build"));
+    assert!(matches!(app.state.overlay, Overlay::ContextMenu { .. }));
+    app.handle_event(key(KeyCode::Esc));
     seed_full_workspace(&mut app);
     app.state.list_states.tools.select(Some(0));
     apply(&mut app, Action::ToolRemoveSelected);
@@ -2550,7 +2580,10 @@ fn review_refresh_blocks_stale_actions_and_removes_missing_form() {
         panic!("expected tool confirmation")
     };
     reducer::trigger_hot_reload(&mut app.state, &app.loader, false);
-    assert!(matches!(app.state.overlay, Overlay::None));
+    app.handle_event(key(KeyCode::Enter));
+    assert!(matches!(app.state.overlay, Overlay::Invalidated(_)));
+    assert!(app.state.jobs.is_empty() && app.state.pending_foreground().is_none());
+    app.handle_event(key(KeyCode::Esc));
     reducer::execute_confirmed(&mut app.state, action, &app.runner);
     assert!(app.state.jobs.is_empty());
     seed_full_workspace(&mut app);
@@ -2563,7 +2596,10 @@ fn review_refresh_blocks_stale_actions_and_removes_missing_form() {
         payload: MisePayload::Tools(Default::default()),
         log_entry: None,
     }));
-    assert!(matches!(app.state.overlay, Overlay::None));
+    app.handle_event(key(KeyCode::Enter));
+    assert!(matches!(app.state.overlay, Overlay::Invalidated(_)));
+    assert!(app.state.jobs.is_empty() && app.state.pending_foreground().is_none());
+    app.handle_event(key(KeyCode::Esc));
 }
 
 #[test]
@@ -2716,4 +2752,201 @@ fn review_task_secret_history_and_command_displays() {
             .iter()
             .all(|entry| !entry.command.contains("fixture-value"))
     );
+}
+
+#[test]
+fn review_task_privacy_when_metadata_is_pending_or_invalidated() {
+    use lazymise::app::reducer;
+    if run_isolated() {
+        return;
+    }
+    let (mut app, _rx) = make_offline_app(Panel::Tasks);
+    seed_full_workspace(&mut app);
+    app.state.tasks = vec![MiseTask {
+        name: "ship".into(),
+        ..Default::default()
+    }];
+    app.state.rebuild_task_rows();
+    app.state.list_states.tasks.select(Some(1));
+    app.state.task_subview = TaskSubView::History;
+    app.state.task_history_cache.insert(
+        "ship".into(),
+        vec![TaskHistoryEntry {
+            args: vec!["private-fixture".into()],
+            ..Default::default()
+        }],
+    );
+    reducer::ensure_active_data_loaded(&mut app.state, &app.loader);
+    assert!(app.state.is_domain_loading(Domain::TaskInfo));
+    let frame = render_frame(&mut app, 140, 40);
+    assert!(frame.contains("••••") && !frame.contains("private-fixture"));
+    app.handle_event(key(KeyCode::Char('A')));
+    app.handle_event(key(KeyCode::Up));
+    assert!(!render_frame(&mut app, 140, 40).contains("private-fixture"));
+    let lazymise::app::state::DomainLoadState::Loading {
+        request_id: Some(id),
+        ..
+    } = *app
+        .state
+        .domain_states
+        .get_target(Domain::TaskInfo, Some("ship"))
+    else {
+        panic!("expected task definition request")
+    };
+    app.handle_event(AppEvent::MiseData(MiseDataEvent {
+        generation: app.state.generation,
+        domain: Domain::TaskInfo,
+        payload: MisePayload::TaskInfo {
+            task_name: "ship".into(),
+            task: Box::new(
+                serde_json::from_value(
+                    json!({"name":"ship","usage_spec":{"cmd":{"args":[{"name":"token"}]}}}),
+                )
+                .unwrap(),
+            ),
+        },
+        log_entry: Some(CommandLogEntry {
+            id,
+            source: CommandSource::Internal,
+            timestamp: std::time::SystemTime::now(),
+            job_id: None,
+            status: JobStatus::Success { duration_ms: 1 },
+            summary: None,
+            command: "mise tasks info ship".into(),
+        }),
+    }));
+    app.handle_event(key(KeyCode::Enter));
+    assert!(matches!(app.state.overlay, Overlay::Invalidated(_)));
+    assert!(app.state.jobs.is_empty() && app.state.pending_foreground().is_none());
+    app.handle_event(key(KeyCode::Esc));
+    app.state.task_subview = TaskSubView::Output;
+    app.state.task_info_cache.clear();
+    app.state.tasks=vec![serde_json::from_value(json!({"name":"ship","usage_spec":{"cmd":{"flags":[{"name":"custom-value","long":"custom-value","arg":{"name":"value"}}]}}})).unwrap()];
+    app.state.rebuild_task_rows();
+    app.state.env_vm.redacted_keys.insert("CUSTOM_VALUE".into());
+    app.handle_event(key(KeyCode::Char('A')));
+    send_str(&mut app, "private-fixture");
+    let frame = render_frame(&mut app, 140, 40);
+    assert!(frame.contains("••••") && !frame.contains("private-fixture"));
+    reducer::trigger_hot_reload(&mut app.state, &app.loader, false);
+    assert!(!render_frame(&mut app, 140, 40).contains("private-fixture"));
+    app.record_foreground_result(
+        &ForegroundRequest::RunTask {
+            name: "ship".into(),
+            args: vec!["--custom-value".into(), "private-fixture".into()],
+            force: false,
+        },
+        0,
+        1,
+        false,
+    );
+    assert!(
+        !app.state.filtered_command_log()[0]
+            .command
+            .contains("private-fixture")
+    );
+}
+
+#[test]
+fn review_daemon_replay_and_bulk_upgrade_require_current_queries() {
+    use lazymise::{action::Action, app::reducer};
+    if run_isolated() {
+        return;
+    }
+    let (mut app, _rx) = make_offline_app(Panel::Jobs);
+    seed_full_workspace(&mut app);
+    let apply = |app: &mut App, action| {
+        reducer::apply_action(&mut app.state, action, &app.loader, &app.runner)
+    };
+    for op in ["restart", "start", "stop"] {
+        app.record_foreground_result(
+            &ForegroundRequest::RunMiseCommand {
+                args: vec!["daemons".into(), op.into(), "postgres".into()],
+                label: format!("daemon:{op}:postgres"),
+                wait_for_enter: false,
+                reload_after: true,
+            },
+            0,
+            1,
+            false,
+        );
+        app.state.list_states.jobs.select(Some(0));
+        reducer::trigger_hot_reload(&mut app.state, &app.loader, false);
+        app.handle_event(key(KeyCode::Char('r')));
+        assert!(app.state.is_domain_loading(Domain::Daemons));
+        assert!(matches!(app.state.overlay, Overlay::None));
+        seed_full_workspace(&mut app);
+        app.handle_event(key(KeyCode::Char('r')));
+        assert!(
+            matches!(&app.state.overlay, Overlay::Confirm { command_preview, .. } if command_preview == &format!("mise daemons {op} postgres"))
+        );
+        app.handle_event(key(KeyCode::Esc));
+    }
+    for (domain, action) in [
+        (Domain::Audit, Action::ToolUpgradeVulnerable),
+        (Domain::Outdated, Action::ToolUpgradeAll),
+    ] {
+        apply(&mut app, action.clone());
+        let Overlay::Confirm {
+            detail,
+            action: pending,
+            ..
+        } = app.state.overlay.clone()
+        else {
+            panic!("expected bulk confirmation")
+        };
+        assert!(detail.starts_with("1 "));
+        app.handle_event(key(KeyCode::Esc));
+        let generation = app.state.generation;
+        app.state.domain_states.invalidate(domain, None);
+        apply(&mut app, action.clone());
+        assert_eq!(
+            app.state.is_domain_loading(domain),
+            domain == Domain::Outdated
+        );
+        assert!(matches!(app.state.overlay, Overlay::None));
+        app.state.domain_states.mark_loading(domain, generation);
+        apply(&mut app, action.clone());
+        assert!(matches!(app.state.overlay, Overlay::None));
+        app.state
+            .domain_states
+            .finish(domain, None, generation, Some("fixture failure".into()));
+        apply(&mut app, action);
+        assert!(
+            app.state
+                .active_toast()
+                .unwrap()
+                .message
+                .contains("fixture failure")
+        );
+        assert!(matches!(app.state.overlay, Overlay::None));
+        reducer::execute_confirmed(&mut app.state, pending, &app.runner);
+        assert_eq!(app.state.jobs.len(), 3);
+    }
+}
+
+#[test]
+fn review_generate_hints_follow_the_selected_target() {
+    if run_isolated() {
+        return;
+    }
+    let (mut app, _rx) = make_offline_app(Panel::Config);
+    let mut items = app.state.build_generate_items();
+    for item in &mut items {
+        item.label = "label mentioning config".into();
+    }
+    app.state.overlay = Overlay::GenerateMenu { items, selected: 0 };
+    for hint in [
+        "mise.toml",
+        ".devcontainer/devcontainer.json",
+        ".github/workflows/",
+        ".git/hooks/pre-commit",
+        "Markdown task docs",
+        "bin/ executable task stubs",
+        "lazy tool stub script",
+    ] {
+        let frame = render_frame(&mut app, 140, 40);
+        assert!(frame.contains(&format!("Outputs: {hint}")), "{frame}");
+        app.handle_event(key(KeyCode::Down));
+    }
 }

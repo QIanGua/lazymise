@@ -1194,6 +1194,7 @@ mod tests {
     fn review_task_history_targets_recall_and_exit() {
         use crate::mise::schema::TaskHistoryEntry;
         let (mut app, _rx) = test_app();
+        app.state.domain_states.finish(Domain::Env, None, 1, None);
         app.state.tasks = ["first", "second"]
             .map(|name| MiseTask {
                 name: name.into(),
@@ -1207,6 +1208,15 @@ mod tests {
             reducer::request_target(&mut app.state, &app.loader, Domain::TaskHistory, name);
         }
         let old = supersede(&mut app, Domain::TaskHistory, "second");
+        app.state.show_internal_commands = true;
+        app.state.command_log.record(
+            CommandSource::User,
+            "mise run second",
+            Some(JobId(99)),
+            JobStatus::Running,
+            None,
+        );
+        app.state.list_states.jobs.select(Some(0));
         app.handle_event(AppEvent::MiseData(MiseDataEvent {
             generation: 1,
             domain: Domain::TaskHistory,
@@ -1261,6 +1271,11 @@ mod tests {
             },
             log_entry: Some(old),
         }));
+        assert_eq!(app.state.command_log.len(), 3);
+        assert_eq!(
+            app.state.selected_command_log_entry().unwrap().job_id,
+            Some(JobId(99))
+        );
         assert!(matches!(
             app.state
                 .domain_states
@@ -1294,6 +1309,7 @@ mod tests {
         use crate::mise::schema::{TaskHistoryEntry, TaskUsageSpec, UsageArg, UsageCmd};
         for history_first in [false, true] {
             let (mut app, _rx) = test_app();
+            app.state.domain_states.finish(Domain::Env, None, 1, None);
             let mut task = MiseTask {
                 name: "ship".into(),
                 interactive: true,
@@ -1344,6 +1360,7 @@ mod tests {
                 app.handle_event(info);
             }
             app.handle_event(key(KeyCode::Char('2')));
+            reducer::invalidate_history(&mut app.state, &app.loader, "ship");
             let (tx, rx) = mpsc::channel();
             tx.send(key(KeyCode::Char('E'))).unwrap();
             app.handle_batch(key(KeyCode::Enter), &rx);
@@ -1360,6 +1377,7 @@ mod tests {
     fn review_new_routes_through_templates_after_definition_arrives() {
         for recalled in [false, true] {
             let (mut app, _rx) = test_app();
+            app.state.domain_states.finish(Domain::Env, None, 1, None);
             let task = MiseTask {
                 name: "new".into(),
                 global: true,

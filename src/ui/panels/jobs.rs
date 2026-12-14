@@ -237,7 +237,6 @@ fn build_job_detail_lines(state: &AppState, width: usize) -> Vec<Line<'static>> 
 
     let resolved_job = selected_entry
         .and_then(|e| e.job_id)
-        .or(state.selected_job_id)
         .and_then(|id| state.jobs.get(&id));
 
     if let Some(job) = resolved_job {

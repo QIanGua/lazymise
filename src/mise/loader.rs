@@ -6,7 +6,7 @@ use std::thread;
 use std::time::Instant;
 
 use crate::action::{Domain, ProfileSpec};
-use crate::events::{AppEvent, CommandLogEntry, CommandSource, MiseDataEvent, MisePayload};
+use crate::events::{AppEvent, CommandSource, MiseDataEvent, MisePayload};
 use crate::mise::{MiseClient, MiseExecOutput};
 use crate::model::template::discover_templates;
 
@@ -719,17 +719,8 @@ impl MiseLoader {
                 } else {
                     Some(format!("{} daemons", daemons.len()))
                 };
-                let log = CommandLogEntry {
-                    id: self.log_id(),
-                    timestamp: std::time::SystemTime::now(),
-                    source: CommandSource::Internal,
-                    command: out.command_display,
-                    job_id: None,
-                    status: crate::events::JobStatus::Success {
-                        duration_ms: out.duration_ms,
-                    },
-                    summary,
-                };
+                let log =
+                    out.to_log_entry_with_summary(self.log_id(), CommandSource::Internal, summary);
                 self.emit_if_current(MiseDataEvent {
                     generation,
                     domain: Domain::Daemons,
@@ -784,7 +775,7 @@ impl MiseLoader {
             CommandSource::Internal,
             command_display,
             start.elapsed().as_millis(),
-            message.clone(),
+            &err,
         );
         self.emit_if_current(MiseDataEvent {
             generation,

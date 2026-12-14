@@ -6,7 +6,7 @@ use crate::action::{
     Action, ConfigSubView, Domain, EnvSubView, FocusArea, LogPanelMode, Panel, TaskSubView,
     ToastLevel, ToolSubView,
 };
-use crate::app::keymap::context_menu_items;
+use crate::app::keymap::{KeyContext, context_menu_items};
 use crate::app::state::{
     AppState, ArgField, ArgFieldKind, ArgsFocus, ConfirmAction, EnvFormFocus, EnvFormMode,
     FORCE_QUIT_WINDOW, ForegroundRequest, Overlay, QuitGuard, RegistryStep, SECRET_REVEAL_TTL,
@@ -34,6 +34,102 @@ fn command_domain(args: &[String]) -> Option<Domain> {
     }
 }
 
+fn command_ready(state: &mut AppState, args: &[String], loader: Option<&MiseLoader>) -> bool {
+    let query = match args {
+        [cmd] if cmd == "upgrade" => Some(Domain::Outdated),
+        [cmd, flag] if cmd == "upgrade" && flag == "--vulnerable" => Some(Domain::Audit),
+        [cmd, ..] if cmd == "daemons" => Some(Domain::Daemons),
+        _ => None,
+    };
+    if let Some(domain) = query
+        && !state.domain_ready(domain)
+    {
+        let error = state.domain_error(domain).map(str::to_owned);
+        if domain != Domain::Audit
+            && let Some(loader) = loader
+            && state.domain_states.needs_fetch(domain, state.generation)
+        {
+            request_query(state, loader, domain);
+        }
+        let message = if let Some(error) = error {
+            format!("{domain} failed: {error}")
+        } else if state.is_domain_loading(domain) {
+            format!("Loading {domain}. Try again when ready.")
+        } else if domain == Domain::Audit {
+            "Audit not run. Press A in Tools first.".into()
+        } else {
+            format!("{domain} unavailable. Refresh first.")
+        };
+        state.push_toast(ToastLevel::Warning, message);
+        return false;
+    }
+    if query == Some(Domain::Daemons)
+        && !state
+            .config_vm
+            .daemons
+            .iter()
+            .any(|d| Some(&d.name) == args.get(2))
+    {
+        state.push_toast(ToastLevel::Warning, "Daemon no longer available");
+        return false;
+    }
+    if command_domain(args).is_some_and(|domain| !state.domain_ready(domain)) {
+        state.push_toast(
+            ToastLevel::Warning,
+            "Target unavailable. Review the action after loading.",
+        );
+        return false;
+    }
+    true
+}
+
+#[derive(PartialEq)]
+enum MenuTarget {
+    Task(String, String, Option<String>, Option<JobId>),
+    Tool(String, crate::mise::schema::MiseToolEntry),
+    Env(String, Option<String>, Option<String>),
+    Config(Option<(String, Option<bool>)>, Option<(String, String)>),
+    Log(CommandSource, u64),
+}
+
+fn menu_target(state: &AppState) -> Option<MenuTarget> {
+    if !matches!(state.overlay, Overlay::ContextMenu { .. }) {
+        return None;
+    }
+    match KeyContext::from_state(state).effective_panel() {
+        Panel::Tasks => state
+            .selected_task()
+            .and_then(|t| state.current_task(&t.name))
+            .map(|t| {
+                MenuTarget::Task(
+                    t.name.clone(),
+                    t.source.clone(),
+                    t.file.clone(),
+                    state.selected_task_job().map(|j| j.id),
+                )
+            }),
+        Panel::Tools => state
+            .selected_tool()
+            .map(|t| MenuTarget::Tool(t.name.clone(), t.entry.clone())),
+        Panel::Env => state
+            .selected_env()
+            .map(|e| MenuTarget::Env(e.key.clone(), e.source.clone(), e.tool.clone())),
+        Panel::Config => Some(MenuTarget::Config(
+            state
+                .selected_config()
+                .map(|c| (c.entry.path.clone(), c.trusted)),
+            state
+                .config_vm
+                .daemons
+                .get(state.selected_daemon_idx)
+                .map(|d| (d.name.clone(), d.status.clone())),
+        )),
+        Panel::Jobs => state
+            .selected_command_log_entry()
+            .map(|e| MenuTarget::Log(e.source, e.id)),
+    }
+}
+
 fn invalidate_confirmation(state: &mut AppState, changed: Option<Domain>) {
     if changed.is_none_or(|d| d == Domain::Env) {
         state.invalidate_env_confirmation();
@@ -51,17 +147,15 @@ fn invalidate_confirmation(state: &mut AppState, changed: Option<Domain>) {
             _ => false,
         };
         if affected {
-            state.overlay = Overlay::None;
-            state.push_toast(
-                ToastLevel::Warning,
-                "Target refreshed. Review the action again.",
-            );
+            state.overlay = Overlay::Invalidated("Target refreshed. Review the action again.");
         }
     }
 }
 
 /// Trigger Tier-1 hot-path parallel reload (and optional Tier-2 background warmup).
 pub fn trigger_hot_reload(state: &mut AppState, loader: &MiseLoader, warmup_tier2: bool) {
+    let menu = menu_target(state);
+    state.protect_task_draft();
     let generation = loader.next_generation();
     state.generation = generation;
     invalidate_confirmation(state, None);
@@ -126,17 +220,18 @@ pub fn trigger_hot_reload(state: &mut AppState, loader: &MiseLoader, warmup_tier
             task_name,
             recent_args,
             focus,
-            fields,
-            extra_args,
             ..
         } => {
-            focus.leave_history(fields, extra_args);
+            focus.detach_history();
             let name = task_name.clone();
             recent_args.clear();
             request_target(state, loader, Domain::TaskHistory, &name);
             request_target(state, loader, Domain::TaskInfo, &name);
         }
         _ => {}
+    }
+    if menu != menu_target(state) {
+        state.overlay = Overlay::Invalidated("Selection changed. Reopen the actions menu.");
     }
     state.dirty = true;
 }
@@ -216,6 +311,11 @@ pub fn ensure_active_data_loaded(state: &mut AppState, loader: &MiseLoader) {
                         }
                     }
                     TaskSubView::History => {
+                        if task.usage_spec.is_none()
+                            && !state.task_info_cache.contains_key(&task.name)
+                        {
+                            request_target(state, loader, Domain::TaskInfo, &task.name);
+                        }
                         if !state.task_history_cache.contains_key(&task.name) {
                             request_target(state, loader, Domain::TaskHistory, &task.name);
                         }
@@ -714,6 +814,9 @@ pub fn apply_action(
         }
         Action::ToolUpgradeAll => {
             let args = vec!["upgrade".into()];
+            if !command_ready(state, &args, Some(loader)) {
+                return;
+            }
             let preview = state.format_mise_command(&args);
             state.overlay = Overlay::Confirm {
                 title: "Upgrade all outdated tools".into(),
@@ -732,6 +835,9 @@ pub fn apply_action(
         }
         Action::ToolUpgradeVulnerable => {
             let args = vec!["upgrade".into(), "--vulnerable".into()];
+            if !command_ready(state, &args, Some(loader)) {
+                return;
+            }
             let preview = state.format_mise_command(&args);
             state.overlay = Overlay::Confirm {
                 title: "Upgrade vulnerable tools".into(),
@@ -1173,26 +1279,16 @@ pub fn apply_action(
             }
         }
         Action::JobKillSelected => {
-            let task_running_id =
-                if state.active_panel == Panel::Tasks && state.focus != FocusArea::Log {
-                    state
-                        .selected_task_job()
-                        .filter(|j| j.status.is_running())
-                        .map(|j| j.id)
-                } else {
-                    None
-                };
-            let target_id = task_running_id
-                .or_else(|| state.selected_command_log_entry().and_then(|e| e.job_id))
-                .or(state.selected_job_id)
-                .or_else(|| {
-                    state
-                        .jobs
-                        .values()
-                        .rev()
-                        .find(|j| j.status.is_running())
-                        .map(|j| j.id)
-                });
+            let target_id = match KeyContext::from_state(state).effective_panel() {
+                Panel::Tasks => state
+                    .selected_task_job()
+                    .filter(|job| job.status.is_running())
+                    .map(|job| job.id),
+                Panel::Jobs => state
+                    .selected_command_log_entry()
+                    .and_then(|entry| entry.job_id),
+                _ => None,
+            };
             if let Some(id) = target_id {
                 match runner.kill_job_checked(id) {
                     KillOutcome::SentSigterm => {
@@ -1200,6 +1296,13 @@ pub fn apply_action(
                         state.push_toast(
                             ToastLevel::Warning,
                             format!("Sent SIGTERM to job #{}...", id.0),
+                        );
+                    }
+                    KillOutcome::StopOnStart => {
+                        state.update_job_status(id, JobStatus::Terminating);
+                        state.push_toast(
+                            ToastLevel::Warning,
+                            format!("Job #{} is starting. Stop requested.", id.0),
                         );
                     }
                     KillOutcome::CancelledBeforeSpawn => {
@@ -1259,6 +1362,10 @@ pub fn apply_action(
                 rerun_task(state, loader, runner, name);
                 return;
             }
+            let label = record.label.clone();
+            if !command_ready(state, &args, Some(loader)) {
+                return;
+            }
             let action = if args[0] == "set" {
                 let Some((target, key, value)) = (match args.as_slice() {
                     [_, file, target, assignment] if file == "--file" => {
@@ -1289,14 +1396,14 @@ pub fn apply_action(
                     args,
                     foreground: false,
                     reload_after: true,
-                    label: record.label.clone(),
+                    label: label.clone(),
                 }
             };
             state.overlay = Overlay::Confirm {
                 title: "Re-run command".into(),
                 detail: format!(
                     "Repeat {} from {} with the scope shown below.",
-                    record.label,
+                    label,
                     state.workdir.display()
                 ),
                 command_preview: entry.command,
@@ -1310,14 +1417,12 @@ pub fn apply_action(
             }
         }
         Action::JobClearFinished => {
-            state.command_log.clear_completed();
+            state.update_log(|state| state.command_log.clear_completed());
             state.jobs.retain(|_, j| j.status.is_running());
-            state.clamp_panel_selection(Panel::Jobs);
             state.push_toast(ToastLevel::Info, "Cleared completed jobs & log entries");
         }
         Action::ToggleInternalCommands => {
-            state.show_internal_commands = !state.show_internal_commands;
-            state.clamp_panel_selection(Panel::Jobs);
+            state.update_log(|state| state.show_internal_commands = !state.show_internal_commands);
             state.push_toast(
                 ToastLevel::Info,
                 if state.show_internal_commands {
@@ -1377,11 +1482,7 @@ pub fn execute_confirmed(state: &mut AppState, action: ConfirmAction, runner: &B
             reload_after,
             label,
         } => {
-            if command_domain(&args).is_some_and(|domain| !state.domain_ready(domain)) {
-                state.push_toast(
-                    ToastLevel::Warning,
-                    "Target unavailable. Review the action after loading.",
-                );
+            if !command_ready(state, &args, None) {
                 return;
             }
             if foreground {
@@ -1489,14 +1590,15 @@ pub fn launch_task_execution(
     state.jobs.insert(job_id, record);
     state.latest_task_job.insert(task_name.clone(), job_id);
     state.selected_job_id = Some(job_id);
-    state.command_log.record(
-        CommandSource::User,
-        cmd_display,
-        Some(job_id),
-        JobStatus::Running,
-        Some(format!("job #{}", job_id.0)),
-    );
-    state.clamp_panel_selection(Panel::Jobs);
+    state.update_log(|state| {
+        state.command_log.record(
+            CommandSource::User,
+            cmd_display,
+            Some(job_id),
+            JobStatus::Running,
+            Some(format!("job #{}", job_id.0)),
+        );
+    });
     state.task_subview = TaskSubView::Output;
     state.detail_scroll.scroll_top();
     state.push_toast(
@@ -1512,11 +1614,6 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent, loader: &MiseLo
         return;
     }
     let log_id = ev.log_entry.as_ref().map(|log| log.id);
-    if let Some(log) = ev.log_entry {
-        state.command_log.push(log);
-        state.clamp_panel_selection(Panel::Jobs);
-    }
-
     let (target, error) = match &ev.payload {
         MisePayload::TaskInfo { task_name, .. }
         | MisePayload::TaskDeps { task_name, .. }
@@ -1531,6 +1628,19 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent, loader: &MiseLo
         && !matches!(state.domain_states.get_target(ev.domain, target), crate::app::state::DomainLoadState::Loading { request_id: Some(active), .. } if Some(*active) == log_id)
     {
         return;
+    }
+    let menu = menu_target(state);
+    if let Some(log) = ev.log_entry {
+        state.update_log(|state| {
+            state.command_log.push(log);
+        });
+    }
+    if (ev.domain == Domain::Env && state.env_ready())
+        || (ev.domain == Domain::Tasks && state.domain_ready(Domain::Tasks))
+        || (ev.domain == Domain::TaskInfo
+            && matches!(&state.overlay, Overlay::TaskArgsForm { task_name, .. } if Some(task_name.as_str()) == target && state.task_info_cache.contains_key(task_name)))
+    {
+        state.protect_task_draft();
     }
     invalidate_confirmation(state, Some(ev.domain));
     state
@@ -1553,8 +1663,7 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent, loader: &MiseLo
                 _ => false,
             };
             if missing {
-                state.overlay = Overlay::None;
-                state.push_toast(ToastLevel::Warning, "Task no longer available");
+                state.overlay = Overlay::Invalidated("Task no longer available");
             }
             if had_none
                 && let Some(pos) = state.task_rows.iter().position(|r| r.as_task().is_some())
@@ -1762,11 +1871,8 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent, loader: &MiseLo
                 _ => true,
             };
             if !available {
-                state.overlay = Overlay::None;
-                state.push_toast(
-                    ToastLevel::Warning,
-                    "Template unavailable. Select a template again.",
-                );
+                state.overlay =
+                    Overlay::Invalidated("Template unavailable. Select a template again.");
             }
         }
         MisePayload::Error { message, target } => {
@@ -1780,7 +1886,7 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent, loader: &MiseLo
                         state.overlay,
                         Overlay::TaskArgsForm { .. } | Overlay::TemplateScaffold { .. }
                     ) {
-                        state.overlay = Overlay::None;
+                        state.overlay = Overlay::Invalidated("Task no longer available");
                     }
                 }
                 Domain::Tools => {
@@ -1811,22 +1917,18 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent, loader: &MiseLo
     if matches!(ev.domain, Domain::TaskInfo | Domain::Tasks | Domain::Env)
         && let Overlay::TaskArgsForm {
             task_name,
-            focus: ArgsFocus::History(index),
-            recent_args,
-            ..
-        } = &state.overlay
-        && recent_args
-            .get(*index)
-            .is_none_or(|entry| !state.can_recall_args(task_name, entry))
-        && let Overlay::TaskArgsForm {
-            focus,
-            fields,
+            focus: ArgsFocus::History(_),
             extra_args,
             ..
-        } = &mut state.overlay
+        } = &state.overlay
+        && state.argument_metadata_ready(task_name)
+        && split_shell_words(&extra_args.value)
+            .is_ok_and(|args| state.sensitive_task_args(task_name, &args))
     {
-        focus.leave_history(fields, extra_args);
-        state.push_toast(ToastLevel::Warning, "Re-enter sensitive arguments");
+        state.overlay = Overlay::Invalidated("Re-enter sensitive arguments");
+    }
+    if menu != menu_target(state) {
+        state.overlay = Overlay::Invalidated("Selection changed. Reopen the actions menu.");
     }
     state.dirty = true;
 }
@@ -1856,13 +1958,11 @@ pub(super) fn invalidate_history(state: &mut AppState, loader: &MiseLoader, name
         task_name,
         recent_args,
         focus,
-        fields,
-        extra_args,
         ..
     } = &mut state.overlay
         && task_name == name
     {
-        focus.leave_history(fields, extra_args);
+        focus.detach_history();
         recent_args.clear();
         visible = true;
     }
@@ -2577,14 +2677,15 @@ fn spawn_user_mise_job(
     };
     state.jobs.insert(job_id, record);
     state.selected_job_id = Some(job_id);
-    state.command_log.record(
-        CommandSource::User,
-        cmd_display,
-        Some(job_id),
-        JobStatus::Running,
-        Some(format!("job #{}", job_id.0)),
-    );
-    state.clamp_panel_selection(Panel::Jobs);
+    state.update_log(|state| {
+        state.command_log.record(
+            CommandSource::User,
+            cmd_display,
+            Some(job_id),
+            JobStatus::Running,
+            Some(format!("job #{}", job_id.0)),
+        );
+    });
     job_id
 }
 

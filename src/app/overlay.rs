@@ -232,6 +232,11 @@ pub fn handle_overlay_key(
     let overlay = std::mem::take(&mut state.overlay);
     match overlay {
         Overlay::None => return false,
+        Overlay::Invalidated(_) => {
+            if key.code != KeyCode::Esc {
+                state.overlay = overlay;
+            }
+        }
         Overlay::JumpHints { prefix } => match key.code {
             KeyCode::Esc | KeyCode::Char(';') => {}
             KeyCode::Backspace if prefix.is_some() => {
@@ -678,8 +683,8 @@ pub fn handle_overlay_key(
                 {
                     let len = recent_args.len();
                     let next = match (focus, key.code) {
-                        (ArgsFocus::History(i), KeyCode::Up) => (i + len - 1) % len,
-                        (ArgsFocus::History(i), _) => (i + 1) % len,
+                        (ArgsFocus::History(Some(i)), KeyCode::Up) => (i + len - 1) % len,
+                        (ArgsFocus::History(Some(i)), _) => (i + 1) % len,
                         (_, KeyCode::Up) => len - 1,
                         _ => 0,
                     };
@@ -688,10 +693,9 @@ pub fn handle_overlay_key(
                         .map(|offset| (next + offset * step) % len)
                         .find(|&i| state.can_recall_args(&task_name, &recent_args[i]))
                     {
-                        focus = ArgsFocus::History(index);
+                        focus = ArgsFocus::History(Some(index));
                         extra_args = TextInput::new(recent_args[index].clone());
                     } else {
-                        focus.leave_history(&fields, &mut extra_args);
                         state.push_toast(ToastLevel::Warning, "Re-enter sensitive arguments");
                     }
                 }
@@ -725,43 +729,39 @@ pub fn handle_overlay_key(
                 KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     force = !force;
                 }
-                KeyCode::Enter => match focus.build_args(
-                    &fields,
-                    &extra_args.value,
-                    state
-                        .domain_states
-                        .get_target(Domain::TaskInfo, Some(&task_name)),
-                ) {
-                    Ok(_) if state.current_task(&task_name).is_none() => {
-                        state.push_toast(
-                            ToastLevel::Warning,
-                            "Task unavailable. Wait for the current task list.",
-                        );
+                KeyCode::Enter => {
+                    match focus.build_args(&fields, &extra_args.value, state, &task_name) {
+                        Ok(_) if state.current_task(&task_name).is_none() => {
+                            state.push_toast(
+                                ToastLevel::Warning,
+                                "Task unavailable. Wait for the current task list.",
+                            );
+                        }
+                        Ok(_)
+                            if state.current_task(&task_name).is_some_and(|t| {
+                                crate::app::reducer::should_open_template_scaffold(state, t)
+                            }) =>
+                        {
+                            open_template_scaffold(state, None, background, force);
+                            keep_open = false;
+                        }
+                        Ok(args) => {
+                            launch_task_execution(
+                                state,
+                                runner,
+                                task_name.clone(),
+                                args,
+                                background,
+                                force,
+                            );
+                            keep_open = false;
+                        }
+                        Err((invalid, message)) => {
+                            focus = invalid;
+                            state.push_toast(ToastLevel::Warning, message);
+                        }
                     }
-                    Ok(_)
-                        if state.current_task(&task_name).is_some_and(|t| {
-                            crate::app::reducer::should_open_template_scaffold(state, t)
-                        }) =>
-                    {
-                        open_template_scaffold(state, None, background, force);
-                        keep_open = false;
-                    }
-                    Ok(args) => {
-                        launch_task_execution(
-                            state,
-                            runner,
-                            task_name.clone(),
-                            args,
-                            background,
-                            force,
-                        );
-                        keep_open = false;
-                    }
-                    Err((invalid, message)) => {
-                        focus = invalid;
-                        state.push_toast(ToastLevel::Warning, message);
-                    }
-                },
+                }
                 _ => match focus {
                     ArgsFocus::Field(idx) if idx < fields.len() => {
                         let field = &mut fields[idx];
@@ -799,7 +799,18 @@ pub fn handle_overlay_key(
                         }
                     }
                     _ => {
-                        handle_text_input(&mut extra_args, key);
+                        if matches!(focus, ArgsFocus::History(_))
+                            && !state.argument_metadata_ready(&task_name)
+                            && !(key.code == KeyCode::Char('u')
+                                && key.modifiers.contains(KeyModifiers::CONTROL))
+                        {
+                            state.push_toast(
+                                ToastLevel::Warning,
+                                "Wait for task and Env data before editing recalled arguments",
+                            );
+                        } else if handle_text_input(&mut extra_args, key) {
+                            focus.detach_history();
+                        }
                         if extra_args.value.trim().is_empty() {
                             focus.leave_history(&fields, &mut extra_args);
                         }
@@ -1227,7 +1238,7 @@ pub fn handle_overlay_key(
             KeyCode::Enter => {
                 if let Some(item) = items.get(selected).cloned() {
                     match item.kind {
-                        GenerateKind::MiseGenerate { args } => {
+                        GenerateKind::MiseGenerate { args, .. } => {
                             let preview = state.format_mise_command(&args);
                             state.overlay = Overlay::Confirm {
                                 title: format!("Run `{}`", item.label),

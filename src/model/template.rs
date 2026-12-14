@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ pub struct WorkspaceTemplate {
 #[derive(Debug, Default)]
 struct TreeNode {
     dirs: BTreeMap<String, TreeNode>,
-    files: Vec<String>,
+    files: BTreeSet<String>,
 }
 
 impl TreeNode {
@@ -34,15 +34,13 @@ impl TreeNode {
         }
         let leaf = parts[parts.len() - 1];
         // Hide placeholder `.gitkeep` files while preserving their parent directory in the tree
-        if leaf != ".gitkeep" && !cur.files.iter().any(|f| f == leaf) {
-            cur.files.push(leaf.to_string());
+        if leaf != ".gitkeep" {
+            cur.files.insert(leaf.to_string());
         }
     }
 
     fn render(&self, prefix: &str, out: &mut Vec<(String, bool)>) {
-        let mut sorted_files = self.files.clone();
-        sorted_files.sort();
-        let total = self.dirs.len() + sorted_files.len();
+        let total = self.dirs.len() + self.files.len();
         let mut idx = 0usize;
 
         for (dir_name, child) in &self.dirs {
@@ -63,7 +61,7 @@ impl TreeNode {
             node.render(&next_prefix, out);
         }
 
-        for file_name in sorted_files {
+        for file_name in &self.files {
             idx += 1;
             let is_last = idx == total;
             let branch = if is_last { "└── " } else { "├── " };
@@ -87,26 +85,24 @@ impl WorkspaceTemplate {
 
     /// Compact one-line summary of top-level directories and files (for menu previews).
     pub fn top_level_summary(&self) -> String {
-        let mut dirs = Vec::new();
-        let mut files = Vec::new();
+        let mut dirs = BTreeSet::new();
+        let mut files = BTreeSet::new();
         for rel in &self.files {
             let mut parts = rel.split(['/', '\\']).filter(|s| !s.is_empty());
             let Some(first) = parts.next() else {
                 continue;
             };
             if parts.next().is_some() {
-                let d = format!("{first}/");
-                if !dirs.contains(&d) {
-                    dirs.push(d);
-                }
-            } else if first != ".gitkeep" && !files.iter().any(|f| f == first) {
-                files.push(first.to_string());
+                dirs.insert(format!("{first}/"));
+            } else if first != ".gitkeep" {
+                files.insert(first);
             }
         }
-        dirs.sort();
-        files.sort();
-        dirs.extend(files);
-        dirs.join("  ")
+        dirs.iter()
+            .map(String::as_str)
+            .chain(files)
+            .collect::<Vec<_>>()
+            .join("  ")
     }
 }
 
@@ -118,6 +114,7 @@ pub struct MiseGenerateTarget {
     pub description: &'static str,
     pub default_args: &'static [&'static str],
     pub command_preview: &'static str,
+    pub output_hint: &'static str,
 }
 
 /// All supported official `mise generate` subcommands.
@@ -128,6 +125,7 @@ pub const OFFICIAL_GENERATE_TARGETS: &[MiseGenerateTarget] = &[
         description: "Generate a starter mise.toml configuration file",
         default_args: &["generate", "config"],
         command_preview: "mise generate config",
+        output_hint: "mise.toml",
     },
     MiseGenerateTarget {
         subcommand: "devcontainer",
@@ -135,6 +133,7 @@ pub const OFFICIAL_GENERATE_TARGETS: &[MiseGenerateTarget] = &[
         description: "Generate .devcontainer/devcontainer.json with mise",
         default_args: &["generate", "devcontainer"],
         command_preview: "mise generate devcontainer",
+        output_hint: ".devcontainer/devcontainer.json",
     },
     MiseGenerateTarget {
         subcommand: "github-action",
@@ -142,6 +141,7 @@ pub const OFFICIAL_GENERATE_TARGETS: &[MiseGenerateTarget] = &[
         description: "Generate a CI workflow using jdx/mise-action",
         default_args: &["generate", "github-action"],
         command_preview: "mise generate github-action",
+        output_hint: ".github/workflows/ (CI workflow)",
     },
     MiseGenerateTarget {
         subcommand: "git-pre-commit",
@@ -149,6 +149,7 @@ pub const OFFICIAL_GENERATE_TARGETS: &[MiseGenerateTarget] = &[
         description: "Generate a git pre-commit hook running mise tasks",
         default_args: &["generate", "git-pre-commit"],
         command_preview: "mise generate git-pre-commit",
+        output_hint: ".git/hooks/pre-commit",
     },
     MiseGenerateTarget {
         subcommand: "task-docs",
@@ -156,6 +157,7 @@ pub const OFFICIAL_GENERATE_TARGETS: &[MiseGenerateTarget] = &[
         description: "Generate Markdown documentation for project tasks",
         default_args: &["generate", "task-docs"],
         command_preview: "mise generate task-docs",
+        output_hint: "Markdown task docs (stdout / README)",
     },
     MiseGenerateTarget {
         subcommand: "task-stubs",
@@ -163,6 +165,7 @@ pub const OFFICIAL_GENERATE_TARGETS: &[MiseGenerateTarget] = &[
         description: "Generate standalone executable stubs for mise tasks",
         default_args: &["generate", "task-stubs"],
         command_preview: "mise generate task-stubs",
+        output_hint: "bin/ executable task stubs",
     },
     MiseGenerateTarget {
         subcommand: "tool-stub",
@@ -170,6 +173,7 @@ pub const OFFICIAL_GENERATE_TARGETS: &[MiseGenerateTarget] = &[
         description: "Generate a lazy tool stub file",
         default_args: &["generate", "tool-stub"],
         command_preview: "mise generate tool-stub",
+        output_hint: "lazy tool stub script",
     },
 ];
 
@@ -182,7 +186,7 @@ pub fn official_generate_targets() -> &'static [MiseGenerateTarget] {
 pub enum ScaffoldKind {
     MiseGenerate {
         command_preview: &'static str,
-        subcommand: String,
+        output_hint: &'static str,
         args: Vec<String>,
     },
     WorkspaceTemplate {
@@ -209,7 +213,7 @@ pub fn build_scaffold_catalog(custom_templates: &[WorkspaceTemplate]) -> Vec<Sca
             description: target.description.to_string(),
             kind: ScaffoldKind::MiseGenerate {
                 command_preview: target.command_preview,
-                subcommand: target.subcommand.to_string(),
+                output_hint: target.output_hint,
                 args: target
                     .default_args
                     .iter()
@@ -399,6 +403,8 @@ mod tests {
                 ".mise/tasks/tidy".into(),
                 "AGENTS.md".into(),
                 "data/raw/.gitkeep".into(),
+                "data/raw/.gitkeep".into(),
+                "mise.toml".into(),
                 "docs/.gitkeep".into(),
                 "mise.toml".into(),
             ],

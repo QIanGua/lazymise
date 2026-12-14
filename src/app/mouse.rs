@@ -19,6 +19,9 @@ pub fn handle_mouse(
     runner: &BackgroundRunner,
 ) {
     // When an overlay is open, clicking outside closes it; wheel scrolls selection where applicable
+    if matches!(state.overlay, Overlay::Invalidated(_)) {
+        return;
+    }
     if !matches!(state.overlay, Overlay::None) {
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left) => {

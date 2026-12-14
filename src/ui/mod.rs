@@ -996,6 +996,7 @@ mod tests {
                     description: "Starter mise.toml".to_string(),
                     command_preview: "mise generate config".to_string(),
                     kind: GenerateKind::MiseGenerate {
+                        output_hint: "mise.toml",
                         args: vec!["generate".to_string(), "config".to_string()],
                     },
                 }],
