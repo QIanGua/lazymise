@@ -211,6 +211,9 @@ fn parse_escape_sequence(bytes: &[u8], start: usize) -> (usize, Option<&[u8]>) {
                 return (len, None);
             }
             let final_byte = bytes[j];
+            if !(0x40..=0x7e).contains(&final_byte) {
+                return (j, None);
+            }
             let next = j + 1;
             if final_byte == b'm' && param_end == j {
                 let params = &bytes[param_start..param_end];
@@ -249,10 +252,16 @@ fn parse_escape_sequence(bytes: &[u8], start: usize) -> (usize, Option<&[u8]>) {
             }
             (len, None)
         }
-        // Charset designation: ESC ( B, ESC ) 0, etc.
-        b'(' | b')' | b'*' | b'+' | b'-' | b'.' | b'/' => ((i + 2).min(len), None),
-        // Other 2-byte ESC sequence
-        _ => (i + 1, None),
+        _ => {
+            let mut j = i;
+            while j < len && (0x20..=0x2f).contains(&bytes[j]) {
+                j += 1;
+            }
+            if j < len && (0x30..=0x7e).contains(&bytes[j]) {
+                j += 1;
+            }
+            (j, None)
+        }
     }
 }
 
@@ -487,6 +496,18 @@ mod tests {
         let line = parse_ansi_line(input, Style::default());
         let joined: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(joined, "mise ok");
+    }
+
+    #[test]
+    fn review_incomplete_escapes_preserve_multibyte_text() {
+        for seq in ["\x1b", "\x1b(", "\x1b[31;", "\x1b[1 "] {
+            let input = format!("a{seq}中文🌱");
+            assert_eq!(strip_ansi(&input), "a中文🌱");
+            assert_eq!(
+                parse_ansi_line(&input, Style::default()).to_string(),
+                "a中文🌱"
+            );
+        }
     }
 
     #[test]

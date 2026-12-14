@@ -19,8 +19,8 @@ use lazymise::app::state::WakeupSchedule;
 use lazymise::app::{App, ForegroundRequest};
 use lazymise::cli::{Cli, Command};
 use lazymise::events::AppEvent;
-use lazymise::runner::{BackgroundRunner, build_editor_args, run_foreground, split_shell_words};
-use lazymise::stats::{UsageStore, default_stats_path, format_cli_report, normalize_project_key};
+use lazymise::runner::{BackgroundRunner, run_foreground};
+use lazymise::stats::{UsageStore, default_stats_path, format_cli_report, stats_disabled_by_env};
 use lazymise::ui;
 
 const TICK_INTERVAL: Duration = Duration::from_millis(100);
@@ -135,10 +135,7 @@ fn main() -> Result<()> {
             "lazymise requires an interactive terminal (TTY). Run it directly in a terminal (or press `T` in lazymise for foreground TTY)."
         );
     }
-    let workdir = match cli.dir {
-        Some(d) => std::path::absolute(d)?,
-        None => std::env::current_dir()?,
-    };
+    let workdir = project_directory(cli.dir.unwrap_or_else(|| ".".into()))?;
 
     let orig_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -158,7 +155,10 @@ fn main() -> Result<()> {
     let input_handle = spawn_input_thread(tx.clone());
 
     let mut app = App::new(workdir, cli.env, cli.tab.into(), tx);
-    if let Err(err) = app.state.stats.enable_persistence(default_stats_path()) {
+    if !stats_disabled_by_env()
+        && let Err(err) =
+            default_stats_path().and_then(|path| app.state.stats.enable_persistence(path))
+    {
         app.state.push_toast(
             ToastLevel::Error,
             format!("Failed to load usage stats: {err:#}"),
@@ -181,6 +181,18 @@ fn main() -> Result<()> {
 }
 
 #[allow(clippy::disallowed_methods)]
+fn project_directory(path: std::path::PathBuf) -> Result<std::path::PathBuf> {
+    anyhow::ensure!(path.to_str().is_some(), "project path is not UTF-8");
+    anyhow::ensure!(
+        path.is_dir(),
+        "invalid project directory: {}",
+        path.display()
+    );
+    let canonical = path.canonicalize()?;
+    anyhow::ensure!(canonical.to_str().is_some(), "project path is not UTF-8");
+    Ok(canonical)
+}
+
 fn run_stats_cli(
     dir: Option<std::path::PathBuf>,
     project: Option<std::path::PathBuf>,
@@ -189,33 +201,26 @@ fn run_stats_cli(
     json: bool,
     reset: bool,
 ) -> Result<()> {
-    let path = default_stats_path();
+    anyhow::ensure!(!stats_disabled_by_env(), "usage stats disabled");
+    let path = default_stats_path()?;
     anyhow::ensure!(
         !reset || dir.is_none() || cwd || project.is_some(),
         "stats --reset with -C requires --cwd or --project"
     );
-    let directory = |p: std::path::PathBuf| -> Result<std::path::PathBuf> {
-        anyhow::ensure!(p.is_dir(), "invalid project directory: {}", p.display());
-        let canonical = p.canonicalize()?;
-        anyhow::ensure!(canonical.to_str().is_some(), "project path is not UTF-8");
-        Ok(canonical)
-    };
-    let base = match dir {
-        Some(d) => directory(d)?,
-        None => std::env::current_dir()?,
-    };
+    let base = project_directory(dir.unwrap_or_else(|| ".".into()))?;
     let project_filter = match project {
         Some(p) => {
             anyhow::ensure!(!p.as_os_str().is_empty(), "empty project directory");
-            Some(directory(base.join(p))?)
+            Some(project_directory(base.join(p))?)
         }
-        None if cwd => Some(directory(base)?),
+        None if cwd => Some(base),
         None => None,
     };
 
+    let project = project_filter
+        .as_ref()
+        .map(|p| p.to_str().expect("validated project path"));
     if reset {
-        let project = project_filter.as_ref().map(|p| p.to_string_lossy());
-        let project = project.as_deref();
         UsageStore::reset_at(&path, project)?;
         if let Some(key) = project {
             println!("Cleared usage stats for project: {key}");
@@ -227,9 +232,8 @@ fn run_stats_cli(
 
     let store = UsageStore::load_from(&path)?;
     if json {
-        if let Some(ref proj) = project_filter {
-            let key = normalize_project_key(proj);
-            let scope = store.projects.get(&key).cloned().unwrap_or_default();
+        if let Some(key) = project {
+            let scope = store.projects.get(key).cloned().unwrap_or_default();
             println!("{}", serde_json::to_string_pretty(&scope)?);
         } else {
             println!("{}", serde_json::to_string_pretty(&store)?);
@@ -285,12 +289,7 @@ fn run_app_loop(
                 let wait = TICK_INTERVAL.saturating_sub(last_tick.elapsed());
                 match rx.recv_timeout(wait) {
                     Ok(ev) => {
-                        app.handle_event(ev);
-                        while !app.state.is_exiting()
-                            && let Ok(more) = rx.try_recv()
-                        {
-                            app.handle_event(more);
-                        }
+                        app.handle_batch(ev, &rx);
                         if last_tick.elapsed() >= TICK_INTERVAL {
                             app.handle_event(AppEvent::Tick);
                             last_tick = Instant::now();
@@ -308,12 +307,7 @@ fn run_app_loop(
                 let wait = at.saturating_duration_since(Instant::now());
                 match rx.recv_timeout(wait) {
                     Ok(ev) => {
-                        app.handle_event(ev);
-                        while !app.state.is_exiting()
-                            && let Ok(more) = rx.try_recv()
-                        {
-                            app.handle_event(more);
-                        }
+                        app.handle_batch(ev, &rx);
                         last_tick = Instant::now();
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -327,12 +321,7 @@ fn run_app_loop(
                 // Truly idle: block with 0% CPU until an input, resize, or async loader event arrives
                 match rx.recv() {
                     Ok(ev) => {
-                        app.handle_event(ev);
-                        while !app.state.is_exiting()
-                            && let Ok(more) = rx.try_recv()
-                        {
-                            app.handle_event(more);
-                        }
+                        app.handle_batch(ev, &rx);
                         last_tick = Instant::now();
                     }
                     Err(_) => break,
@@ -369,20 +358,9 @@ fn handle_foreground(
             run_foreground(terminal, &workdir, "mise", &full, true, true)
                 .map(|(code, ms)| (code, ms, false))
         }
-        ForegroundRequest::EditFile { path, line } => {
-            let editor_raw = std::env::var("EDITOR")
-                .or_else(|_| std::env::var("VISUAL"))
-                .unwrap_or_else(|_| "nvim".to_string());
-            match split_shell_words(&editor_raw) {
-                Ok(mut words) if !words.is_empty() => {
-                    let program = words.remove(0);
-                    let final_args = build_editor_args(&program, &words, path, *line);
-                    run_foreground(terminal, &workdir, &program, &final_args, false, true)
-                        .map(|(code, ms)| (code, ms, true))
-                }
-                Ok(_) => Err(anyhow::anyhow!("$EDITOR is empty")),
-                Err(err) => Err(err),
-            }
+        ForegroundRequest::EditFile { argv, .. } => {
+            run_foreground(terminal, &workdir, &argv[0], &argv[1..], false, true)
+                .map(|(code, ms)| (code, ms, true))
         }
         ForegroundRequest::RunMiseCommand {
             args,

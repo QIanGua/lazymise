@@ -15,9 +15,9 @@ use lazymise::action::{
     ConfigSubView, Domain, EnvFilter, EnvSubView, FocusArea, LogPanelMode, Panel, ScreenMode,
     TaskSubView, ToastLevel, ToolScope, ToolSubView,
 };
-use lazymise::app::App;
 use lazymise::app::keymap::PendingChord;
 use lazymise::app::state::{EnvFormFocus, EnvFormMode, InstallScope, Overlay, RegistryStep};
+use lazymise::app::{App, ForegroundRequest};
 use lazymise::cli::Cli;
 use lazymise::events::{
     AppEvent, CommandLogEntry, CommandSource, JobId, JobOutputLine, JobRecord, JobStatus,
@@ -34,11 +34,95 @@ use lazymise::ui;
 use lazymise::ui::layout::LayoutMap;
 use lazymise::ui::theme::{ColorCapability, Palette, detect_color_capability_from};
 
-fn make_offline_app(workdir: PathBuf, initial_panel: Panel) -> (App, mpsc::Receiver<AppEvent>) {
+#[allow(clippy::disallowed_methods)]
+fn run_isolated() -> bool {
+    use std::{fs, process::Command};
+    let thread = std::thread::current();
+    let test = thread.name().unwrap();
+    if std::env::var("LAZYMISE_E2E_CHILD").as_deref() == Ok(test) {
+        assert_eq!(
+            PathBuf::from(std::env::var_os("PATH").unwrap()),
+            std::env::current_dir().unwrap()
+        );
+        return false;
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "lm-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let root = dir.canonicalize().unwrap();
+    let script = root.join("mise");
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+case " $* " in
+    *" run "*) { pwd -P; printf '%s\n' "$@"; } >> calls ;;
+    *" -E empty "*"env --redacted"*) printf '{}\n' ;;
+    *" -E empty "*) printf '[]\n' ;;
+    *) exit 7 ;;
+esac
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .current_dir(&root)
+        .env_clear()
+        .env("LAZYMISE_E2E_CHILD", test)
+        .env("PATH", &root)
+        .env("HOME", &root)
+        .env("TMPDIR", &root)
+        .env("EDITOR", "code --wait")
+        .env("LAZYMISE_STATS_PATH", root.join("usage.json"))
+        .env("LAZYMISE_NO_STATS", "0")
+        .output()
+        .unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert!(output.status.success(), "{output:?}");
+    true
+}
+
+#[allow(clippy::disallowed_methods)]
+fn assert_run(app: &App, rx: &mpsc::Receiver<AppEvent>, task: &str, expected: &[&str]) {
+    let id = app.state.latest_task_job[task];
+    loop {
+        if let AppEvent::Runner(RunnerEvent::Finished {
+            job_id,
+            exit_code,
+            killed,
+            ..
+        }) = rx.recv_timeout(Duration::from_secs(5)).unwrap()
+            && job_id == id
+        {
+            assert_eq!((exit_code, killed), (0, false));
+            break;
+        }
+    }
+    let cwd = app.state.workdir.to_str().unwrap();
+    let mut invocation = vec![cwd, "-C", cwd];
+    invocation.extend_from_slice(expected);
+    let calls = std::fs::read_to_string("calls").unwrap();
+    assert_eq!(calls.lines().collect::<Vec<_>>(), invocation);
+    std::fs::remove_file("calls").unwrap();
+}
+
+fn make_offline_app(initial_panel: Panel) -> (App, mpsc::Receiver<AppEvent>) {
     let (tx, rx) = mpsc::channel();
-    let mut app = App::new(workdir, None, initial_panel, tx);
-    // Advance loader generation cleanly so startup probes on nonexistent dir are dropped
-    // while keeping `app.state.generation` synchronized with `app.loader`.
+    let mut app = App::new(std::env::current_dir().unwrap(), None, initial_panel, tx);
+    app.state
+        .stats
+        .enable_persistence(lazymise::stats::default_stats_path().unwrap())
+        .unwrap();
     let next = app.loader.next_generation();
     app.state.generation = next;
     app.state.domain_states.clear_loading();
@@ -192,31 +276,21 @@ fn seed_full_workspace(app: &mut App) {
         }),
     }));
 
-    app.handle_event(AppEvent::MiseData(MiseDataEvent {
-        generation: gen_id,
-        domain: Domain::TaskDeps,
-        payload: MisePayload::TaskDeps {
-            task_name: "check".into(),
-            tree_lines: vec!["check".into(), "├─ tidy".into(), "└─ test".into()],
-        },
-        log_entry: None,
-    }));
-    app.handle_event(AppEvent::MiseData(MiseDataEvent {
-        generation: gen_id,
-        domain: Domain::TaskHistory,
-        payload: MisePayload::TaskHistory {
-            task_name: "check".into(),
-            entries: vec![TaskHistoryEntry {
-                task: "check".into(),
-                args: vec![],
-                started_at: "2026-11-26 10:00:00".into(),
-                duration_ms: 850,
-                status: "ok".into(),
-                exit_code: Some(0),
-            }],
-        },
-        log_entry: None,
-    }));
+    app.state.task_deps_cache.insert(
+        "check".into(),
+        vec!["check".into(), "├─ tidy".into(), "└─ test".into()],
+    );
+    app.state.task_history_cache.insert(
+        "check".into(),
+        vec![TaskHistoryEntry {
+            task: "check".into(),
+            args: vec![],
+            started_at: "2026-11-26 10:00:00".into(),
+            duration_ms: 850,
+            status: "ok".into(),
+            exit_code: Some(0),
+        }],
+    );
 
     // 2. Tools + Outdated + Audit + Registry + LockDryRun + ToolDetail
     let mut raw_tools = BTreeMap::new();
@@ -320,20 +394,15 @@ fn seed_full_workspace(app: &mut App) {
         payload: MisePayload::LockDryRun("+ [tools.node]\n+ version = \"22.1.0\"".into()),
         log_entry: None,
     }));
-    app.handle_event(AppEvent::MiseData(MiseDataEvent {
-        generation: gen_id,
-        domain: Domain::ToolDetail,
-        payload: MisePayload::ToolDetail {
-            tool_name: "node".into(),
-            detail: Box::new(ToolDetail {
-                backend: Some("core:node".into()),
-                description: Some("Node.js JavaScript runtime".into()),
-                url: Some("https://nodejs.org".into()),
-                ..Default::default()
-            }),
+    app.state.tools_vm.details_cache.insert(
+        "node".into(),
+        ToolDetail {
+            backend: Some("core:node".into()),
+            description: Some("Node.js JavaScript runtime".into()),
+            url: Some("https://nodejs.org".into()),
+            ..Default::default()
         },
-        log_entry: None,
-    }));
+    );
 
     // 3. Env (normal + sensitive + officially redacted + PATH + vars)
     let mut env_ext = BTreeMap::new();
@@ -470,7 +539,10 @@ fn seed_full_workspace(app: &mut App) {
 
 #[test]
 fn e2e_five_panels_subviews_zoom_narrow_and_cjk_render() {
-    let (mut app, _rx) = make_offline_app(PathBuf::from("/tmp/lazymise-e2e"), Panel::Tasks);
+    if run_isolated() {
+        return;
+    }
+    let (mut app, _rx) = make_offline_app(Panel::Tasks);
     seed_full_workspace(&mut app);
 
     // Wide 140x40 render on Tasks
@@ -591,8 +663,12 @@ fn e2e_five_panels_subviews_zoom_narrow_and_cjk_render() {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)]
 fn e2e_overlays_help_context_palette_registry_args_env_and_generate() {
-    let (mut app, _rx) = make_offline_app(PathBuf::from("/tmp/lazymise-e2e"), Panel::Tasks);
+    if run_isolated() {
+        return;
+    }
+    let (mut app, rx) = make_offline_app(Panel::Tasks);
     seed_full_workspace(&mut app);
 
     // 1. `?` Help search + Enter executes action directly
@@ -647,6 +723,16 @@ fn e2e_overlays_help_context_palette_registry_args_env_and_generate() {
     ));
     // Simulate async `mise ls-remote ripgrep` arrival
     let gen_id = app.state.generation;
+    let lazymise::app::state::DomainLoadState::Loading {
+        request_id: Some(id),
+        ..
+    } = *app
+        .state
+        .domain_states
+        .get_target(Domain::ToolVersions, Some("ripgrep"))
+    else {
+        panic!("missing version request")
+    };
     app.handle_event(AppEvent::MiseData(MiseDataEvent {
         generation: gen_id,
         domain: Domain::ToolVersions,
@@ -654,7 +740,15 @@ fn e2e_overlays_help_context_palette_registry_args_env_and_generate() {
             tool_name: "ripgrep".into(),
             versions: vec!["14.0.0".into(), "14.1.1".into()],
         },
-        log_entry: None,
+        log_entry: Some(CommandLogEntry {
+            id,
+            timestamp: std::time::SystemTime::now(),
+            source: CommandSource::Internal,
+            command: "mise ls-remote ripgrep".into(),
+            job_id: None,
+            status: JobStatus::Success { duration_ms: 1 },
+            summary: None,
+        }),
     }));
     let ver_frame = render_frame(&mut app, 140, 40);
     assert!(ver_frame.contains("14.1.1"));
@@ -701,7 +795,20 @@ fn e2e_overlays_help_context_palette_registry_args_env_and_generate() {
     let running_frame = render_frame(&mut app, 140, 40);
     let top_header = running_frame.lines().next().unwrap_or("");
     assert!(top_header.contains("[⠋ deploy "));
-    app.runner.kill_all();
+    assert_run(
+        &app,
+        &rx,
+        "deploy",
+        &[
+            "-E",
+            "staging,local",
+            "run",
+            "--force",
+            "deploy",
+            "--",
+            "prod",
+        ],
+    );
 
     app.handle_event(key(KeyCode::Char('4')));
     app.handle_event(key(KeyCode::Char('g')));
@@ -720,32 +827,56 @@ fn e2e_overlays_help_context_palette_registry_args_env_and_generate() {
     assert!(scaffold_frame.contains("rust-cli"));
     assert!(scaffold_frame.contains("Cargo.toml"));
     send_str(&mut app, "my-app");
-    let ready_frame = render_frame(&mut app, 140, 40);
-    let expected = "mise -C /tmp/lazymise-e2e -E staging,local run new -- rust-cli my-app";
-    assert!(ready_frame.contains(expected));
-    app.handle_event(key(KeyCode::Enter));
+    let ready_frame = render_frame(&mut app, 320, 40);
+    let expected = format!(
+        "mise -C {} -E staging,local run new -- rust-cli my-app",
+        app.state.workdir.display()
+    );
+    assert!(ready_frame.contains(&expected));
+    let (tx, inputs) = mpsc::channel();
+    tx.send(key(KeyCode::Enter)).unwrap();
+    app.handle_batch(key(KeyCode::Enter), &inputs);
     assert!(
         matches!(&app.state.overlay, Overlay::Confirm { command_preview, detail, .. }
-        if command_preview == expected && detail.contains("/tmp/lazymise-e2e/my-app"))
+        if command_preview == &expected && detail.contains(app.state.workdir.join("my-app").to_str().unwrap()))
     );
+    assert!(app.state.dirty);
+    assert!(render_frame(&mut app, 320, 40).contains("Exact command to execute"));
+    assert!(!std::path::Path::new("calls").exists());
     assert!(
         app.state
             .jobs
             .values()
             .all(|job| job.task_name.as_deref() != Some("new"))
     );
-    app.handle_event(key(KeyCode::Enter));
+    app.handle_event(inputs.try_recv().unwrap());
     assert!(matches!(app.state.overlay, Overlay::None));
     assert!(app.state.jobs.values().any(|j| {
         j.task_name.as_deref() == Some("new")
             && j.command_display.contains("run new -- rust-cli my-app")
     }));
-    app.runner.kill_all();
+    assert_run(
+        &app,
+        &rx,
+        "new",
+        &[
+            "-E",
+            "staging,local",
+            "run",
+            "new",
+            "--",
+            "rust-cli",
+            "my-app",
+        ],
+    );
 }
 
 #[test]
 fn e2e_streamlined_modals_template_scaffold_args_env_profile_registry_and_filter() {
-    let (mut app, _rx) = make_offline_app(PathBuf::from("/tmp/lazymise-e2e-ux"), Panel::Tasks);
+    if run_isolated() {
+        return;
+    }
+    let (mut app, rx) = make_offline_app(Panel::Tasks);
     seed_full_workspace(&mut app);
 
     // Seed global `new` task + multiple templates + choice-based task
@@ -843,10 +974,13 @@ fn e2e_streamlined_modals_template_scaffold_args_env_profile_registry_and_filter
         }
     ));
     send_str(&mut app, "noisy-opt");
-    let tpl_frame = render_frame(&mut app, 120, 32);
+    let tpl_frame = render_frame(&mut app, 320, 32);
     assert!(tpl_frame.contains("noisy-opt/"));
     assert!(tpl_frame.contains("├── experiments/"));
-    assert!(tpl_frame.contains("mise -C /tmp/lazymise-e2e-ux run new -- research noisy-opt"));
+    assert!(tpl_frame.contains(&format!(
+        "mise -C {} run new -- research noisy-opt",
+        app.state.workdir.display()
+    )));
     // Invalid slash name keeps modal open with warning
     send_str(&mut app, "/bad");
     app.handle_event(key(KeyCode::Enter));
@@ -881,7 +1015,12 @@ fn e2e_streamlined_modals_template_scaffold_args_env_profile_registry_and_filter
             && j.command_display
                 .contains("run release -- stable --dry-run")
     }));
-    app.runner.kill_all();
+    assert_run(
+        &app,
+        &rx,
+        "release",
+        &["run", "release", "--", "stable", "--dry-run"],
+    );
 
     // 3. EnvSetForm: editing API_TOKEN auto-selects `mise.local.toml` and skips locked KEY; adding secret auto-routes to mise.local.toml
     app.handle_event(key(KeyCode::Char('3')));
@@ -1106,7 +1245,10 @@ fn e2e_streamlined_modals_template_scaffold_args_env_profile_registry_and_filter
 
 #[test]
 fn e2e_mouse_layout_map_clicks_hover_wheel_and_overlay_dismiss() {
-    let (mut app, _rx) = make_offline_app(PathBuf::from("/tmp/lazymise-e2e"), Panel::Tasks);
+    if run_isolated() {
+        return;
+    }
+    let (mut app, _rx) = make_offline_app(Panel::Tasks);
     seed_full_workspace(&mut app);
 
     // Render wide frame so LayoutMap holds real coordinates
@@ -1177,7 +1319,10 @@ fn e2e_mouse_layout_map_clicks_hover_wheel_and_overlay_dismiss() {
 
 #[test]
 fn e2e_runner_ansi_streaming_job_isolation_internal_toggle_and_quit_guard() {
-    let (mut app, _rx) = make_offline_app(PathBuf::from("/tmp/lazymise-e2e"), Panel::Tasks);
+    if run_isolated() {
+        return;
+    }
+    let (mut app, _rx) = make_offline_app(Panel::Tasks);
     seed_full_workspace(&mut app);
 
     // Register two concurrent jobs with distinct JobIds
@@ -1312,7 +1457,10 @@ fn e2e_cli_compatibility_and_no_color_palette() {
 
 #[test]
 fn e2e_verifier_regressions_palette_jump_secret_guard_daemon_and_mouse_offset() {
-    let (mut app, _rx) = make_offline_app(PathBuf::from("/tmp/lazymise-e2e"), Panel::Tools);
+    if run_isolated() {
+        return;
+    }
+    let (mut app, _rx) = make_offline_app(Panel::Tools);
     seed_full_workspace(&mut app);
 
     // 1. Command Palette task jump from Tools panel (`:` -> "deploy" -> Enter)
@@ -1341,11 +1489,29 @@ fn e2e_verifier_regressions_palette_jump_secret_guard_daemon_and_mouse_offset() 
     assert!(!confirm_frame.contains("new-super-secret-999"));
     app.handle_event(key(KeyCode::Esc));
 
-    app.state.env_vm.redacted_keys.insert("CUSTOM_VALUE".into());
+    let generation = app.state.generation;
+    app.state
+        .domain_states
+        .mark_loading(Domain::Env, generation);
     app.handle_event(key(KeyCode::Char('a')));
     send_str(&mut app, "CUSTOM_VALUE");
     app.handle_event(key(KeyCode::Enter));
     send_str(&mut app, "private-content");
+    assert!(!render_frame(&mut app, 140, 40).contains("private-content"));
+    app.handle_event(key(KeyCode::Enter));
+    assert!(matches!(app.state.overlay, Overlay::EnvSetForm { .. }));
+    let update = AppEvent::MiseData(MiseDataEvent {
+        generation,
+        domain: Domain::Env,
+        payload: MisePayload::Env {
+            extended: app.state.env_vm.raw_extended.clone(),
+            redacted_keys: BTreeSet::from(["CUSTOM_VALUE".into(), "API_TOKEN".into()]),
+            paths: vec![],
+            vars: Default::default(),
+        },
+        log_entry: None,
+    });
+    app.handle_event(update.clone());
     let masked = render_frame(&mut app, 140, 40);
     assert!(!masked.contains("private-content"));
     assert!(masked.contains("mise.local.toml"));
@@ -1354,7 +1520,33 @@ fn e2e_verifier_regressions_palette_jump_secret_guard_daemon_and_mouse_offset() 
         matches!(&app.state.overlay, Overlay::Confirm { command_preview, .. }
         if command_preview.contains("--file mise.local.toml") && !command_preview.contains("private-content"))
     );
-    app.handle_event(key(KeyCode::Esc));
+    app.handle_event(update.clone());
+    assert!(matches!(
+        app.state.overlay,
+        Overlay::EnvSetForm {
+            target_idx: Some(1),
+            ..
+        }
+    ));
+    app.handle_event(ctrl('t'));
+    app.handle_event(key(KeyCode::Enter));
+    app.handle_event(update);
+    assert!(matches!(
+        app.state.overlay,
+        Overlay::EnvSetForm {
+            target_idx: Some(0),
+            ..
+        }
+    ));
+    app.handle_event(key(KeyCode::Enter));
+    assert!(
+        matches!(&app.state.overlay, Overlay::Confirm {title,command_preview,..} if title.contains("mise.toml") && command_preview.contains("--file mise.toml") && !command_preview.contains("private-content"))
+    );
+    app.handle_event(key(KeyCode::Char('y')));
+    assert_eq!(
+        app.state.filtered_command_log()[0].command,
+        "mise set --file mise.toml 'CUSTOM_VALUE=••••••••'"
+    );
 
     app.handle_event(key(KeyCode::Char('S')));
     app.handle_event(key(KeyCode::Char('e')));
@@ -1437,15 +1629,16 @@ fn review_stats_cli_project_scope_and_global_reset() {
     fs::create_dir(&project).unwrap();
     let path = root.join("usage.json");
     let mut store = UsageStore::default();
-    store.record_task(&normalize_project_key(&root), "shared", 3);
-    store.record_task(&normalize_project_key(&project), "shared", 8);
-    store.record_task(&normalize_project_key(&project), "private", 9);
+    store.record_task(&normalize_project_key(&root).unwrap(), "shared", 3);
+    store.record_task(&normalize_project_key(&project).unwrap(), "shared", 8);
+    store.record_task(&normalize_project_key(&project).unwrap(), "private", 9);
     let original = serde_json::to_vec(&store).unwrap();
     fs::write(&path, &original).unwrap();
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_lazymise"))
             .current_dir(&root)
             .env("LAZYMISE_STATS_PATH", &path)
+            .env("LAZYMISE_NO_STATS", "0")
             .args(args)
             .output()
             .unwrap()
@@ -1457,6 +1650,44 @@ fn review_stats_cli_project_scope_and_global_reset() {
         &["-C", "missing", "stats", "--cwd", "--reset"],
     ] {
         assert!(!run(args).status.success());
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+    for disabled in [false, true] {
+        for option in ["--json", "--reset"] {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_lazymise"));
+            command
+                .current_dir(&root)
+                .env_clear()
+                .args(["stats", option]);
+            if disabled {
+                command
+                    .env("LAZYMISE_NO_STATS", "1")
+                    .env("LAZYMISE_STATS_PATH", &path);
+            } else {
+                command.env("HOME", ".").env("XDG_STATE_HOME", "state");
+            }
+            let failed = command.output().unwrap();
+            assert!(!failed.status.success());
+            assert!(failed.stdout.is_empty());
+            assert_eq!(fs::read(&path).unwrap(), original);
+        }
+    }
+    assert!(!root.join(".local").exists() && !root.join("state").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let invalid = root.join(std::ffi::OsStr::from_bytes(&[0xff]));
+        assert!(normalize_project_key(&invalid).is_none());
+        let failed = Command::new(env!("CARGO_BIN_EXE_lazymise"))
+            .env_clear()
+            .env("LAZYMISE_STATS_PATH", &path)
+            .arg("-C")
+            .arg(&invalid)
+            .args(["stats", "--cwd", "--reset"])
+            .output()
+            .unwrap();
+        assert!(!failed.status.success());
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("project path is not UTF-8"));
         assert_eq!(fs::read(&path).unwrap(), original);
     }
     let output = run(&["-C", "repo", "stats", "--cwd", "--json"]);
@@ -1476,4 +1707,121 @@ fn review_stats_cli_project_scope_and_global_reset() {
     assert!(run(&["stats", "--reset"]).status.success());
     assert_eq!(UsageStore::load_from(&path).unwrap(), UsageStore::default());
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn review_query_failures_and_successful_empty_results() {
+    if run_isolated() {
+        return;
+    }
+    let mut client = lazymise::mise::MiseClient::new(std::env::current_dir().unwrap());
+    assert!(client.task_history(Some("deploy")).is_err());
+    assert!(client.registry().is_err());
+    assert!(client.config_explain().is_err());
+    assert!(client.settings_extended().is_err());
+    assert!(client.env_redacted().is_err());
+    assert!(client.env_paths().is_err());
+    assert!(client.vars().is_err());
+    assert!(client.trust_show().is_err());
+    assert!(client.lock_dry_run().is_err());
+    client.set_profile(Some("empty".into()));
+    assert!(client.task_history(Some("deploy")).unwrap().is_empty());
+    assert!(client.registry().unwrap().is_empty());
+    assert!(client.config_explain().unwrap().is_empty());
+    assert!(client.settings_extended().unwrap().is_empty());
+    assert!(client.env_redacted().unwrap().is_empty());
+}
+
+#[test]
+fn review_refresh_query_counts_and_editor_log() {
+    use lazymise::{action::Action, app::reducer};
+    if run_isolated() {
+        return;
+    }
+    let (mut app, _rx) = make_offline_app(Panel::Tasks);
+    seed_full_workspace(&mut app);
+    let apply = |app: &mut App, action| {
+        reducer::apply_action(&mut app.state, action, &app.loader, &app.runner)
+    };
+    app.state.list_states.tasks.select(Some(0));
+    apply(&mut app, Action::TaskRunWithArgs);
+    assert!(matches!(app.state.overlay, Overlay::None));
+    let deploy = app
+        .state
+        .task_rows
+        .iter()
+        .position(|row| row.as_task().is_some_and(|t| t.name == "deploy"))
+        .unwrap();
+    app.state.list_states.tasks.select(Some(deploy));
+    app.handle_event(key(KeyCode::Enter));
+    assert!(matches!(app.state.overlay, Overlay::TaskArgsForm { .. }));
+    app.handle_event(key(KeyCode::Esc));
+    assert_eq!(
+        app.state.stats.effective_store().global.ui_actions["tasks:ArgsForm"].count,
+        1
+    );
+    for (action, feature, ui) in [
+        (Action::ToolRunAudit, "audit", "tools:Audit"),
+        (Action::ToolRefreshOutdated, "outdated", "tools:Outdated"),
+        (Action::ConfigRefreshDoctor, "doctor", "config:Doctor"),
+        (
+            Action::ToolLockPreview,
+            "lock --dry-run",
+            "tools:LockPreview",
+        ),
+    ] {
+        apply(&mut app, action.clone());
+        apply(&mut app, action);
+        let stats = app.state.stats.effective_store();
+        assert_eq!(stats.global.mise_features[feature].count, 1);
+        assert_eq!(stats.global.ui_actions[ui].count, 2);
+    }
+    let path = app.state.workdir.join("with space.toml");
+    let cfg = &mut app.state.config_vm;
+    cfg.raw_files.push(ConfigFileEntry {
+        path: path.display().to_string(),
+        ..Default::default()
+    });
+    cfg.set_explain_for_file(
+        &path,
+        [20, 0, 3]
+            .map(|line| ConfigExplainItem {
+                line,
+                deprecated: true,
+                ..Default::default()
+            })
+            .into(),
+    );
+    app.state.rebuild_config();
+    let idx = app
+        .state
+        .config_vm
+        .rows
+        .iter()
+        .position(|row| row.entry.path == path.to_str().unwrap())
+        .unwrap();
+    app.state.list_states.config.select(Some(idx));
+    apply(&mut app, Action::ConfigEditSelected);
+    let request = app.state.take_foreground_request().unwrap();
+    let location = format!("{}:3", path.display());
+    assert!(
+        matches!(&request,ForegroundRequest::EditFile{argv,..} if argv.as_slice()==["code","--wait","--goto",location.as_str()])
+    );
+    app.state.active_panel = Panel::Config;
+    app.state.config_subview = ConfigSubView::Services;
+    app.state.tools_vm.lock_preview = Some(String::new());
+    app.record_foreground_result(&request, 0, 1, true);
+    assert_eq!(
+        app.state.filtered_command_log()[0].command,
+        format!("code --wait --goto '{location}'")
+    );
+    assert!(app.state.config_vm.daemons.is_empty());
+    assert!(app.state.config_vm.deps.is_empty());
+    assert!(app.state.config_vm.explain_items.is_empty());
+    assert!(app.state.config_vm.settings.is_empty());
+    assert!(app.state.tools_vm.lock_preview.is_none());
+    assert!(app.state.tools_vm.details_cache.is_empty());
+    assert!(app.state.task_history_cache.is_empty());
+    assert!(app.state.is_domain_loading(Domain::Daemons));
+    assert!(app.state.is_domain_loading(Domain::Deps));
 }

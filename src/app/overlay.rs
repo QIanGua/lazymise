@@ -17,7 +17,7 @@ use crate::app::state::{
 };
 use crate::mise::loader::MiseLoader;
 use crate::model::fuzzy::fuzzy_match;
-use crate::runner::{BackgroundRunner, split_shell_words};
+use crate::runner::BackgroundRunner;
 use crate::ui::layout::LayoutMap;
 
 const SUBVIEW_HINT_KEYS: &[char] = &['a', 's', 'd', 'f'];
@@ -615,11 +615,6 @@ pub fn handle_overlay_key(
                         Some(chosen.clone())
                     };
                     state.profile = next_profile;
-                    state.task_info_cache.clear();
-                    state.task_deps_cache.clear();
-                    state.task_history_cache.clear();
-                    state.tools_vm.details_cache.clear();
-                    state.domain_states.reset_all();
                     let label = state.profile.as_deref().unwrap_or("default").to_string();
                     state.push_toast(ToastLevel::Info, format!("Switched MISE_ENV -> {label}"));
                     trigger_hot_reload(state, loader, true);
@@ -643,7 +638,7 @@ pub fn handle_overlay_key(
             action,
         } => match key.code {
             KeyCode::Char('y') | KeyCode::Enter => {
-                execute_confirmed(state, action, loader, runner);
+                execute_confirmed(state, action, runner);
             }
             KeyCode::Char('n') | KeyCode::Esc => {
                 state.push_toast(ToastLevel::Info, "Action cancelled");
@@ -666,60 +661,44 @@ pub fn handle_overlay_key(
             recent_args,
             mut focus,
         } => {
-            let on_extra_only = fields.is_empty() && !recent_args.is_empty();
             let mut keep_open = true;
             match key.code {
-                KeyCode::Esc => {
-                    keep_open = false;
-                }
-                KeyCode::Down if on_extra_only => {
-                    let cur = match focus {
-                        ArgsFocus::ExtraArgs { history_idx } => history_idx,
-                        ArgsFocus::Field(_) => None,
+                KeyCode::Esc => keep_open = false,
+                KeyCode::Down | KeyCode::Up
+                    if !recent_args.is_empty()
+                        && (!matches!(focus, ArgsFocus::Field(_))
+                            || (key.code == KeyCode::Up && focus == ArgsFocus::Field(0))) =>
+                {
+                    let len = recent_args.len();
+                    let next = match (focus, key.code) {
+                        (ArgsFocus::History(i), KeyCode::Up) => (i + len - 1) % len,
+                        (ArgsFocus::History(i), _) => (i + 1) % len,
+                        (_, KeyCode::Up) => len - 1,
+                        _ => 0,
                     };
-                    let next = match cur {
-                        None => 0,
-                        Some(i) => (i + 1) % recent_args.len(),
-                    };
-                    focus = ArgsFocus::ExtraArgs {
-                        history_idx: Some(next),
-                    };
+                    focus = ArgsFocus::History(next);
                     extra_args = TextInput::new(recent_args[next].clone());
                 }
-                KeyCode::Up if on_extra_only => {
-                    let cur = match focus {
-                        ArgsFocus::ExtraArgs { history_idx } => history_idx,
-                        ArgsFocus::Field(_) => None,
+                KeyCode::Tab | KeyCode::Down | KeyCode::BackTab | KeyCode::Up
+                    if !fields.is_empty() =>
+                {
+                    if matches!(focus, ArgsFocus::History(_)) {
+                        extra_args = TextInput::default();
+                    }
+                    let current = match focus {
+                        ArgsFocus::Field(i) => i,
+                        _ => fields.len(),
                     };
-                    let next = match cur {
-                        None | Some(0) => recent_args.len() - 1,
-                        Some(i) => i - 1,
+                    let step = if matches!(key.code, KeyCode::Tab | KeyCode::Down) {
+                        1
+                    } else {
+                        fields.len()
                     };
-                    focus = ArgsFocus::ExtraArgs {
-                        history_idx: Some(next),
-                    };
-                    extra_args = TextInput::new(recent_args[next].clone());
-                }
-                KeyCode::Tab | KeyCode::Down => {
-                    focus = match focus {
-                        ArgsFocus::Field(i) if i + 1 < fields.len() => ArgsFocus::Field(i + 1),
-                        ArgsFocus::Field(_) => ArgsFocus::ExtraArgs { history_idx: None },
-                        ArgsFocus::ExtraArgs { .. } if !fields.is_empty() => ArgsFocus::Field(0),
-                        ArgsFocus::ExtraArgs { history_idx } => {
-                            ArgsFocus::ExtraArgs { history_idx }
-                        }
-                    };
-                }
-                KeyCode::BackTab | KeyCode::Up => {
-                    focus = match focus {
-                        ArgsFocus::Field(0) => ArgsFocus::ExtraArgs { history_idx: None },
-                        ArgsFocus::Field(i) => ArgsFocus::Field(i - 1),
-                        ArgsFocus::ExtraArgs { .. } if !fields.is_empty() => {
-                            ArgsFocus::Field(fields.len() - 1)
-                        }
-                        ArgsFocus::ExtraArgs { history_idx } => {
-                            ArgsFocus::ExtraArgs { history_idx }
-                        }
+                    let next = (current + step) % (fields.len() + 1);
+                    focus = if next == fields.len() {
+                        ArgsFocus::ExtraArgs
+                    } else {
+                        ArgsFocus::Field(next)
                     };
                 }
                 KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -728,53 +707,23 @@ pub fn handle_overlay_key(
                 KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     force = !force;
                 }
-                KeyCode::Enter => {
-                    // Validate required usage_spec inputs and jump focus directly to first missing field
-                    if let Some((missing_idx, missing)) = fields
-                        .iter()
-                        .enumerate()
-                        .find(|(_, f)| f.is_missing_required())
-                    {
-                        state.push_toast(
-                            ToastLevel::Warning,
-                            format!("Required argument `{}` cannot be empty", missing.name),
-                        );
-                        focus = ArgsFocus::Field(missing_idx);
-                    } else {
-                        let mut built_args = Vec::new();
-                        for field in &fields {
-                            field.append_cli_args(&mut built_args);
-                        }
-                        if !extra_args.value.trim().is_empty() {
-                            match split_shell_words(&extra_args.value) {
-                                Ok(parsed) => built_args.extend(parsed),
-                                Err(err) => {
-                                    state.push_toast(ToastLevel::Error, format!("{err}"));
-                                    state.overlay = Overlay::TaskArgsForm {
-                                        task_name,
-                                        background,
-                                        force,
-                                        fields,
-                                        extra_args,
-                                        recent_args,
-                                        focus,
-                                    };
-                                    state.dirty = true;
-                                    return true;
-                                }
-                            }
-                        }
+                KeyCode::Enter => match focus.build_args(&fields, &extra_args.value) {
+                    Ok(args) => {
                         launch_task_execution(
                             state,
                             runner,
                             task_name.clone(),
-                            built_args,
+                            args,
                             background,
                             force,
                         );
                         keep_open = false;
                     }
-                }
+                    Err((invalid, message)) => {
+                        focus = invalid;
+                        state.push_toast(ToastLevel::Warning, message);
+                    }
+                },
                 _ => match focus {
                     ArgsFocus::Field(idx) if idx < fields.len() => {
                         let field = &mut fields[idx];
@@ -801,9 +750,7 @@ pub fn handle_overlay_key(
                         }
                     }
                     _ => {
-                        if handle_text_input(&mut extra_args, key) {
-                            focus = ArgsFocus::ExtraArgs { history_idx: None };
-                        }
+                        handle_text_input(&mut extra_args, key);
                     }
                 },
             }
@@ -1136,6 +1083,8 @@ pub fn handle_overlay_key(
                     } else if !mode.is_edit() && focus == EnvFormFocus::Key && v.is_empty() {
                         // Advance smoothly from KEY to VALUE when value hasn't been entered yet
                         focus = EnvFormFocus::Value;
+                    } else if !state.env_ready() {
+                        state.push_toast(ToastLevel::Warning, "Env redaction data unavailable. Wait for loading or reload before saving.");
                     } else if let Some(target) = target_idx.and_then(|i| target_files.get(i)) {
                         let args = mode.set_args(target, v);
                         let preview = state.format_mise_command_safe(&args);
@@ -1143,14 +1092,17 @@ pub fn handle_overlay_key(
                             title: format!("Set `{k}` in `{target}`"),
                             detail: format!("Writes `{k}` to `{target}` via `mise set`."),
                             command_preview: preview,
-                            action: ConfirmAction::MiseCommand {
-                                args,
-                                foreground: false,
-                                reload_after: true,
-                                label: format!("set:{k}"),
-                            },
+                            action: ConfirmAction::SetEnv(Box::new(Overlay::EnvSetForm {
+                                mode,
+                                value,
+                                target_files,
+                                target_idx,
+                                target_policy,
+                                focus,
+                            })),
                         };
-                        keep_open = false;
+                        state.dirty = true;
+                        return true;
                     } else {
                         focus = EnvFormFocus::TargetFile;
                         state.push_toast(

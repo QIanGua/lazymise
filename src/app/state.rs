@@ -197,6 +197,7 @@ pub enum ConfirmAction {
         reload_after: bool,
         label: String,
     },
+    SetEnv(Box<Overlay>),
     QuitWithRunningJobs,
     ScaffoldTemplate {
         template: String,
@@ -249,7 +250,8 @@ pub enum RegistryStep {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArgsFocus {
     Field(usize),
-    ExtraArgs { history_idx: Option<usize> },
+    ExtraArgs,
+    History(usize),
 }
 
 /// Explicit focus target inside `Overlay::EnvSetForm` (replaces raw `0 | 1 | 2` indices).
@@ -276,12 +278,12 @@ impl EnvFormMode {
     }
 
     pub fn set_args(&self, target: &str, value: &str) -> Vec<String> {
-        let mut args = vec!["set".to_string()];
-        if self.is_edit() || target != "mise.toml" {
-            args.extend(["--file".into(), target.into()]);
-        }
-        args.push(format!("{}={value}", self.key_str().trim()));
-        args
+        vec![
+            "set".into(),
+            "--file".into(),
+            target.into(),
+            format!("{}={value}", self.key_str().trim()),
+        ]
     }
 
     pub fn is_edit(&self) -> bool {
@@ -345,21 +347,58 @@ pub struct ArgField {
     pub input: TextInput,
 }
 
-impl ArgField {
-    pub fn is_missing_required(&self) -> bool {
-        if !self.required {
-            return false;
-        }
-        match &self.kind {
-            ArgFieldKind::Text => self.input.value.trim().is_empty(),
-            ArgFieldKind::Bool { enabled } => !*enabled,
-            ArgFieldKind::Choice { choices, selected } => {
-                selected.is_none_or(|i| i >= choices.len())
-            }
+impl ArgsFocus {
+    pub fn active_fields(self, fields: &[ArgField]) -> &[ArgField] {
+        if matches!(self, Self::History(_)) {
+            &[]
+        } else {
+            fields
         }
     }
 
-    pub fn append_cli_args(&self, out: &mut Vec<String>) {
+    pub fn build_args(
+        self,
+        fields: &[ArgField],
+        extra: &str,
+    ) -> Result<Vec<String>, (Self, String)> {
+        let mut args = Vec::new();
+        let mut gap = None;
+        for (i, field) in self.active_fields(fields).iter().enumerate() {
+            let before = args.len();
+            field.append_cli_args(&mut args);
+            if args.len() == before {
+                if field.required {
+                    return Err((
+                        Self::Field(i),
+                        format!("Required argument '{}' cannot be empty", field.name),
+                    ));
+                }
+                if field.flag.is_none() {
+                    gap.get_or_insert(i);
+                }
+            } else if field.flag.is_none()
+                && let Some(first) = gap
+            {
+                return Err((
+                    Self::Field(first),
+                    format!("Fill '{}' before '{}'", fields[first].name, field.name),
+                ));
+            }
+        }
+        let on_error = if matches!(self, Self::History(_)) {
+            self
+        } else {
+            Self::ExtraArgs
+        };
+        args.extend(
+            crate::runner::split_shell_words(extra).map_err(|e| (on_error, e.to_string()))?,
+        );
+        Ok(args)
+    }
+}
+
+impl ArgField {
+    fn append_cli_args(&self, out: &mut Vec<String>) {
         match &self.kind {
             ArgFieldKind::Bool { enabled } => {
                 if *enabled && let Some(flag) = &self.flag {
@@ -543,7 +582,7 @@ pub enum ForegroundRequest {
     },
     EditFile {
         path: PathBuf,
-        line: Option<usize>,
+        argv: Vec<String>,
     },
     RunMiseCommand {
         args: Vec<String>,
@@ -713,8 +752,9 @@ impl DomainStates {
     pub fn needs_fetch(&self, domain: Domain, current_gen: u64) -> bool {
         match self.get(domain) {
             DomainLoadState::Idle | DomainLoadState::Failed { .. } => true,
-            DomainLoadState::Loading { generation, .. } => *generation < current_gen,
-            DomainLoadState::Ready { .. } => false,
+            DomainLoadState::Loading { generation, .. } | DomainLoadState::Ready { generation } => {
+                *generation < current_gen
+            }
         }
     }
 
@@ -756,18 +796,6 @@ impl DomainStates {
             None => DomainLoadState::Ready { generation },
         };
         self.inner.insert((domain, target.map(str::to_owned)), next);
-    }
-
-    /// Revert in-flight `Loading` entries from older generations to `Idle` so
-    /// superseded Tier-2 requests are cleanly re-fetched instead of stuck.
-    pub fn invalidate_stale_inflight(&mut self, new_generation: u64) {
-        for st in self.inner.values_mut() {
-            if let DomainLoadState::Loading { generation, .. } = st
-                && *generation < new_generation
-            {
-                *st = DomainLoadState::Idle;
-            }
-        }
     }
 
     pub fn clear_loading(&mut self) {
@@ -984,7 +1012,7 @@ impl AppState {
     }
 
     pub fn request_foreground(&mut self, req: ForegroundRequest) {
-        if !self.is_exiting() {
+        if matches!(self.session, SessionPhase::Active) {
             self.session = SessionPhase::ForegroundHandoff(req);
         }
     }
@@ -1118,6 +1146,20 @@ impl AppState {
         crate::runner::foreground::join_shell_words(&parts)
     }
 
+    pub fn env_ready(&self) -> bool {
+        matches!(self.domain_states.get(Domain::Env), DomainLoadState::Ready {generation} if *generation == self.generation)
+    }
+
+    pub fn invalidate_env_confirmation(&mut self) {
+        if let Overlay::Confirm {
+            action: ConfirmAction::SetEnv(form),
+            ..
+        } = &mut self.overlay
+        {
+            self.overlay = std::mem::take(form.as_mut());
+        }
+    }
+
     /// Format a `mise` CLI command for display / Command Log while redacting sensitive
     /// `mise set KEY=VAL` values so secrets never leak into modals or logs.
     pub fn format_mise_command_safe(&self, args: &[String]) -> String {
@@ -1129,7 +1171,7 @@ impl AppState {
             .iter()
             .map(|arg| {
                 if let Some((k, _)) = arg.split_once('=')
-                    && self.env_vm.is_sensitive(k)
+                    && (!self.env_ready() || self.env_vm.is_sensitive(k))
                 {
                     return format!("{k}=••••••••");
                 }
@@ -1373,13 +1415,11 @@ impl AppState {
                 Some(name.clone()),
                 self.format_mise_command(&["watch".to_string(), "-t".to_string(), name.clone()]),
             ),
-            ForegroundRequest::EditFile { path, line } => {
-                let cmd = match line {
-                    Some(n) => format!("$EDITOR +{n} {}", path.display()),
-                    None => format!("$EDITOR {}", path.display()),
-                };
-                (format!("edit:{}", path.display()), None, cmd)
-            }
+            ForegroundRequest::EditFile { path, argv } => (
+                format!("edit:{}", path.display()),
+                None,
+                crate::runner::foreground::join_shell_words(argv),
+            ),
             ForegroundRequest::RunMiseCommand { args, label, .. } => {
                 (label.clone(), None, self.format_mise_command_safe(args))
             }

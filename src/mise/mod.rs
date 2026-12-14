@@ -160,15 +160,7 @@ impl MiseClient {
         if all_monorepo {
             args.push("--all");
         }
-        let out = self.run_raw(&args, HOT_TIMEOUT)?;
-        if out.exit_code != 0 {
-            bail!(
-                "`{}` exited {}: {}",
-                out.command_display,
-                out.exit_code,
-                out.stderr.trim()
-            );
-        }
+        let out = self.run_checked(&args, HOT_TIMEOUT)?;
         if out.stdout.trim().is_empty() {
             return Ok((Vec::new(), out));
         }
@@ -199,15 +191,7 @@ impl MiseClient {
     }
 
     pub fn task_deps_with_output(&self, task_name: &str) -> Result<(Vec<String>, MiseExecOutput)> {
-        let out = self.run_raw(&["tasks", "deps", task_name], HOT_TIMEOUT)?;
-        if out.exit_code != 0 {
-            bail!(
-                "`{}` exited {}: {}",
-                out.command_display,
-                out.exit_code,
-                out.stderr.trim()
-            );
-        }
+        let out = self.run_checked(&["tasks", "deps", task_name], HOT_TIMEOUT)?;
         let lines = parse_task_deps(&out.stdout);
         Ok((lines, out))
     }
@@ -224,8 +208,8 @@ impl MiseClient {
         if let Some(t) = task_name.filter(|s| !s.is_empty()) {
             args.push(t);
         }
-        let out = self.run_raw(&args, HOT_TIMEOUT)?;
-        if out.exit_code != 0 || out.stdout.trim().is_empty() {
+        let out = self.run_checked(&args, HOT_TIMEOUT)?;
+        if out.stdout.trim().is_empty() {
             return Ok((Vec::new(), out));
         }
         let entries = serde_json::from_str(&out.stdout)
@@ -242,15 +226,7 @@ impl MiseClient {
     // -------------------------------------------------------------------------
 
     pub fn tools_ls_with_output(&self) -> Result<(MiseToolsMap, MiseExecOutput)> {
-        let out = self.run_raw(&["ls", "--json"], HOT_TIMEOUT)?;
-        if out.exit_code != 0 {
-            bail!(
-                "`{}` exited {}: {}",
-                out.command_display,
-                out.exit_code,
-                out.stderr.trim()
-            );
-        }
+        let out = self.run_checked(&["ls", "--json"], HOT_TIMEOUT)?;
         if out.stdout.trim().is_empty() {
             return Ok((MiseToolsMap::new(), out));
         }
@@ -269,15 +245,7 @@ impl MiseClient {
 
     /// List only non-global tools using `--no-global` (never deprecated `--local`).
     pub fn tools_ls_no_global(&self) -> Result<(MiseToolsMap, MiseExecOutput)> {
-        let out = self.run_raw(&["ls", "--no-global", "--json"], HOT_TIMEOUT)?;
-        if out.exit_code != 0 {
-            bail!(
-                "`{}` exited {}: {}",
-                out.command_display,
-                out.exit_code,
-                out.stderr.trim()
-            );
-        }
+        let out = self.run_checked(&["ls", "--no-global", "--json"], HOT_TIMEOUT)?;
         if out.stdout.trim().is_empty() {
             return Ok((MiseToolsMap::new(), out));
         }
@@ -295,8 +263,8 @@ impl MiseClient {
     }
 
     pub fn registry_with_output(&self) -> Result<(Vec<RegistryEntry>, MiseExecOutput)> {
-        let out = self.run_raw(&["registry", "--json"], HOT_TIMEOUT)?;
-        if out.exit_code != 0 || out.stdout.trim().is_empty() {
+        let out = self.run_checked(&["registry", "--json"], HOT_TIMEOUT)?;
+        if out.stdout.trim().is_empty() {
             return Ok((Vec::new(), out));
         }
         let list =
@@ -313,15 +281,7 @@ impl MiseClient {
     }
 
     pub fn tool_versions_with_output(&self, tool: &str) -> Result<(Vec<String>, MiseExecOutput)> {
-        let out = self.run_raw(&["ls-remote", tool], SLOW_TIMEOUT)?;
-        if out.exit_code != 0 {
-            bail!(
-                "`{}` exited {}: {}",
-                out.command_display,
-                out.exit_code,
-                out.stderr.trim()
-            );
-        }
+        let out = self.run_checked(&["ls-remote", tool], SLOW_TIMEOUT)?;
         let versions = out
             .stdout
             .lines()
@@ -341,15 +301,7 @@ impl MiseClient {
     }
 
     pub fn outdated_with_output(&self) -> Result<(OutdatedMap, MiseExecOutput)> {
-        let out = self.run_raw(&["outdated", "--json"], SLOW_TIMEOUT)?;
-        if out.exit_code != 0 {
-            bail!(
-                "`{}` exited {}: {}",
-                out.command_display,
-                out.exit_code,
-                out.stderr.trim()
-            );
-        }
+        let out = self.run_checked(&["outdated", "--json"], SLOW_TIMEOUT)?;
         if out.stdout.trim().is_empty() {
             return Ok((OutdatedMap::new(), out));
         }
@@ -380,15 +332,7 @@ impl MiseClient {
     }
 
     pub fn lock_dry_run_with_output(&self) -> Result<(String, MiseExecOutput)> {
-        let out = self.run_raw(&["lock", "--dry-run"], SLOW_TIMEOUT)?;
-        if out.exit_code != 0 && out.stdout.trim().is_empty() {
-            bail!(
-                "`{}` exited {}: {}",
-                out.command_display,
-                out.exit_code,
-                out.stderr.trim()
-            );
-        }
+        let out = self.run_checked(&["lock", "--dry-run"], SLOW_TIMEOUT)?;
         let text = if out.stdout.trim().is_empty() {
             out.stderr.clone()
         } else {
@@ -406,15 +350,7 @@ impl MiseClient {
     // -------------------------------------------------------------------------
 
     pub fn env_extended_with_output(&self) -> Result<(MiseEnvExtendedMap, MiseExecOutput)> {
-        let out = self.run_raw(&["env", "--json-extended"], HOT_TIMEOUT)?;
-        if out.exit_code != 0 {
-            bail!(
-                "`{}` exited {}: {}",
-                out.command_display,
-                out.exit_code,
-                out.stderr.trim()
-            );
-        }
+        let out = self.run_checked(&["env", "--json-extended"], HOT_TIMEOUT)?;
         if out.stdout.trim().is_empty() {
             return Ok((MiseEnvExtendedMap::new(), out));
         }
@@ -432,11 +368,11 @@ impl MiseClient {
     }
 
     pub fn env_redacted_with_output(&self) -> Result<(BTreeSet<String>, MiseExecOutput)> {
-        let out = self.run_raw(&["env", "--redacted", "--json"], HOT_TIMEOUT)?;
-        if out.exit_code != 0 || out.stdout.trim().is_empty() {
-            return Ok((BTreeSet::new(), out));
-        }
-        let map: BTreeMap<String, String> = serde_json::from_str(&out.stdout).unwrap_or_default();
+        let (map, out): (BTreeMap<String, String>, _) = self.run_json(
+            &["env", "--redacted", "--json"],
+            HOT_TIMEOUT,
+            "mise env --redacted --json",
+        )?;
         Ok((map.into_keys().collect(), out))
     }
 
@@ -449,10 +385,7 @@ impl MiseClient {
     }
 
     pub fn env_paths_with_output(&self) -> Result<(Vec<String>, MiseExecOutput)> {
-        let out = self.run_raw(&["env", "--paths"], HOT_TIMEOUT)?;
-        if out.exit_code != 0 {
-            return Ok((Vec::new(), out));
-        }
+        let out = self.run_checked(&["env", "--paths"], HOT_TIMEOUT)?;
         let paths = parse_env_paths(&out.stdout);
         Ok((paths, out))
     }
@@ -466,8 +399,8 @@ impl MiseClient {
     }
 
     pub fn vars_with_output(&self) -> Result<(MiseVarsMap, MiseExecOutput)> {
-        let out = self.run_raw(&["vars", "--json"], HOT_TIMEOUT)?;
-        if out.exit_code != 0 || out.stdout.trim().is_empty() {
+        let out = self.run_checked(&["vars", "--json"], HOT_TIMEOUT)?;
+        if out.stdout.trim().is_empty() {
             return Ok((MiseVarsMap::new(), out));
         }
         let map =
@@ -488,8 +421,8 @@ impl MiseClient {
     // -------------------------------------------------------------------------
 
     pub fn config_ls_with_output(&self) -> Result<(Vec<ConfigFileEntry>, MiseExecOutput)> {
-        let out = self.run_raw(&["config", "ls", "--json"], HOT_TIMEOUT)?;
-        if out.exit_code != 0 || out.stdout.trim().is_empty() {
+        let out = self.run_checked(&["config", "ls", "--json"], HOT_TIMEOUT)?;
+        if out.stdout.trim().is_empty() {
             return Ok((Vec::new(), out));
         }
         let files =
@@ -506,10 +439,7 @@ impl MiseClient {
     }
 
     pub fn trust_show_with_output(&self) -> Result<(Vec<TrustEntry>, MiseExecOutput)> {
-        let out = self.run_raw(&["trust", "--show"], HOT_TIMEOUT)?;
-        if out.exit_code != 0 {
-            return Ok((Vec::new(), out));
-        }
+        let out = self.run_checked(&["trust", "--show"], HOT_TIMEOUT)?;
         let entries = parse_trust_show(&out.stdout);
         Ok((entries, out))
     }
@@ -523,8 +453,8 @@ impl MiseClient {
     }
 
     pub fn config_explain_with_output(&self) -> Result<(Vec<ConfigExplainItem>, MiseExecOutput)> {
-        let out = self.run_raw(&["config", "explain", "--json"], HOT_TIMEOUT)?;
-        if out.exit_code != 0 || out.stdout.trim().is_empty() {
+        let out = self.run_checked(&["config", "explain", "--json"], HOT_TIMEOUT)?;
+        if out.stdout.trim().is_empty() {
             return Ok((Vec::new(), out));
         }
         let items = serde_json::from_str(&out.stdout)
@@ -550,8 +480,8 @@ impl MiseClient {
     }
 
     pub fn settings_extended_with_output(&self) -> Result<(Vec<SettingEntry>, MiseExecOutput)> {
-        let out = self.run_raw(&["settings", "ls", "--json-extended"], HOT_TIMEOUT)?;
-        if out.exit_code != 0 || out.stdout.trim().is_empty() {
+        let out = self.run_checked(&["settings", "ls", "--json-extended"], HOT_TIMEOUT)?;
+        if out.stdout.trim().is_empty() {
             return Ok((Vec::new(), out));
         }
         let entries = parse_settings_extended_json(&out.stdout)?;
@@ -612,15 +542,7 @@ impl MiseClient {
         timeout: Duration,
         label: &str,
     ) -> Result<(T, MiseExecOutput)> {
-        let out = self.run_raw(args, timeout)?;
-        if out.exit_code != 0 {
-            bail!(
-                "`{}` exited {}: {}",
-                out.command_display,
-                out.exit_code,
-                out.stderr.trim()
-            );
-        }
+        let out = self.run_checked(args, timeout)?;
         let parsed = serde_json::from_str(&out.stdout)
             .with_context(|| format!("failed to parse `{label}`"))?;
         Ok((parsed, out))
@@ -656,6 +578,19 @@ impl MiseClient {
             out.exit_code,
             out.stderr.trim()
         );
+    }
+
+    fn run_checked(&self, args: &[&str], timeout: Duration) -> Result<MiseExecOutput> {
+        let out = self.run_raw(args, timeout)?;
+        if out.exit_code != 0 {
+            bail!(
+                "`{}` exited {}: {}",
+                out.command_display,
+                out.exit_code,
+                out.stderr.trim()
+            );
+        }
+        Ok(out)
     }
 
     pub fn run_raw(&self, args: &[&str], timeout: Duration) -> Result<MiseExecOutput> {

@@ -29,10 +29,6 @@ impl JobStatus {
     pub fn is_running(&self) -> bool {
         matches!(self, JobStatus::Running | JobStatus::Terminating)
     }
-
-    pub fn is_terminating(&self) -> bool {
-        matches!(self, JobStatus::Terminating)
-    }
 }
 
 /// Single streamed output line from a job (preserving whether it came from stderr and `\r` overwrite).

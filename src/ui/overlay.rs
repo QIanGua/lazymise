@@ -272,7 +272,10 @@ fn render_usage_stats_modal(
 
     let block = modal_block(
         "Usage Frequency Stats (`lazymise stats`)",
-        "Tab/1-3: scope  j/k: scroll  c: reset scope  Esc: close",
+        state
+            .stats
+            .persistence_warning()
+            .unwrap_or("Tab/1-3: scope  j/k: scroll  c: reset scope  Esc: close"),
         theme::border(true),
     );
     let inner = block.inner(modal);
@@ -1100,6 +1103,15 @@ fn render_task_args_form(
     layout_map: &mut LayoutMap,
 ) {
     let area = frame.area();
+    let preview = match focus.build_args(fields, &extra_args.value) {
+        Ok(args) => state.format_mise_command(&crate::runner::BackgroundRunner::task_args(
+            task_name.into(),
+            args,
+            force,
+        )),
+        Err((_, message)) => message,
+    };
+    let fields = focus.active_fields(fields);
     let desired_h = (fields.len() as u16 * 2 + 13).clamp(13, 26);
     let modal = centered_rect(area, 80, desired_h);
     layout_map.overlay_area = Some(modal);
@@ -1107,8 +1119,8 @@ fn render_task_args_form(
 
     let mode_tag = if background { "BG" } else { "FG" };
     let force_tag = if force { " --force" } else { "" };
-    let footer = if fields.is_empty() && !recent_args.is_empty() {
-        "↑/↓: recent  Ctrl-b: bg/fg  Ctrl-f: force  Enter: run  Esc: cancel"
+    let footer = if !recent_args.is_empty() {
+        "Tab: fields  ↑/↓ on args: history  Ctrl-b: bg/fg  Ctrl-f: force  Enter: run"
     } else {
         "Tab/↑↓: fields  Space/←→: toggle  Ctrl-f: force  Enter: run  Esc: cancel"
     };
@@ -1221,7 +1233,7 @@ fn render_task_args_form(
         lines.push(Line::from(row_spans));
     }
 
-    let extra_focused = matches!(focus, ArgsFocus::ExtraArgs { .. });
+    let extra_focused = !matches!(focus, ArgsFocus::Field(_));
     let mut extra_spans = vec![
         Span::styled(
             if extra_focused { "▸ " } else { "  " },
@@ -1231,12 +1243,22 @@ fn render_task_args_form(
                 theme::muted()
             },
         ),
-        Span::styled(format!(" {:<16} ", "Extra args"), theme::primary()),
+        Span::styled(
+            format!(
+                " {:<16} ",
+                if matches!(focus, ArgsFocus::History(_)) {
+                    "Full args"
+                } else {
+                    "Extra args"
+                }
+            ),
+            theme::primary(),
+        ),
         Span::styled("[", theme::subtle()),
     ];
     extra_spans.extend(text_input_spans(
         extra_args,
-        if fields.is_empty() && !recent_args.is_empty() {
+        if extra_focused && !recent_args.is_empty() {
             "type args or press ↑/↓ to recall recent…"
         } else {
             "optional extra CLI args…"
@@ -1260,7 +1282,7 @@ fn render_task_args_form(
                 theme::muted(),
             ),
         ]));
-    } else if fields.is_empty() && !recent_args.is_empty() {
+    } else if extra_focused && !recent_args.is_empty() {
         lines.push(Line::from(""));
         lines.push(Line::from(vec![
             Span::styled("  Recent: ", theme::muted()),
@@ -1272,19 +1294,6 @@ fn render_task_args_form(
                 theme::accent(),
             ),
         ]));
-    }
-
-    let mut task_args = Vec::new();
-    for f in fields {
-        f.append_cli_args(&mut task_args);
-    }
-    let extra_only = task_args.is_empty();
-    let args = crate::runner::BackgroundRunner::task_args(task_name.into(), task_args, force);
-    let extra = extra_args.value.trim();
-    let mut preview = state.format_mise_command(&args);
-    if !extra.is_empty() {
-        preview.push_str(if extra_only { " -- " } else { " " });
-        preview.push_str(extra);
     }
 
     lines.push(Line::from(""));
@@ -1755,7 +1764,9 @@ fn render_env_set_form(
         Span::styled(format!("{:<10} ", "VALUE"), theme::accent()),
         Span::styled("[", theme::subtle()),
     ];
-    if sensitive && !value.value.is_empty() && (!mode.is_edit() || !state.is_env_revealed(key_str))
+    if !value.value.is_empty()
+        && (!state.env_ready()
+            || (sensitive && (!mode.is_edit() || !state.is_env_revealed(key_str))))
     {
         val_row.push(Span::styled("••••••••", theme::muted()));
     } else {
@@ -1790,27 +1801,21 @@ fn render_env_set_form(
     ]);
 
     let mut lines = vec![Line::from(key_row), Line::from(val_row), target_row];
-    if sensitive {
-        if target_file == "mise.local.toml" {
-            lines.push(Line::from(vec![
-                Span::styled(format!("  {} ", glyphs::OK), theme::success()),
-                Span::styled(
-                    "Sensitive key detected — targeted to `mise.local.toml` (gitignored).",
-                    theme::success(),
-                ),
-            ]));
-        } else {
-            lines.push(Line::from(vec![
-                Span::styled(format!("  {} ", glyphs::LOCK), theme::warning()),
-                Span::styled(
-                    "Sensitive key detected — press Ctrl-t to target `mise.local.toml`.",
-                    theme::warning(),
-                ),
-            ]));
-        }
+    if !state.env_ready() {
+        lines.push(Line::from(Span::styled(
+            "  Redaction data unavailable. Wait or reload before saving.",
+            theme::warning(),
+        )));
+    } else if sensitive {
+        lines.push(Line::from(Span::styled(
+            format!("  {} Sensitive key · Target: {target_file}", glyphs::LOCK),
+            theme::warning(),
+        )));
     }
 
-    if let Some(target) = target {
+    if state.env_ready()
+        && let Some(target) = target
+    {
         let cmd_preview = state.format_mise_command_safe(&mode.set_args(target, &value.value));
         lines.push(Line::from(""));
         lines.push(Line::from(vec![
@@ -1986,7 +1991,11 @@ fn render_template_scaffold(frame: &mut Frame, state: &AppState, layout_map: &mu
     let (selected_template, background, return_to_generate) =
         (*selected_template, *background, *return_to_generate);
     let area = frame.area();
-    let modal = centered_rect(area, 88, 22);
+    let modal = centered_rect(
+        area,
+        88u16.saturating_add(state.workdir.as_os_str().len() as u16),
+        22,
+    );
     layout_map.overlay_area = Some(modal);
     frame.render_widget(Clear, modal);
 

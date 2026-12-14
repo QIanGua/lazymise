@@ -1100,7 +1100,13 @@ mod tests {
         state.active_panel = Panel::Tools;
         state.tools_vm.outdated.clear();
         state.tools_vm.audit = Some(AuditReport::default());
+        state.tools_vm.lock_preview = Some(String::new());
         for (domain, view, success) in [
+            (
+                Domain::LockDryRun,
+                ToolSubView::Lock,
+                "Lockfile is already up to date",
+            ),
             (
                 Domain::Audit,
                 ToolSubView::Audit,
@@ -1114,6 +1120,11 @@ mod tests {
         ] {
             state.tool_subview = view;
             state.domain_states.mark_loading(domain, 1);
+            let (frame, _) = render_to_string(&mut state, 140, 40);
+            assert!(!frame.contains(success));
+            state
+                .domain_states
+                .finish(domain, None, 1, Some("unavailable".into()));
             let (frame, _) = render_to_string(&mut state, 140, 40);
             assert!(!frame.contains(success));
         }

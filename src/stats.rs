@@ -318,10 +318,11 @@ pub struct UsageTracker {
 impl UsageTracker {
     /// In-memory tracker (used by default in `AppState::new` and offline tests; never writes disk).
     pub fn in_memory(workdir: &Path) -> Self {
+        let key = normalize_project_key(workdir);
         Self {
-            project_key: normalize_project_key(workdir),
+            enabled: key.is_some() && !stats_disabled_by_env(),
+            project_key: key.unwrap_or_default(),
             persist_path: None,
-            enabled: !stats_disabled_by_env(),
             base: UsageStore::default(),
             pending: UsageStore::default(),
         }
@@ -329,11 +330,20 @@ impl UsageTracker {
 
     pub fn enable_persistence(&mut self, path: PathBuf) -> Result<()> {
         if self.enabled {
-            let loaded = UsageStore::load_from(&path);
+            self.base = UsageStore::load_from(&path)?;
             self.persist_path = Some(path);
-            self.base = loaded?;
         }
         Ok(())
+    }
+
+    pub fn persistence_warning(&self) -> Option<&'static str> {
+        if !self.enabled {
+            Some("Usage stats disabled")
+        } else if self.persist_path.is_none() {
+            Some("Persistence unavailable · session only")
+        } else {
+            None
+        }
     }
 
     pub fn project_key(&self) -> &str {
@@ -383,12 +393,13 @@ impl UsageTracker {
 
     /// Reset either all stats or only the current project's stats (persisting immediately if enabled).
     pub fn reset_scope(&mut self, current_project_only: bool) -> Result<()> {
+        anyhow::ensure!(self.enabled, "usage stats disabled");
+        let path = self
+            .persist_path
+            .as_ref()
+            .context("usage stats persistence unavailable")?;
         let project = current_project_only.then_some(self.project_key.as_str());
-        if let Some(path) = &self.persist_path {
-            self.base = UsageStore::reset_at(path, project)?;
-        } else {
-            self.base.reset(project);
-        }
+        self.base = UsageStore::reset_at(path, project)?;
         self.pending.reset(project);
         Ok(())
     }
@@ -408,23 +419,25 @@ impl UsageTracker {
 }
 
 /// Resolve default usage stats path (`LAZYMISE_STATS_PATH` > `$XDG_STATE_HOME/lazymise/usage.json` > `~/.local/state/lazymise/usage.json`).
-pub fn default_stats_path() -> PathBuf {
-    if let Ok(explicit) = std::env::var("LAZYMISE_STATS_PATH")
-        && !explicit.trim().is_empty()
+pub fn default_stats_path() -> Result<PathBuf> {
+    if let Some(explicit) = std::env::var_os("LAZYMISE_STATS_PATH")
+        .filter(|v| v.to_str().is_none_or(|s| !s.trim().is_empty()))
     {
-        return PathBuf::from(explicit);
+        return Ok(PathBuf::from(explicit));
     }
-    if let Ok(xdg) = std::env::var("XDG_STATE_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return PathBuf::from(xdg).join("lazymise").join("usage.json");
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home)
-        .join(".local")
-        .join("state")
-        .join("lazymise")
-        .join("usage.json")
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join(".local/state"))
+        })
+        .context(
+            "usage stats persistence unavailable: set LAZYMISE_STATS_PATH, XDG_STATE_HOME or HOME",
+        )?;
+    Ok(base.join("lazymise/usage.json"))
 }
 
 pub fn stats_disabled_by_env() -> bool {
@@ -433,13 +446,15 @@ pub fn stats_disabled_by_env() -> bool {
 
 /// Normalize a project directory path into a stable canonical key.
 #[allow(clippy::disallowed_methods)] // explicit I/O boundary
-pub fn normalize_project_key(workdir: &Path) -> String {
+pub fn normalize_project_key(workdir: &Path) -> Option<String> {
+    workdir.to_str()?;
     #[cfg(test)]
     crate::render_contract::record_io();
     fs::canonicalize(workdir)
         .unwrap_or_else(|_| workdir.to_path_buf())
-        .display()
-        .to_string()
+        .into_os_string()
+        .into_string()
+        .ok()
 }
 
 /// Extract a normalized, secret-free `mise` feature name from CLI args
@@ -479,7 +494,9 @@ pub fn format_cli_report(
     let mut out = String::new();
 
     if let Some(proj) = project_filter {
-        let key = normalize_project_key(proj);
+        let Some(key) = normalize_project_key(proj) else {
+            return "Project path is not UTF-8\n".into();
+        };
         out.push_str(&format!("lazymise usage stats — project: {key}\n"));
         out.push_str("====================================================================\n");
         let Some(scope) = store.projects.get(&key) else {
@@ -647,6 +664,17 @@ mod tests {
     }
 
     #[test]
+    fn review_reset_requires_enabled_persistence() {
+        let mut tracker = UsageTracker::in_memory(Path::new("."));
+        for enabled in [false, true] {
+            tracker.enabled = enabled;
+            assert!(tracker.persistence_warning().is_some());
+            assert!(tracker.reset_scope(false).is_err());
+            assert!(tracker.reset_scope(true).is_err());
+        }
+    }
+
+    #[test]
     fn merges_concurrent_sessions_and_persists_per_project_and_global_stats() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -747,7 +775,7 @@ mod tests {
         let store = UsageStore::load_from(&path).unwrap();
         assert_eq!(store.global.tasks["shared"].count, 72);
         assert_eq!(
-            store.projects[&normalize_project_key(&root)].total_events,
+            store.projects[&normalize_project_key(&root).unwrap()].total_events,
             72
         );
         assert_eq!(

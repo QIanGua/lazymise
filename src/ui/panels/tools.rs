@@ -768,6 +768,14 @@ fn build_lock_lines(state: &AppState, width: usize) -> Vec<Line<'static>> {
         return lines;
     }
 
+    if let Some(error) = state.domain_error(Domain::LockDryRun) {
+        lines.push(Line::from(Span::styled(
+            format!("  Lock preview failed: {error}"),
+            theme::danger(),
+        )));
+        return lines;
+    }
+
     let Some(preview) = state.tools_vm.lock_preview.as_deref() else {
         lines.extend(empty_state_lines(
             "Lockfile Preview Ready",

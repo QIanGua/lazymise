@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,6 +9,10 @@ use crate::action::{Domain, ProfileSpec};
 use crate::events::{AppEvent, CommandLogEntry, CommandSource, MiseDataEvent, MisePayload};
 use crate::mise::{MiseClient, MiseExecOutput};
 use crate::model::template::discover_templates;
+
+fn query_result<T>(result: thread::Result<anyhow::Result<T>>) -> anyhow::Result<T> {
+    result.map_err(|_| anyhow::anyhow!("mise query thread panicked"))?
+}
 
 /// Non-blocking, generation-aware asynchronous loader for `mise` CLI domains.
 ///
@@ -539,30 +542,21 @@ impl MiseLoader {
             client.build_args(&["env", "--json-extended"]).join(" ")
         );
 
-        let (ext_res, redacted_res, paths_res, vars_res) = thread::scope(|s| {
-            let h_ext = s.spawn(|| client.env_extended_with_output());
-            let h_redacted = s.spawn(|| client.env_redacted());
-            let h_paths = s.spawn(|| client.env_paths());
-            let h_vars = s.spawn(|| client.vars());
-            (
-                h_ext.join(),
-                h_redacted.join(),
-                h_paths.join(),
-                h_vars.join(),
-            )
+        let env = thread::scope(|s| -> anyhow::Result<_> {
+            let extended = s.spawn(|| client.env_extended_with_output());
+            let redacted = s.spawn(|| client.env_redacted());
+            let paths = s.spawn(|| client.env_paths());
+            let vars = s.spawn(|| client.vars());
+            Ok((
+                query_result(extended.join())?,
+                query_result(redacted.join())?,
+                query_result(paths.join())?,
+                query_result(vars.join())?,
+            ))
         });
 
-        let ext_res = match ext_res {
-            Ok(r) => r,
-            Err(_) => Err(anyhow::anyhow!("env loader thread panicked")),
-        };
-
-        match ext_res {
-            Ok((extended, out)) => {
-                let redacted_keys: BTreeSet<String> =
-                    redacted_res.ok().and_then(Result::ok).unwrap_or_default();
-                let paths = paths_res.ok().and_then(Result::ok).unwrap_or_default();
-                let vars = vars_res.ok().and_then(Result::ok).unwrap_or_default();
+        match env {
+            Ok(((extended, out), redacted_keys, paths, vars)) => {
                 let summary = Some(format!("{} vars, {} paths", extended.len(), paths.len()));
                 let log =
                     out.to_log_entry_with_summary(self.log_id(), CommandSource::Internal, summary);
@@ -592,20 +586,14 @@ impl MiseLoader {
             client.build_args(&["config", "ls", "--json"]).join(" ")
         );
 
-        let (cfg_res, trust_res) = thread::scope(|s| {
-            let h_cfg = s.spawn(|| client.config_ls_with_output());
-            let h_trust = s.spawn(|| client.trust_show());
-            (h_cfg.join(), h_trust.join())
+        let config = thread::scope(|s| -> anyhow::Result<_> {
+            let files = s.spawn(|| client.config_ls_with_output());
+            let trust = s.spawn(|| client.trust_show());
+            Ok((query_result(files.join())?, query_result(trust.join())?))
         });
 
-        let cfg_res = match cfg_res {
-            Ok(r) => r,
-            Err(_) => Err(anyhow::anyhow!("config loader thread panicked")),
-        };
-
-        match cfg_res {
-            Ok((files, out)) => {
-                let trust = trust_res.ok().and_then(Result::ok).unwrap_or_default();
+        match config {
+            Ok(((files, out), trust)) => {
                 let summary = Some(format!("{} configs", files.len()));
                 let log =
                     out.to_log_entry_with_summary(self.log_id(), CommandSource::Internal, summary);

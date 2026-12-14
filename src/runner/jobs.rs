@@ -330,6 +330,7 @@ impl BackgroundRunner {
                         unreachable!()
                     };
                     *phase = JobPhase::Terminating { pid };
+                    send_process_group_signal(pid, SignalKind::Term);
                     (KillOutcome::SentSigterm, Some(pid))
                 }
                 Some(phase @ JobPhase::Spawning) => {
@@ -347,7 +348,6 @@ impl BackgroundRunner {
             let _ = self
                 .tx
                 .send(AppEvent::Runner(RunnerEvent::Terminating { job_id }));
-            send_process_group_signal(pid, SignalKind::Term);
             schedule_sigkill_escalation(Arc::clone(&self.active_jobs), job_id, pid);
         }
 
@@ -365,34 +365,20 @@ impl BackgroundRunner {
     /// Terminate all active background jobs synchronously (called on clean shutdown or `Drop`)
     /// so no child process trees survive as orphans.
     pub fn kill_all(&self) {
-        let pids_to_term: Vec<u32> = {
+        {
             let Ok(mut map) = self.active_jobs.lock() else {
                 return;
             };
-            if map.is_empty() {
-                return;
-            }
-            let mut pids = Vec::new();
             for phase in map.values_mut() {
                 match *phase {
                     JobPhase::Running { pid } => {
                         *phase = JobPhase::Terminating { pid };
-                        pids.push(pid);
+                        send_process_group_signal(pid, SignalKind::Term);
                     }
-                    JobPhase::Spawning => {
-                        *phase = JobPhase::CancelledBeforeSpawn;
-                    }
-                    JobPhase::Terminating { pid } => {
-                        pids.push(pid);
-                    }
-                    JobPhase::CancelledBeforeSpawn => {}
+                    JobPhase::Spawning => *phase = JobPhase::CancelledBeforeSpawn,
+                    JobPhase::Terminating { .. } | JobPhase::CancelledBeforeSpawn => {}
                 }
             }
-            pids
-        };
-
-        for pid in pids_to_term {
-            send_process_group_signal(pid, SignalKind::Term);
         }
 
         let deadline = Instant::now() + SIGKILL_GRACE;
@@ -403,15 +389,10 @@ impl BackgroundRunner {
             thread::sleep(KILL_POLL_INTERVAL);
         }
 
-        let remaining: Vec<u32> = {
-            let Ok(map) = self.active_jobs.lock() else {
-                return;
-            };
-            map.values().filter_map(|p| p.pid()).collect()
-        };
-
-        for pid in remaining {
-            send_process_group_signal(pid, SignalKind::Kill);
+        if let Ok(map) = self.active_jobs.lock() {
+            for pid in map.values().filter_map(|p| p.pid()) {
+                send_process_group_signal(pid, SignalKind::Kill);
+            }
         }
 
         let reap_deadline = Instant::now() + Duration::from_millis(150);
@@ -445,10 +426,18 @@ fn remove_active_job(
     active_jobs: &Arc<Mutex<HashMap<JobId, JobPhase>>>,
     job_id: JobId,
 ) -> Option<JobPhase> {
-    active_jobs
-        .lock()
-        .ok()
-        .and_then(|mut map| map.remove(&job_id))
+    loop {
+        let mut map = active_jobs.lock().ok()?;
+        #[cfg(unix)]
+        if let Some(JobPhase::Terminating { pid }) = map.get(&job_id)
+            && unsafe { libc::kill(-(*pid as libc::pid_t), 0) } == 0
+        {
+            drop(map);
+            thread::sleep(KILL_POLL_INTERVAL);
+            continue;
+        }
+        return map.remove(&job_id);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -471,11 +460,7 @@ fn send_process_group_signal(pid: u32, kind: SignalKind) {
     };
     // SAFETY: sending a signal to the dedicated process group `-raw_pid` created via `setsid()`.
     unsafe {
-        let rc = libc::kill(-raw_pid, sig);
-        if rc != 0 {
-            // Fallback to direct pid if process group already dissolved.
-            let _ = libc::kill(raw_pid, sig);
-        }
+        libc::kill(-raw_pid, sig);
     }
 }
 
@@ -500,12 +485,9 @@ fn schedule_sigkill_escalation(
             }
             thread::sleep(KILL_POLL_INTERVAL);
         }
-        let still_terminating = active_jobs
-            .lock()
-            .ok()
-            .and_then(|m| m.get(&job_id).copied())
-            == Some(JobPhase::Terminating { pid });
-        if still_terminating {
+        if let Ok(map) = active_jobs.lock()
+            && map.get(&job_id) == Some(&JobPhase::Terminating { pid })
+        {
             send_process_group_signal(pid, SignalKind::Kill);
         }
     });
@@ -895,6 +877,49 @@ mod tests {
             dead,
             "grandchild process {child_pid} must not survive as orphan"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_termination_reaps_redirected_child_after_leader_exits() {
+        for shutdown in [false, true] {
+            let (tx, rx) = mpsc::channel();
+            let runner = BackgroundRunner::new(tx);
+            let id = runner.spawn_command(
+                std::env::temp_dir(),
+                "sh".into(),
+                vec![
+                    "-c".into(),
+                    r#"sh -c 'trap "" TERM; echo $$; exec sleep 10 >/dev/null 2>&1' & wait"#.into(),
+                ],
+                vec![],
+            );
+            let child = loop {
+                if let AppEvent::Runner(RunnerEvent::Output { line, .. }) =
+                    rx.recv_timeout(Duration::from_secs(3)).unwrap()
+                {
+                    break line.text.trim().parse::<libc::pid_t>().unwrap();
+                }
+            };
+            if shutdown {
+                drop(runner);
+            } else {
+                assert!(runner.kill_job(id));
+                loop {
+                    if let AppEvent::Runner(RunnerEvent::Finished { killed, .. }) =
+                        rx.recv_timeout(Duration::from_secs(3)).unwrap()
+                    {
+                        assert!(killed);
+                        break;
+                    }
+                }
+            }
+            assert_eq!(unsafe { libc::kill(child, 0) }, -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH)
+            );
+        }
     }
 
     #[cfg(unix)]
