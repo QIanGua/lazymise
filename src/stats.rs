@@ -800,8 +800,8 @@ mod tests {
             tracker.enable_persistence(root.join("usage.json")).unwrap();
             for _ in 0..12 {
                 tracker.record_task("shared");
-                tracker.flush().unwrap();
             }
+            tracker.flush().unwrap();
             return;
         }
         let root = std::env::temp_dir().join(format!(
