@@ -351,10 +351,15 @@ fn handle_foreground(
     input_handle.pause();
 
     let result = match &req {
-        ForegroundRequest::RunTask { name, args, force } => {
+        ForegroundRequest::RunTask {
+            name,
+            args,
+            force,
+            scaffold,
+        } => {
             let mise_args = BackgroundRunner::task_args(name.clone(), args.clone(), *force);
             let full = BackgroundRunner::build_mise_args(&workdir, &profile, &mise_args);
-            let display = app.state.task_display_args(name, args, *force);
+            let display = app.state.task_display_args(name, args, *force, *scaffold);
             let display = BackgroundRunner::build_mise_args(&workdir, &profile, &display);
             run_foreground(terminal, &workdir, "mise", &full, &display, true, true)
                 .map(|(code, ms)| (code, ms, false))

@@ -2326,6 +2326,127 @@ fn task_rerun_restores_template_and_redraws_before_confirmation() {
             assert!(app.state.pending_foreground().is_none());
             app.handle_event(key(KeyCode::Esc));
         }
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation: app.state.generation,
+            domain: Domain::Templates,
+            payload: MisePayload::Templates(vec![]),
+            log_entry: None,
+        }));
+        for panel in ['1', '5'] {
+            app.handle_event(key(KeyCode::Char(panel)));
+            app.handle_event(key(KeyCode::Char('r')));
+            assert!(matches!(app.state.overlay, Overlay::None));
+            let frame = render_frame(&mut app, 160, 40);
+            assert!(frame.contains("Re-enter task arguments in Tasks (A)"));
+            assert_eq!(app.state.jobs.len(), 1);
+            assert!(app.state.pending_foreground().is_none());
+        }
+    }
+}
+
+#[test]
+fn task_rerun_keeps_plain_new_invocations_after_templates_appear() {
+    if run_isolated() {
+        return;
+    }
+    for background in [true, false] {
+        for args in [
+            &[][..],
+            &["rust-cli", "my-app"],
+            &["rust-cli", "my-app", "--dry-run"],
+        ] {
+            let (mut app, rx) = make_offline_app(Panel::Tasks);
+            seed_full_workspace(&mut app);
+            let templates = std::mem::take(&mut app.state.templates);
+            let task = MiseTask {
+                name: "new".into(),
+                global: true,
+                ..Default::default()
+            };
+            app.state.task_info_cache.insert("new".into(), task.clone());
+            app.state.tasks = vec![task];
+            app.state.collapsed_groups.clear();
+            app.state.rebuild_task_rows();
+            app.state.list_states.tasks.select(Some(1));
+            app.handle_event(key(KeyCode::Char('A')));
+            send_str(&mut app, &args.join(" "));
+            if !background {
+                app.handle_event(ctrl('b'));
+            }
+            app.handle_event(key(KeyCode::Enter));
+            let mut expected = vec!["run", "new"];
+            if !args.is_empty() {
+                expected.push("--");
+                expected.extend_from_slice(args);
+            }
+            let check_run = |app: &mut App| {
+                assert!(matches!(app.state.overlay, Overlay::None));
+                if background {
+                    assert_run(app, &rx, "new", &expected);
+                } else {
+                    let request = app.state.take_foreground_request().unwrap();
+                    assert!(matches!(
+                        &request,
+                        ForegroundRequest::RunTask { name, args: actual, force: false, .. }
+                            if name == "new" && actual.as_slice() == args
+                    ));
+                    app.record_foreground_result(&request, 0, 1, false);
+                }
+            };
+            check_run(&mut app);
+            app.handle_event(AppEvent::MiseData(MiseDataEvent {
+                generation: app.state.generation,
+                domain: Domain::Templates,
+                payload: MisePayload::Templates(templates),
+                log_entry: None,
+            }));
+            for panel in ['1', '5', '1'] {
+                app.handle_event(key(KeyCode::Char(panel)));
+                app.state.list_states.jobs.select(Some(0));
+                app.handle_event(key(KeyCode::Char('r')));
+                check_run(&mut app);
+            }
+        }
+    }
+}
+
+#[test]
+fn task_rerun_distinguishes_failed_env_from_pending_env() {
+    if run_isolated() {
+        return;
+    }
+    let (mut app, rx) = make_offline_app(Panel::Tasks);
+    seed_full_workspace(&mut app);
+    app.state.tasks = vec![app.state.current_task("deploy").unwrap().clone()];
+    app.state.rebuild_task_rows();
+    app.state.list_states.tasks.select(Some(1));
+    send_str(&mut app, "Aprod");
+    app.handle_event(key(KeyCode::Enter));
+    assert_run(&app, &rx, "deploy", &["run", "deploy", "--", "prod"]);
+    for panel in ['1', '5'] {
+        app.handle_event(key(KeyCode::Char(panel)));
+        app.state.list_states.jobs.select(Some(0));
+        let generation = app.state.generation;
+        app.state.domain_states.mark_loading(Domain::Env, generation);
+        app.handle_event(key(KeyCode::Char('r')));
+        assert!(render_frame(&mut app, 160, 40).contains("press r again"));
+        assert_eq!(app.state.jobs.len(), 1);
+        assert!(app.state.pending_foreground().is_none());
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation,
+            domain: Domain::Env,
+            payload: MisePayload::Error {
+                target: None,
+                message: "Env unavailable".into(),
+            },
+            log_entry: None,
+        }));
+        app.handle_event(key(KeyCode::Char('r')));
+        let toast = &app.state.active_toast().unwrap().message;
+        assert!(toast.contains("Reload (R)") && toast.contains("Tasks (A)"));
+        assert_eq!(app.state.jobs.len(), 1);
+        assert!(app.state.pending_foreground().is_none());
+        assert!(matches!(app.state.overlay, Overlay::None));
     }
 }
 
@@ -2633,6 +2754,7 @@ fn review_failed_lists_and_cross_profile_jobs_cannot_launch() {
             name: "check".into(),
             args: vec![],
             force: false,
+            scaffold: false,
         },
         0,
         1,
@@ -3265,6 +3387,7 @@ fn review_task_secret_history_and_command_displays() {
             name: "publish".into(),
             args: vec!["--api-key=fixture-value".into()],
             force: true,
+            scaffold: false,
         },
         0,
         1,
@@ -3367,6 +3490,7 @@ fn review_task_privacy_when_metadata_is_pending_or_invalidated() {
             name: "ship".into(),
             args: vec!["--custom-value".into(), "private-fixture".into()],
             force: false,
+            scaffold: false,
         },
         0,
         1,

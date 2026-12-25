@@ -2039,6 +2039,7 @@ mod tests {
                 name: "ship".into(),
                 args: vec![],
                 force: false,
+                scaffold: false,
             },
             0,
             15,

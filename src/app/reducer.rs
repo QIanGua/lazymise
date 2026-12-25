@@ -831,15 +831,7 @@ pub fn apply_action(
         | Action::TaskRunWithArgs
         | Action::TaskRunForce => {
             if let Some(task) = state.selected_task().cloned() {
-                start_task(
-                    state,
-                    loader,
-                    runner,
-                    &task,
-                    action != Action::TaskRunForeground,
-                    action == Action::TaskRunForce,
-                    action == Action::TaskRunWithArgs,
-                );
+                start_task(state, loader, runner, &task, action);
             } else if matches!(
                 action,
                 Action::TaskRunForeground | Action::TaskRunBackground
@@ -1752,6 +1744,7 @@ pub fn execute_confirmed(state: &mut AppState, action: ConfirmAction, runner: &B
                     vec![template, name],
                     background,
                     force,
+                    true,
                 ),
                 Err(reason) => state.push_toast(ToastLevel::Warning, reason),
             }
@@ -1768,6 +1761,7 @@ pub fn launch_task_execution(
     extra_args: Vec<String>,
     background: bool,
     force: bool,
+    scaffold: bool,
 ) {
     if state
         .current_task(&task_name)
@@ -1780,7 +1774,7 @@ pub fn launch_task_execution(
         return;
     }
     let background = background && !state.task_requires_tty(&task_name);
-    let replay = state.task_replay(&task_name, &extra_args, background, force);
+    let replay = state.task_replay(&task_name, &extra_args, background, force, scaffold);
     state.last_task = Some(LastTask {
         name: task_name.clone(),
         replay: Some(replay.clone()),
@@ -1792,12 +1786,13 @@ pub fn launch_task_execution(
             name: task_name,
             args: extra_args,
             force,
+            scaffold,
         });
         state.dirty = true;
         return;
     }
 
-    let cmd_args = state.task_display_args(&task_name, &extra_args, force);
+    let cmd_args = state.task_display_args(&task_name, &extra_args, force, scaffold);
     let cmd_display = state.format_mise_command(&cmd_args);
     let job_id = runner.spawn_mise_task(
         state.workdir.clone(),
@@ -3067,7 +3062,7 @@ fn rerun_task(
     }) = replay
     else {
         // Watches still use the normal task entry point.
-        start_task(state, loader, runner, &task, true, false, false);
+        start_task(state, loader, runner, &task, Action::TaskRunBackground);
         return;
     };
     if profile != state.profile {
@@ -3081,47 +3076,77 @@ fn rerun_task(
         state.push_toast(ToastLevel::Warning, "Re-enter task arguments in Tasks (A).");
         return;
     };
-    if args.is_empty() {
-        start_task(state, loader, runner, &task, background, force, false);
+    if !scaffold && args.is_empty() {
+        start_plain_task(state, loader, runner, &task, background, force, false);
         return;
     }
-    if !state.task_args_visible(&name, &args) {
-        if state.argument_metadata_ready(&name) {
-            state.push_toast(ToastLevel::Warning, "Re-enter task arguments in Tasks (A).");
-        } else {
-            if !state.task_argument_definition_ready(&name) {
-                request_target(state, loader, Domain::TaskInfo, &name);
-            }
-            state.push_toast(
-                ToastLevel::Info,
-                "Wait for task and Env data, then press r again.",
-            );
+    if state.domain_error(Domain::Env).is_some() {
+        state.push_toast(
+            ToastLevel::Warning,
+            "Env failed. Reload (R) or re-enter arguments in Tasks (A).",
+        );
+        return;
+    }
+    let needs_info = if scaffold {
+        state.task_definition_unresolved(&task)
+    } else {
+        !state.task_argument_definition_ready(&name)
+    };
+    if needs_info || !state.env_ready() {
+        if needs_info {
+            request_target(state, loader, Domain::TaskInfo, &name);
         }
+        state.push_toast(
+            ToastLevel::Info,
+            "Wait for task and Env data, then press r again.",
+        );
         return;
     }
-    if scaffold || should_open_template_scaffold(state, &task) {
-        if let [template, name] = args.as_slice() {
-            open_template_scaffold(state, Some(template), background, force);
-            if let Overlay::TemplateScaffold {
-                project_name,
-                validation,
-                return_to_generate,
-                ..
-            } = &mut state.overlay
-            {
-                *project_name = TextInput::new(name);
-                *validation = validate_scaffold_project_name(&state.workdir, name);
-                *return_to_generate = false;
-            }
-        } else {
-            open_template_scaffold(state, None, background, force);
+    if !state.task_args_visible(&name, &args, scaffold) {
+        state.push_toast(ToastLevel::Warning, "Re-enter task arguments in Tasks (A).");
+    } else if !scaffold {
+        launch_task_execution(state, runner, name, args, background, force, false);
+    } else if let [template, project] = args.as_slice() {
+        open_template_scaffold(state, Some(template), background, force);
+        if let Overlay::TemplateScaffold {
+            project_name,
+            validation,
+            return_to_generate,
+            ..
+        } = &mut state.overlay
+        {
+            *project_name = TextInput::new(project);
+            *validation = validate_scaffold_project_name(&state.workdir, project);
+            *return_to_generate = false;
         }
-        return;
     }
-    launch_task_execution(state, runner, name, args, background, force);
 }
 
 fn start_task(
+    state: &mut AppState,
+    loader: &MiseLoader,
+    runner: &BackgroundRunner,
+    task: &MiseTask,
+    action: Action,
+) {
+    let background = action != Action::TaskRunForeground;
+    let force = action == Action::TaskRunForce;
+    if should_open_template_scaffold(state, task) {
+        open_template_scaffold(state, None, background, force);
+    } else {
+        start_plain_task(
+            state,
+            loader,
+            runner,
+            task,
+            background,
+            force,
+            action == Action::TaskRunWithArgs,
+        );
+    }
+}
+
+fn start_plain_task(
     state: &mut AppState,
     loader: &MiseLoader,
     runner: &BackgroundRunner,
@@ -3131,9 +3156,7 @@ fn start_task(
     with_args: bool,
 ) {
     let info = state.task_info_cache.get(&task.name).unwrap_or(task);
-    if should_open_template_scaffold(state, task) {
-        open_template_scaffold(state, None, background, force);
-    } else if state.task_definition_unresolved(task)
+    if state.task_definition_unresolved(task)
         || with_args
         || info
             .usage_spec
@@ -3150,6 +3173,7 @@ fn start_task(
             Vec::new(),
             background,
             force,
+            false,
         );
     }
 }

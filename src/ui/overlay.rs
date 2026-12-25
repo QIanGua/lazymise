@@ -1145,7 +1145,8 @@ fn render_task_args_form(
             if state.current_task(task_name).is_none() {
                 Err((focus, "Waiting for current task list".into()))
             } else {
-                Ok(state.format_mise_command(&state.task_display_args(task_name, &args, force)))
+                let display = state.task_display_args(task_name, &args, force, false);
+                Ok(state.format_mise_command(&display))
             }
         });
     let fields = focus.active_fields(fields, &extra_args.value);
