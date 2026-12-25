@@ -136,6 +136,8 @@ lazymise stats                    # 查看全局与按项目维度的功能使�
 
 ### 面板 `[1]` Tasks
 
+在当前会话内，Tasks 的 `r` 重跑上次任务，Jobs 的 `r` 重跑选中的那次任务。参数被遮罩或无法判断是否敏感时，请在 Tasks 用 `A` 重新输入。
+
 | 快捷键 | 操作 |
 | --- | --- |
 | `Enter`, `b` | 后台运行任务并实时查看 ANSI 输出与右上角状态；interactive/raw 任务在前台 TTY 运行（分组头折叠/展开；存在必填参数时自动弹出表单） <!-- key:TaskRunBackground --> |
@@ -202,7 +204,7 @@ lazymise stats                    # 查看全局与按项目维度的功能使�
 | --- | --- |
 | `Enter` | 在主详情区查看选中作业的完整输出 <!-- key:JobInspect --> |
 | `K` | 仅当选中日志条目关联的作业仍在运行时，终止该作业的进程组 <!-- key:JobKillSelected --> |
-| `r` | 在后台重新运行选中命令 <!-- key:JobRerunSelected --> |
+| `r` | 重新运行选中命令 <!-- key:JobRerunSelected --> |
 | `y` | 复制精确 CLI 命令到剪贴板 <!-- key:JobCopyCommand --> |
 | `c` | 清空已完成的命令日志条目 <!-- key:JobClearFinished --> |
 | `i` | 切换显示内部只读/刷新类 `mise` 命令 <!-- key:ToggleInternalCommands --> |

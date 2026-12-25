@@ -136,6 +136,8 @@ Normal-mode keybindings and aliases are defined in a single typed registry ([`sr
 
 ### Panel `[1]` Tasks
 
+Within the current session, `r` in Tasks repeats the last task invocation. In Jobs it repeats the invocation for the selected job. When task arguments are masked or their sensitivity is unknown, use `A` in Tasks to enter them again.
+
 | Key | Action |
 | --- | --- |
 | `Enter`, `b` | Run task in background with live ANSI output & top-right status; interactive/raw tasks run in foreground TTY (or fold group; auto-opens args form if required) <!-- key:TaskRunBackground --> |
@@ -202,7 +204,7 @@ Normal-mode keybindings and aliases are defined in a single typed registry ([`sr
 | --- | --- |
 | `Enter` | Inspect selected job output in main pane <!-- key:JobInspect --> |
 | `K` | Terminate the process group of the job linked to the selected log entry if it is running. No fallback to another job <!-- key:JobKillSelected --> |
-| `r` | Re-run selected command in background <!-- key:JobRerunSelected --> |
+| `r` | Re-run the selected command <!-- key:JobRerunSelected --> |
 | `y` | Copy exact CLI command to clipboard <!-- key:JobCopyCommand --> |
 | `c` | Clear completed entries from Command Log <!-- key:JobClearFinished --> |
 | `i` | Toggle showing internal read/refresh `mise` commands <!-- key:ToggleInternalCommands --> |
