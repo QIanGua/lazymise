@@ -2485,7 +2485,9 @@ fn task_rerun_distinguishes_failed_env_from_pending_env() {
         app.handle_event(key(KeyCode::Char(panel)));
         app.state.list_states.jobs.select(Some(0));
         let generation = app.state.generation;
-        app.state.domain_states.mark_loading(Domain::Env, generation);
+        app.state
+            .domain_states
+            .mark_loading(Domain::Env, generation);
         app.handle_event(key(KeyCode::Char('r')));
         assert!(render_frame(&mut app, 160, 40).contains("press r again"));
         assert_eq!(app.state.jobs.len(), 1);
