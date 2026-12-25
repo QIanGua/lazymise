@@ -80,6 +80,7 @@ case " $* " in
     *" -E partial config ls "*) printf '[]\n' ;;
     *" -E partial env --paths "*) exit 0 ;;
     *" -E partial env "*) printf '{}\n' ;;
+    *" tasks info replay --json "*) echo '{"name":"replay"}' ;;
     *" run replay -- --password "*) exit 0 ;;
     *" run replay "*|*" run --force replay "*)
         { pwd -P; printf '%s\n' "$@"; } >> calls
@@ -2264,6 +2265,170 @@ fn review_failed_subqueries_and_explicit_audit() {
     let registry = render_frame(&mut app, 160, 40);
     assert!(registry.contains("Registry failed"));
     assert!(!registry.contains("No registry tools matched"));
+}
+
+#[test]
+fn task_rerun_restores_template_and_redraws_before_confirmation() {
+    if run_isolated() {
+        return;
+    }
+    for background in [true, false] {
+        let (mut app, rx) = make_offline_app(Panel::Tasks);
+        seed_full_workspace(&mut app);
+        app.state.tasks = vec![MiseTask {
+            name: "new".into(),
+            global: true,
+            ..Default::default()
+        }];
+        app.state.collapsed_groups.clear();
+        app.state.rebuild_task_rows();
+        app.state.list_states.tasks.select(Some(1));
+        send_str(&mut app, "fmy-app");
+        if !background {
+            app.handle_event(ctrl('b'));
+        }
+        app.handle_event(key(KeyCode::Enter));
+        assert!(render_frame(&mut app, 320, 40).contains("Exact command to execute"));
+        app.handle_event(key(KeyCode::Char('y')));
+        if background {
+            assert_run(
+                &app,
+                &rx,
+                "new",
+                &["run", "--force", "new", "--", "rust-cli", "my-app"],
+            );
+        } else {
+            let request = app.state.take_foreground_request().unwrap();
+            app.record_foreground_result(&request, 1, 1, false);
+        }
+        for panel in ['1', '5'] {
+            app.handle_event(key(KeyCode::Char(panel)));
+            app.state.list_states.jobs.select(Some(0));
+            app.state.toasts.clear();
+            app.state.dirty = false;
+            app.handle_event(key(KeyCode::Char('r')));
+            assert!(app.state.dirty);
+            assert!(matches!(
+                &app.state.overlay,
+                Overlay::TemplateScaffold {
+                    project_name, validation: Ok(path), background: mode, force: true, ..
+                } if project_name.value == "my-app" && *mode == background
+                    && path == &app.state.workdir.join("my-app")
+            ));
+            assert!(render_frame(&mut app, 320, 40).contains("run --force new -- rust-cli my-app"));
+            app.handle_event(key(KeyCode::Enter));
+            assert!(matches!(
+                &app.state.overlay,
+                Overlay::Confirm { command_preview, .. }
+                    if command_preview.ends_with("run --force new -- rust-cli my-app")
+            ));
+            assert_eq!(app.state.jobs.len(), 1);
+            assert!(app.state.pending_foreground().is_none());
+            app.handle_event(key(KeyCode::Esc));
+        }
+    }
+}
+
+#[test]
+fn task_rerun_waits_for_fresh_details_before_repeating_failed_run() {
+    if run_isolated() {
+        return;
+    }
+    let (mut app, rx) = make_offline_app(Panel::Tasks);
+    let load_workspace = |app: &mut App| {
+        let generation = app.state.generation;
+        app.state
+            .domain_states
+            .finish(Domain::Env, None, generation, None);
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation,
+            domain: Domain::Tasks,
+            payload: MisePayload::Tasks(vec![MiseTask {
+                name: "replay".into(),
+                ..Default::default()
+            }]),
+            log_entry: None,
+        }));
+    };
+    let load_details = |app: &mut App| {
+        assert!(
+            app.state
+                .domain_states
+                .get_target(Domain::TaskInfo, Some("replay"))
+                .is_loading()
+        );
+        loop {
+            let event = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            if matches!(&event, AppEvent::MiseData(ev) if ev.domain == Domain::TaskInfo) {
+                app.handle_event(event);
+                break;
+            }
+        }
+        assert!(app.state.task_info_cache.contains_key("replay"));
+    };
+    load_workspace(&mut app);
+    app.state.list_states.tasks.select(Some(1));
+    send_str(&mut app, "A--ignored");
+    load_details(&mut app);
+    app.handle_event(key(KeyCode::Enter));
+    let expected = ["run", "replay", "--", "--ignored"];
+    assert_run_with_status(&app, &rx, "replay", &expected, 101);
+    for panel in ['1', '5'] {
+        app.handle_event(key(KeyCode::Char(panel)));
+        app.state.list_states.jobs.select(Some(0));
+        let jobs = app.state.jobs.len();
+        app.handle_event(key(KeyCode::Char('R')));
+        load_workspace(&mut app);
+        app.handle_event(key(KeyCode::Char('r')));
+        assert!(render_frame(&mut app, 160, 40).contains("press r again"));
+        assert_eq!(app.state.jobs.len(), jobs);
+        load_details(&mut app);
+        assert_eq!(app.state.jobs.len(), jobs);
+        assert!(app.state.pending_foreground().is_none());
+        app.handle_event(key(KeyCode::Char('r')));
+        assert_run_with_status(&app, &rx, "replay", &expected, 101);
+        app.state.env_vm.redacted_keys.insert("IGNORED".into());
+        app.handle_event(key(KeyCode::Char('r')));
+        assert!(render_frame(&mut app, 160, 40).contains("Re-enter task arguments"));
+        assert_eq!(app.state.jobs.len(), jobs + 1);
+        assert!(app.state.pending_foreground().is_none());
+    }
+}
+
+#[test]
+fn task_rerun_redraws_required_form_with_original_foreground_and_force() {
+    if run_isolated() {
+        return;
+    }
+    let (mut app, _rx) = make_offline_app(Panel::Tasks);
+    seed_full_workspace(&mut app);
+    let mut task = app.state.current_task("deploy").unwrap().clone();
+    let required = task.usage_spec.take();
+    task.usage.clear();
+    task.interactive = true;
+    app.state.tasks = vec![task];
+    app.state.rebuild_task_rows();
+    app.state.list_states.tasks.select(Some(1));
+    app.handle_event(key(KeyCode::Char('f')));
+    let request = app.state.take_foreground_request().unwrap();
+    app.record_foreground_result(&request, 0, 1, false);
+    app.state.tasks[0].usage_spec = required;
+    app.handle_event(key(KeyCode::Char('5')));
+    app.state.list_states.jobs.select(Some(0));
+    app.state.toasts.clear();
+    app.state.dirty = false;
+    app.handle_event(key(KeyCode::Char('r')));
+    assert!(app.state.dirty);
+    assert!(matches!(
+        app.state.overlay,
+        Overlay::TaskArgsForm {
+            background: false,
+            force: true,
+            ..
+        }
+    ));
+    assert!(render_frame(&mut app, 160, 40).contains("Run Task `deploy`"));
+    assert!(app.state.pending_foreground().is_none());
 }
 
 #[test]

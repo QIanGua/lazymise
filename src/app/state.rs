@@ -1305,9 +1305,12 @@ impl AppState {
     }
 
     pub fn argument_metadata_ready(&self, name: &str) -> bool {
+        self.env_ready() && self.task_argument_definition_ready(name)
+    }
+
+    pub(super) fn task_argument_definition_ready(&self, name: &str) -> bool {
         let definition = self.domain_states.get_target(Domain::TaskInfo, Some(name));
-        self.env_ready()
-            && !definition.is_loading()
+        !definition.is_loading()
             && definition.error().is_none()
             && self.current_task(name).is_some_and(|task| {
                 task.usage_spec.is_some() || self.task_info_cache.contains_key(name)
@@ -1327,7 +1330,7 @@ impl AppState {
         force: bool,
     ) -> TaskReplay {
         TaskReplay {
-            args: (!self.sensitive_task_args(name, args)).then(|| args.to_vec()),
+            args: self.task_args_visible(name, args).then(|| args.to_vec()),
             profile: self.profile.clone(),
             background,
             force,
@@ -1431,19 +1434,26 @@ impl AppState {
             .is_ok_and(|args| !args.is_empty() && !self.known_sensitive_args(name, &args))
     }
 
-    pub fn task_display_args(&self, name: &str, args: &[String], force: bool) -> Vec<String> {
+    pub(super) fn task_args_visible(&self, name: &str, args: &[String]) -> bool {
         let scaffold = name == "new"
             && self.env_ready()
             && self.templates_ready()
-            && !self.known_sensitive_args(name, args)
             && matches!(args, [template, _] if self.templates.iter().any(|t| &t.name == template))
             && self
                 .current_task(name)
                 .is_some_and(|task| crate::app::reducer::should_open_template_scaffold(self, task));
-        let safe = if !scaffold && self.sensitive_task_args(name, args) {
-            vec!["••••••••".into()]
+        if scaffold {
+            !self.known_sensitive_args(name, args)
         } else {
+            !self.sensitive_task_args(name, args)
+        }
+    }
+
+    pub fn task_display_args(&self, name: &str, args: &[String], force: bool) -> Vec<String> {
+        let safe = if self.task_args_visible(name, args) {
             args.to_vec()
+        } else {
+            vec!["••••••••".into()]
         };
         crate::runner::BackgroundRunner::task_args(name.into(), safe, force)
     }

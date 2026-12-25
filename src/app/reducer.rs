@@ -831,7 +831,15 @@ pub fn apply_action(
         | Action::TaskRunWithArgs
         | Action::TaskRunForce => {
             if let Some(task) = state.selected_task().cloned() {
-                start_task(state, loader, runner, &task, action);
+                start_task(
+                    state,
+                    loader,
+                    runner,
+                    &task,
+                    action != Action::TaskRunForeground,
+                    action == Action::TaskRunForce,
+                    action == Action::TaskRunWithArgs,
+                );
             } else if matches!(
                 action,
                 Action::TaskRunForeground | Action::TaskRunBackground
@@ -2705,6 +2713,7 @@ pub fn open_template_scaffold(
         force,
         return_to_generate: initial_template.is_some(),
     };
+    state.dirty = true;
 }
 
 /// Validate a project directory name for `mise run new -- <template> <name>`.
@@ -2799,6 +2808,7 @@ fn open_task_args_form(
         recent_args,
         focus,
     };
+    state.dirty = true;
 }
 
 fn build_arg_fields(spec: &crate::mise::schema::TaskUsageSpec) -> Vec<ArgField> {
@@ -3057,7 +3067,7 @@ fn rerun_task(
     }) = replay
     else {
         // Watches still use the normal task entry point.
-        start_task(state, loader, runner, &task, Action::TaskRunBackground);
+        start_task(state, loader, runner, &task, true, false, false);
         return;
     };
     if profile != state.profile {
@@ -3067,10 +3077,28 @@ fn rerun_task(
         );
         return;
     }
-    let Some(args) = args.filter(|args| !state.sensitive_task_args(&name, args)) else {
+    let Some(args) = args else {
         state.push_toast(ToastLevel::Warning, "Re-enter task arguments in Tasks (A).");
         return;
     };
+    if args.is_empty() {
+        start_task(state, loader, runner, &task, background, force, false);
+        return;
+    }
+    if !state.task_args_visible(&name, &args) {
+        if state.argument_metadata_ready(&name) {
+            state.push_toast(ToastLevel::Warning, "Re-enter task arguments in Tasks (A).");
+        } else {
+            if !state.task_argument_definition_ready(&name) {
+                request_target(state, loader, Domain::TaskInfo, &name);
+            }
+            state.push_toast(
+                ToastLevel::Info,
+                "Wait for task and Env data, then press r again.",
+            );
+        }
+        return;
+    }
     if scaffold || should_open_template_scaffold(state, &task) {
         if let [template, name] = args.as_slice() {
             open_template_scaffold(state, Some(template), background, force);
@@ -3090,17 +3118,6 @@ fn rerun_task(
         }
         return;
     }
-    let info = state.task_info_cache.get(&name).unwrap_or(&task);
-    if state.task_definition_unresolved(&task)
-        || (args.is_empty()
-            && info
-                .usage_spec
-                .as_ref()
-                .is_some_and(|u| u.has_required_inputs()))
-    {
-        open_task_args_form(state, &info.clone(), background, force, loader);
-        return;
-    }
     launch_task_execution(state, runner, name, args, background, force);
 }
 
@@ -3109,16 +3126,15 @@ fn start_task(
     loader: &MiseLoader,
     runner: &BackgroundRunner,
     task: &MiseTask,
-    action: Action,
+    background: bool,
+    force: bool,
+    with_args: bool,
 ) {
-    let background = action != Action::TaskRunForeground;
-    let force = action == Action::TaskRunForce;
-    let cached = state.task_info_cache.get(&task.name);
-    let info = cached.unwrap_or(task);
+    let info = state.task_info_cache.get(&task.name).unwrap_or(task);
     if should_open_template_scaffold(state, task) {
         open_template_scaffold(state, None, background, force);
     } else if state.task_definition_unresolved(task)
-        || action == Action::TaskRunWithArgs
+        || with_args
         || info
             .usage_spec
             .as_ref()
