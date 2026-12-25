@@ -1934,6 +1934,17 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent, loader: &MiseLo
             mut task,
         } => {
             let listed = state.tasks.iter().find(|t| t.name == task_name);
+            // tasks info can omit the scope reported by tasks ls. Only inherit
+            // it for an exact source match, never for conflicting declarations.
+            if task.global_omitted
+                && let Some(listed) = listed
+                && task.name == listed.name
+                && !task.source.is_empty()
+                && task.source == listed.source
+                && task.file == listed.file
+            {
+                task.global = listed.global;
+            }
             if task.name != task_name
                 || (listed.is_none() && !state.is_domain_loading(Domain::Tasks))
                 || listed.is_some_and(|t| !compatible_task(t, &task))

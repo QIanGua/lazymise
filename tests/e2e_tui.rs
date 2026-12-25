@@ -81,6 +81,7 @@ case " $* " in
     *" -E partial env --paths "*) exit 0 ;;
     *" -E partial env "*) printf '{}\n' ;;
     *" tasks info replay --json "*) echo '{"name":"replay"}' ;;
+    *" tasks info new --json "*) echo '{"name":"new","source":"global.toml"}' ;;
     *" run replay -- --password "*) exit 0 ;;
     *" run replay "*|*" run --force replay "*)
         { pwd -P; printf '%s\n' "$@"; } >> calls
@@ -2424,14 +2425,23 @@ fn task_rerun_protects_plain_new_invocations_when_templates_appear() {
             let task = MiseTask {
                 name: "new".into(),
                 global: true,
+                source: "global.toml".into(),
                 ..Default::default()
             };
-            app.state.task_info_cache.insert("new".into(), task.clone());
             app.state.tasks = vec![task];
             app.state.collapsed_groups.clear();
             app.state.rebuild_task_rows();
             app.state.list_states.tasks.select(Some(1));
             app.handle_event(key(KeyCode::Char('A')));
+            // mise tasks info may omit the scope supplied by tasks ls.
+            loop {
+                let event = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                if matches!(&event, AppEvent::MiseData(ev) if ev.domain == Domain::TaskInfo) {
+                    app.handle_event(event);
+                    break;
+                }
+            }
+            assert!(matches!(app.state.overlay, Overlay::TaskArgsForm { .. }));
             send_str(&mut app, &args.join(" "));
             if !background {
                 app.handle_event(ctrl('b'));

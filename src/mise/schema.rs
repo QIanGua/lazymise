@@ -134,6 +134,9 @@ pub struct MiseTask {
     pub dir: Option<String>,
     pub hide: bool,
     pub global: bool,
+    /// Set only by the task detail loader. An explicit false is a local task.
+    #[serde(skip)]
+    pub global_omitted: bool,
     pub raw: bool,
     pub interactive: bool,
     pub sources: Vec<String>,

@@ -136,7 +136,11 @@ Normal-mode keybindings and aliases are defined in a single typed registry ([`sr
 
 ### Panel `[1]` Tasks
 
-Within the current session, `r` reruns the last task in Tasks or the selected job in Jobs. Ordinary tasks reuse their original arguments. For template tasks, `r` opens a fresh template form. Choose a template, enter a project name and confirm. If templates are still loading, wait and press `r` again. If the arguments were masked or templates are no longer available for a previous template run, use `A` in Tasks to enter the arguments again.
+In Tasks, `r` repeats the last task run in this session. In Jobs, it repeats the selected run. Ordinary tasks reuse their arguments and `--force` setting. They keep the original execution mode unless the task now requires a foreground TTY. Switching `MISE_ENV` profiles disables replay of earlier task runs.
+
+- If any argument was masked or is now sensitive, `r` stops before launching the task. Select the task in Tasks and press `A` to re-enter the arguments.
+- If the global `new` task now uses templates, choose a template, enter a project name and confirm, even if the original run used plain arguments. If no templates remain after a template run, use `A` in Tasks.
+- If prompted to wait for task, Env or template data, press `r` again after loading finishes. If Env fails to load, press `R` to reload or use `A` in Tasks.
 
 | Key | Action |
 | --- | --- |

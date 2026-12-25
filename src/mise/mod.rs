@@ -192,11 +192,16 @@ impl MiseClient {
     }
 
     pub fn task_info_with_output(&self, task_name: &str) -> Result<(MiseTask, MiseExecOutput)> {
-        self.run_json(
+        let (json, out) = self.run_json::<serde_json::Value>(
             &["tasks", "info", task_name, "--json"],
             HOT_TIMEOUT,
             "mise tasks info --json",
-        )
+        )?;
+        let global_omitted = json.get("global").is_none();
+        let mut task: MiseTask = serde_json::from_value(json)
+            .with_context(|| out.failure("failed to parse `mise tasks info --json`"))?;
+        task.global_omitted = global_omitted;
+        Ok((task, out))
     }
 
     pub fn task_info(&self, task_name: &str) -> Result<MiseTask> {
