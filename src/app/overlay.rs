@@ -724,7 +724,6 @@ pub fn handle_overlay_key(
                                 args,
                                 background,
                                 force,
-                                false,
                             );
                             keep_open = false;
                         }

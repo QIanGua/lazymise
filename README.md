@@ -136,7 +136,7 @@ Normal-mode keybindings and aliases are defined in a single typed registry ([`sr
 
 ### Panel `[1]` Tasks
 
-Within the current session, `r` in Tasks repeats the last task invocation. In Jobs it repeats the invocation for the selected job. When task arguments are masked or their sensitivity is unknown, use `A` in Tasks to enter them again.
+Within the current session, `r` reruns the last task in Tasks or the selected job in Jobs. Ordinary tasks reuse their original arguments. For template tasks, `r` opens a fresh template form. Choose a template, enter a project name and confirm. If templates are still loading, wait and press `r` again. If the arguments were masked or templates are no longer available for a previous template run, use `A` in Tasks to enter the arguments again.
 
 | Key | Action |
 | --- | --- |

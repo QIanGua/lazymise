@@ -685,7 +685,6 @@ pub enum ForegroundRequest {
         name: String,
         args: Vec<String>,
         force: bool,
-        scaffold: bool,
     },
     WatchTask {
         name: String,
@@ -1329,16 +1328,15 @@ impl AppState {
         args: &[String],
         background: bool,
         force: bool,
-        scaffold: bool,
     ) -> TaskReplay {
+        let template = self
+            .current_task(name)
+            .is_some_and(|task| crate::app::reducer::should_open_template_scaffold(self, task));
         TaskReplay {
-            args: self
-                .task_args_visible(name, args, scaffold)
-                .then(|| args.to_vec()),
+            args: (!template && !self.sensitive_task_args(name, args)).then(|| args.to_vec()),
             profile: self.profile.clone(),
             background,
             force,
-            scaffold,
         }
     }
 
@@ -1436,31 +1434,19 @@ impl AppState {
             .is_ok_and(|args| !args.is_empty() && !self.known_sensitive_args(name, &args))
     }
 
-    pub(super) fn task_args_visible(&self, name: &str, args: &[String], scaffold: bool) -> bool {
-        if !scaffold {
-            return !self.sensitive_task_args(name, args);
-        }
-        name == "new"
+    pub fn task_display_args(&self, name: &str, args: &[String], force: bool) -> Vec<String> {
+        let scaffold = name == "new"
             && self.env_ready()
             && self.templates_ready()
+            && !self.known_sensitive_args(name, args)
             && matches!(args, [template, _] if self.templates.iter().any(|t| &t.name == template))
             && self
                 .current_task(name)
-                .is_some_and(|task| crate::app::reducer::should_open_template_scaffold(self, task))
-            && !self.known_sensitive_args(name, args)
-    }
-
-    pub fn task_display_args(
-        &self,
-        name: &str,
-        args: &[String],
-        force: bool,
-        scaffold: bool,
-    ) -> Vec<String> {
-        let safe = if self.task_args_visible(name, args, scaffold) {
-            args.to_vec()
-        } else {
+                .is_some_and(|task| crate::app::reducer::should_open_template_scaffold(self, task));
+        let safe = if !scaffold && self.sensitive_task_args(name, args) {
             vec!["••••••••".into()]
+        } else {
+            args.to_vec()
         };
         crate::runner::BackgroundRunner::task_args(name.into(), safe, force)
     }
@@ -1842,13 +1828,8 @@ impl AppState {
             JobStatus::Failed { code, duration_ms }
         };
         let (label, task_name, command_display) = match req {
-            ForegroundRequest::RunTask {
-                name,
-                args,
-                force,
-                scaffold,
-            } => {
-                let cmd = self.task_display_args(name, args, *force, *scaffold);
+            ForegroundRequest::RunTask { name, args, force } => {
+                let cmd = self.task_display_args(name, args, *force);
                 (
                     format!("task:{name}"),
                     Some(name.clone()),
@@ -1874,12 +1855,9 @@ impl AppState {
             ),
         };
         let task_replay = match req {
-            ForegroundRequest::RunTask {
-                name,
-                args,
-                force,
-                scaffold,
-            } => Some(self.task_replay(name, args, false, *force, *scaffold)),
+            ForegroundRequest::RunTask { name, args, force } => {
+                Some(self.task_replay(name, args, false, *force))
+            }
             _ => None,
         };
 

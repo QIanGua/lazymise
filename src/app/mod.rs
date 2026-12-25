@@ -1409,7 +1409,6 @@ mod tests {
                 profile: None,
                 background: false,
                 force: false,
-                scaffold: false,
             }),
         });
         app.handle_event(key(KeyCode::Char('r')));
@@ -2039,7 +2038,6 @@ mod tests {
                 name: "ship".into(),
                 args: vec![],
                 force: false,
-                scaffold: false,
             },
             0,
             15,

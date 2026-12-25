@@ -1744,7 +1744,6 @@ pub fn execute_confirmed(state: &mut AppState, action: ConfirmAction, runner: &B
                     vec![template, name],
                     background,
                     force,
-                    true,
                 ),
                 Err(reason) => state.push_toast(ToastLevel::Warning, reason),
             }
@@ -1761,7 +1760,6 @@ pub fn launch_task_execution(
     extra_args: Vec<String>,
     background: bool,
     force: bool,
-    scaffold: bool,
 ) {
     if state
         .current_task(&task_name)
@@ -1774,7 +1772,7 @@ pub fn launch_task_execution(
         return;
     }
     let background = background && !state.task_requires_tty(&task_name);
-    let replay = state.task_replay(&task_name, &extra_args, background, force, scaffold);
+    let replay = state.task_replay(&task_name, &extra_args, background, force);
     state.last_task = Some(LastTask {
         name: task_name.clone(),
         replay: Some(replay.clone()),
@@ -1786,13 +1784,12 @@ pub fn launch_task_execution(
             name: task_name,
             args: extra_args,
             force,
-            scaffold,
         });
         state.dirty = true;
         return;
     }
 
-    let cmd_args = state.task_display_args(&task_name, &extra_args, force, scaffold);
+    let cmd_args = state.task_display_args(&task_name, &extra_args, force);
     let cmd_display = state.format_mise_command(&cmd_args);
     let job_id = runner.spawn_mise_task(
         state.workdir.clone(),
@@ -2654,9 +2651,12 @@ fn toggle_current_task_group(state: &mut AppState) {
 }
 
 pub fn should_open_template_scaffold(state: &AppState, task: &MiseTask) -> bool {
+    template_candidate(state, task) && !state.task_definition_unresolved(task)
+}
+
+fn template_candidate(state: &AppState, task: &MiseTask) -> bool {
     task.global
         && task.name == "new"
-        && !state.task_definition_unresolved(task)
         && (!state.templates_ready() || !state.templates.is_empty())
         && task
             .usage_spec
@@ -3058,7 +3058,6 @@ fn rerun_task(
         profile,
         background,
         force,
-        scaffold,
     }) = replay
     else {
         // Watches still use the normal task entry point.
@@ -3072,11 +3071,20 @@ fn rerun_task(
         );
         return;
     }
+    if template_candidate(state, &task) {
+        if state.task_definition_unresolved(&task) {
+            request_target(state, loader, Domain::TaskInfo, &name);
+            state.push_toast(ToastLevel::Info, "Wait for task data, then press r again.");
+        } else {
+            open_template_scaffold(state, None, background, force);
+        }
+        return;
+    }
     let Some(args) = args else {
         state.push_toast(ToastLevel::Warning, "Re-enter task arguments in Tasks (A).");
         return;
     };
-    if !scaffold && args.is_empty() {
+    if args.is_empty() {
         start_plain_task(state, loader, runner, &task, background, force, false);
         return;
     }
@@ -3087,11 +3095,7 @@ fn rerun_task(
         );
         return;
     }
-    let needs_info = if scaffold {
-        state.task_definition_unresolved(&task)
-    } else {
-        !state.task_argument_definition_ready(&name)
-    };
+    let needs_info = !state.task_argument_definition_ready(&name);
     if needs_info || !state.env_ready() {
         if needs_info {
             request_target(state, loader, Domain::TaskInfo, &name);
@@ -3102,23 +3106,10 @@ fn rerun_task(
         );
         return;
     }
-    if !state.task_args_visible(&name, &args, scaffold) {
+    if state.sensitive_task_args(&name, &args) {
         state.push_toast(ToastLevel::Warning, "Re-enter task arguments in Tasks (A).");
-    } else if !scaffold {
-        launch_task_execution(state, runner, name, args, background, force, false);
-    } else if let [template, project] = args.as_slice() {
-        open_template_scaffold(state, Some(template), background, force);
-        if let Overlay::TemplateScaffold {
-            project_name,
-            validation,
-            return_to_generate,
-            ..
-        } = &mut state.overlay
-        {
-            *project_name = TextInput::new(project);
-            *validation = validate_scaffold_project_name(&state.workdir, project);
-            *return_to_generate = false;
-        }
+    } else {
+        launch_task_execution(state, runner, name, args, background, force);
     }
 }
 
@@ -3173,7 +3164,6 @@ fn start_plain_task(
             Vec::new(),
             background,
             force,
-            false,
         );
     }
 }

@@ -45,7 +45,6 @@ pub struct TaskReplay {
     pub profile: crate::action::ProfileSpec,
     pub background: bool,
     pub force: bool,
-    pub scaffold: bool,
 }
 
 /// Full execution record for a job (tasks or CLI mutations).
