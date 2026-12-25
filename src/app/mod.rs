@@ -566,6 +566,7 @@ mod tests {
                 id: JobId(1),
                 label: "task:dev".into(),
                 task_name: Some("dev".into()),
+                task_replay: None,
                 command_display: "mise run dev".into(),
                 pid: None,
                 started_at: Instant::now(),
@@ -775,6 +776,7 @@ mod tests {
                 id: JobId(9),
                 label: "task:test".into(),
                 task_name: Some("test".into()),
+                task_replay: None,
                 command_display: "mise run test".into(),
                 pid: None,
                 started_at: Instant::now(),
@@ -1400,7 +1402,15 @@ mod tests {
                 message: "unavailable".into(),
             },
         }));
-        app.state.last_task = Some("ship".into());
+        app.state.last_task = Some(super::state::LastTask {
+            name: "ship".into(),
+            replay: Some(crate::events::TaskReplay {
+                args: Some(Vec::new()),
+                profile: None,
+                background: false,
+                force: false,
+            }),
+        });
         app.handle_event(key(KeyCode::Char('r')));
         assert!(matches!(app.state.overlay, Overlay::TaskArgsForm { .. }));
         assert!(app.state.jobs.is_empty() && app.state.pending_foreground().is_none());

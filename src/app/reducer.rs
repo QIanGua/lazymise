@@ -9,12 +9,12 @@ use crate::action::{
 use crate::app::keymap::{KeyContext, context_menu_items, help_entries, palette_items};
 use crate::app::state::{
     AppState, ArgField, ArgFieldKind, ArgsFocus, ConfirmAction, DomainLoadState, EnvFormFocus,
-    EnvFormMode, FORCE_QUIT_WINDOW, ForegroundRequest, Overlay, QuitGuard, RegistryStep,
+    EnvFormMode, FORCE_QUIT_WINDOW, ForegroundRequest, LastTask, Overlay, QuitGuard, RegistryStep,
     SECRET_REVEAL_TTL, StatsScope, TargetFilePolicy, TextInput,
 };
 use crate::events::{
     CommandSource, JobId, JobOutputLine, JobRecord, JobStatus, MiseDataEvent, MisePayload,
-    RunnerEvent,
+    RunnerEvent, TaskReplay,
 };
 use crate::mise::loader::MiseLoader;
 use crate::mise::schema::MiseTask;
@@ -142,7 +142,10 @@ pub(super) fn retain_task_links(state: &mut AppState, keep: impl Fn(&MiseTask) -
         .iter()
         .filter(|task| {
             state.latest_task_job.contains_key(&task.name)
-                || state.last_task.as_ref() == Some(&task.name)
+                || state
+                    .last_task
+                    .as_ref()
+                    .is_some_and(|last| last.name == task.name)
         })
         .filter(|task| keep(task))
         .map(|task| task.name.as_str())
@@ -152,8 +155,8 @@ pub(super) fn retain_task_links(state: &mut AppState, keep: impl Fn(&MiseTask) -
         .retain(|name, _| retained.contains(name.as_str()));
     if state
         .last_task
-        .as_deref()
-        .is_some_and(|name| !retained.contains(name))
+        .as_ref()
+        .is_some_and(|last| !retained.contains(last.name.as_str()))
     {
         state.last_task = None;
     }
@@ -164,6 +167,7 @@ pub(super) fn retain_task_links(state: &mut AppState, keep: impl Fn(&MiseTask) -
             .is_some_and(|name| !retained.contains(name))
         {
             job.task_name = None;
+            job.task_replay = None;
         }
     }
 }
@@ -814,8 +818,8 @@ pub fn apply_action(
             trigger_hot_reload(state, loader, true);
         }
         Action::RerunLastTask => {
-            if let Some(name) = state.last_task.clone() {
-                rerun_task(state, loader, runner, name);
+            if let Some(last) = state.last_task.clone() {
+                rerun_task(state, loader, runner, last.name, last.replay);
             } else {
                 state.push_toast(ToastLevel::Warning, "No previous task to re-run");
             }
@@ -849,7 +853,10 @@ pub fn apply_action(
                         "`watchexec` not found on PATH (required by `mise watch`). Install via `mise use -g watchexec`.",
                     );
                 } else {
-                    state.last_task = Some(task.name.clone());
+                    state.last_task = Some(LastTask {
+                        name: task.name.clone(),
+                        replay: None,
+                    });
                     let job_id = spawn_user_mise_job(
                         state,
                         runner,
@@ -1525,6 +1532,10 @@ pub fn apply_action(
                 state.push_toast(ToastLevel::Warning, "Cannot re-run this log entry");
                 return;
             };
+            if let (Some(name), Some(replay)) = (&record.task_name, &record.task_replay) {
+                rerun_task(state, loader, runner, name.clone(), Some(replay.clone()));
+                return;
+            }
             let args = split_shell_words(&entry.command).ok().and_then(|words| {
                 let (program, args) = words.split_first()?;
                 let args = match args {
@@ -1546,7 +1557,7 @@ pub fn apply_action(
                 return;
             };
             if let Some(name) = record.task_name.clone() {
-                rerun_task(state, loader, runner, name);
+                rerun_task(state, loader, runner, name, None);
                 return;
             }
             if matches!(args[0].as_str(), "run" | "watch") {
@@ -1760,10 +1771,15 @@ pub fn launch_task_execution(
         );
         return;
     }
-    state.last_task = Some(task_name.clone());
+    let background = background && !state.task_requires_tty(&task_name);
+    let replay = state.task_replay(&task_name, &extra_args, background, force);
+    state.last_task = Some(LastTask {
+        name: task_name.clone(),
+        replay: Some(replay.clone()),
+    });
     state.stats.record_mise_feature("run");
     state.stats.record_task(&task_name);
-    if !background || state.task_requires_tty(&task_name) {
+    if !background {
         state.request_foreground(ForegroundRequest::RunTask {
             name: task_name,
             args: extra_args,
@@ -1787,6 +1803,7 @@ pub fn launch_task_execution(
         id: job_id,
         label: format!("task:{task_name}"),
         task_name: Some(task_name.clone()),
+        task_replay: Some(replay),
         command_display: cmd_display.clone(),
         pid: None,
         started_at: Instant::now(),
@@ -1917,6 +1934,17 @@ pub fn apply_mise_event(state: &mut AppState, ev: MiseDataEvent, loader: &MiseLo
             mut task,
         } => {
             let listed = state.tasks.iter().find(|t| t.name == task_name);
+            // tasks info can omit the scope reported by tasks ls. Only inherit
+            // it for an exact source match, never for conflicting declarations.
+            if task.global_omitted
+                && let Some(listed) = listed
+                && task.name == listed.name
+                && !task.source.is_empty()
+                && task.source == listed.source
+                && task.file == listed.file
+            {
+                task.global = listed.global;
+            }
             if task.name != task_name
                 || (listed.is_none() && !state.is_domain_loading(Domain::Tasks))
                 || listed.is_some_and(|t| !compatible_task(t, &task))
@@ -2634,9 +2662,12 @@ fn toggle_current_task_group(state: &mut AppState) {
 }
 
 pub fn should_open_template_scaffold(state: &AppState, task: &MiseTask) -> bool {
+    template_candidate(state, task) && !state.task_definition_unresolved(task)
+}
+
+fn template_candidate(state: &AppState, task: &MiseTask) -> bool {
     task.global
         && task.name == "new"
-        && !state.task_definition_unresolved(task)
         && (!state.templates_ready() || !state.templates.is_empty())
         && task
             .usage_spec
@@ -2688,6 +2719,7 @@ pub fn open_template_scaffold(
         force,
         return_to_generate: initial_template.is_some(),
     };
+    state.dirty = true;
 }
 
 /// Validate a project directory name for `mise run new -- <template> <name>`.
@@ -2782,6 +2814,7 @@ fn open_task_args_form(
         recent_args,
         focus,
     };
+    state.dirty = true;
 }
 
 fn build_arg_fields(spec: &crate::mise::schema::TaskUsageSpec) -> Vec<ArgField> {
@@ -2957,6 +2990,7 @@ fn spawn_user_mise_job(
         id: job_id,
         label,
         task_name,
+        task_replay: None,
         command_display: cmd_display.clone(),
         pid: None,
         started_at: Instant::now(),
@@ -3019,12 +3053,79 @@ fn open_url(url: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn rerun_task(state: &mut AppState, loader: &MiseLoader, runner: &BackgroundRunner, name: String) {
+fn rerun_task(
+    state: &mut AppState,
+    loader: &MiseLoader,
+    runner: &BackgroundRunner,
+    name: String,
+    replay: Option<TaskReplay>,
+) {
+    if state.is_domain_loading(Domain::Tasks) {
+        state.push_toast(ToastLevel::Info, "Wait for task data, then press r again.");
+        return;
+    }
     let Some(task) = state.current_task(&name).cloned() else {
         state.push_toast(ToastLevel::Warning, "Task unavailable in this profile");
         return;
     };
-    start_task(state, loader, runner, &task, Action::TaskRunBackground);
+    let Some(TaskReplay {
+        args,
+        profile,
+        background,
+        force,
+    }) = replay
+    else {
+        // Watches still use the normal task entry point.
+        start_task(state, loader, runner, &task, Action::TaskRunBackground);
+        return;
+    };
+    if profile != state.profile {
+        state.push_toast(
+            ToastLevel::Warning,
+            "Cannot replay this task in a different profile. Re-enter task arguments in Tasks (A).",
+        );
+        return;
+    }
+    if template_candidate(state, &task) {
+        if state.task_definition_unresolved(&task) {
+            request_target(state, loader, Domain::TaskInfo, &name);
+            state.push_toast(ToastLevel::Info, "Wait for task data, then press r again.");
+        } else {
+            open_template_scaffold(state, None, background, force);
+        }
+        return;
+    }
+    let Some(args) = args else {
+        state.push_toast(ToastLevel::Warning, "Re-enter task arguments in Tasks (A).");
+        return;
+    };
+    if args.is_empty() {
+        start_plain_task(state, loader, runner, &task, background, force, false);
+        return;
+    }
+    if state.domain_error(Domain::Env).is_some() {
+        state.push_toast(
+            ToastLevel::Warning,
+            "Env failed. Reload (R) or re-enter arguments in Tasks (A).",
+        );
+        return;
+    }
+    let needs_info = !state.task_argument_definition_ready(&name);
+    if needs_info || !state.env_ready() {
+        if needs_info {
+            request_target(state, loader, Domain::TaskInfo, &name);
+        }
+        state.push_toast(
+            ToastLevel::Info,
+            "Wait for task and Env data, then press r again.",
+        );
+        return;
+    }
+    if state.sensitive_task_args(&name, &args) {
+        state.push_toast(ToastLevel::Warning, "Re-enter task arguments in Tasks (A).");
+    } else {
+        launch_task_execution(state, runner, name, args, background, force);
+    }
 }
 
 fn start_task(
@@ -3036,12 +3137,33 @@ fn start_task(
 ) {
     let background = action != Action::TaskRunForeground;
     let force = action == Action::TaskRunForce;
-    let cached = state.task_info_cache.get(&task.name);
-    let info = cached.unwrap_or(task);
     if should_open_template_scaffold(state, task) {
         open_template_scaffold(state, None, background, force);
-    } else if state.task_definition_unresolved(task)
-        || action == Action::TaskRunWithArgs
+    } else {
+        start_plain_task(
+            state,
+            loader,
+            runner,
+            task,
+            background,
+            force,
+            action == Action::TaskRunWithArgs,
+        );
+    }
+}
+
+fn start_plain_task(
+    state: &mut AppState,
+    loader: &MiseLoader,
+    runner: &BackgroundRunner,
+    task: &MiseTask,
+    background: bool,
+    force: bool,
+    with_args: bool,
+) {
+    let info = state.task_info_cache.get(&task.name).unwrap_or(task);
+    if state.task_definition_unresolved(task)
+        || with_args
         || info
             .usage_spec
             .as_ref()

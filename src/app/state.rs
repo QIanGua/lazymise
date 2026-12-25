@@ -8,7 +8,9 @@ use crate::action::{
     Action, ConfigSubView, Domain, EnvFilter, EnvSubView, FocusArea, LogPanelMode, Panel,
     ProfileSpec, ScreenMode, TaskSubView, ToastLevel, ToolScope, ToolSubView,
 };
-use crate::events::{CommandLogEntry, CommandSource, JobId, JobOutputLine, JobRecord, JobStatus};
+use crate::events::{
+    CommandLogEntry, CommandSource, JobId, JobOutputLine, JobRecord, JobStatus, TaskReplay,
+};
 use crate::mise::MiseClient;
 use crate::mise::schema::{MiseTask, RegistryEntry, TaskHistoryEntry};
 use crate::model::config::ConfigViewModel;
@@ -969,6 +971,12 @@ pub enum WakeupSchedule {
     Idle,
 }
 
+#[derive(Debug, Clone)]
+pub struct LastTask {
+    pub name: String,
+    pub replay: Option<TaskReplay>,
+}
+
 /// Central read/write state of lazymise 2.0.
 /// `ui::render` reads fields and mutates ONLY `list_states` and `detail_scroll.viewport_height/content_len`.
 pub struct AppState {
@@ -1010,7 +1018,7 @@ pub struct AppState {
     pub task_info_cache: HashMap<String, MiseTask>,
     pub task_deps_cache: HashMap<String, Vec<String>>,
     pub task_history_cache: HashMap<String, Vec<TaskHistoryEntry>>,
-    pub last_task: Option<String>,
+    pub last_task: Option<LastTask>,
 
     // Panel 2: Tools
     pub tools_vm: ToolViewModel,
@@ -1297,9 +1305,12 @@ impl AppState {
     }
 
     pub fn argument_metadata_ready(&self, name: &str) -> bool {
+        self.env_ready() && self.task_argument_definition_ready(name)
+    }
+
+    pub(super) fn task_argument_definition_ready(&self, name: &str) -> bool {
         let definition = self.domain_states.get_target(Domain::TaskInfo, Some(name));
-        self.env_ready()
-            && !definition.is_loading()
+        !definition.is_loading()
             && definition.error().is_none()
             && self.current_task(name).is_some_and(|task| {
                 task.usage_spec.is_some() || self.task_info_cache.contains_key(name)
@@ -1309,6 +1320,24 @@ impl AppState {
     pub fn sensitive_task_args(&self, name: &str, args: &[String]) -> bool {
         !args.is_empty()
             && (!self.argument_metadata_ready(name) || self.known_sensitive_args(name, args))
+    }
+
+    pub(crate) fn task_replay(
+        &self,
+        name: &str,
+        args: &[String],
+        background: bool,
+        force: bool,
+    ) -> TaskReplay {
+        let template = self
+            .current_task(name)
+            .is_some_and(|task| crate::app::reducer::should_open_template_scaffold(self, task));
+        TaskReplay {
+            args: (!template && !self.sensitive_task_args(name, args)).then(|| args.to_vec()),
+            profile: self.profile.clone(),
+            background,
+            force,
+        }
     }
 
     fn known_sensitive_args(&self, name: &str, args: &[String]) -> bool {
@@ -1825,12 +1854,19 @@ impl AppState {
                 self.format_mise_command_safe(args, false),
             ),
         };
+        let task_replay = match req {
+            ForegroundRequest::RunTask { name, args, force } => {
+                Some(self.task_replay(name, args, false, *force))
+            }
+            _ => None,
+        };
 
         let summary = format!("exit {code} ({:.2}s)", duration_ms as f64 / 1000.0);
         let record = JobRecord {
             id: job_id,
             label: label.clone(),
             task_name: task_name.clone(),
+            task_replay,
             command_display: command_display.clone(),
             pid: None,
             started_at: Instant::now(),

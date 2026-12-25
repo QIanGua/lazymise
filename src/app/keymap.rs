@@ -1765,7 +1765,7 @@ fn panel_items(state: &AppState, panel: Panel) -> Vec<MenuItem> {
             MenuItem {
                 key_hint: String::new(),
                 label: "Re-run selected command".into(),
-                description: "Spawn selected command again in background".into(),
+                description: "Repeat selected task invocation or confirm a command rerun".into(),
                 action: Action::JobRerunSelected,
                 command_preview: state
                     .selected_command_log_entry()

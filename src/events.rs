@@ -38,12 +38,22 @@ pub struct JobOutputLine {
     pub is_stderr: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct TaskReplay {
+    /// Present only when the original arguments could be retained safely.
+    pub args: Option<Vec<String>>,
+    pub profile: crate::action::ProfileSpec,
+    pub background: bool,
+    pub force: bool,
+}
+
 /// Full execution record for a job (tasks or CLI mutations).
 #[derive(Debug, Clone)]
 pub struct JobRecord {
     pub id: JobId,
     pub label: String,
     pub task_name: Option<String>,
+    pub task_replay: Option<TaskReplay>,
     pub command_display: String,
     pub pid: Option<u32>,
     pub started_at: Instant,
