@@ -2268,11 +2268,30 @@ fn review_failed_subqueries_and_explicit_audit() {
 }
 
 fn assert_template_rerun(app: &mut App, rust: WorkspaceTemplate, background: bool, force: bool) {
+    for panel in ['1', '5'] {
+        app.handle_event(key(KeyCode::Char(panel)));
+        app.state.list_states.jobs.select(Some(0));
+        send_str(app, "Rr");
+        assert!(app.state.is_domain_loading(Domain::Tasks));
+        assert!(app.state.is_domain_loading(Domain::Templates));
+        let frame = render_frame(app, 160, 40);
+        assert!(frame.contains("press r again"));
+        assert!(!frame.contains("Task unavailable"));
+        assert!(matches!(app.state.overlay, Overlay::None));
+        assert_eq!(app.state.jobs.len(), 1);
+        assert!(app.state.pending_foreground().is_none());
+    }
+
     let generation = app.state.generation;
-    app.state.task_info_cache.clear();
     app.state
         .domain_states
-        .mark_loading(Domain::Templates, generation);
+        .finish(Domain::Env, None, generation, None);
+    app.handle_event(AppEvent::MiseData(MiseDataEvent {
+        generation,
+        domain: Domain::Tasks,
+        payload: MisePayload::Tasks(app.state.tasks.clone()),
+        log_entry: None,
+    }));
     for panel in ['1', '5'] {
         app.handle_event(key(KeyCode::Char(panel)));
         app.state.list_states.jobs.select(Some(0));
@@ -2528,7 +2547,18 @@ fn task_rerun_waits_for_fresh_details_before_repeating_failed_run() {
         app.state.list_states.jobs.select(Some(0));
         let jobs = app.state.jobs.len();
         app.handle_event(key(KeyCode::Char('R')));
+        app.handle_event(AppEvent::MiseData(MiseDataEvent {
+            generation: app.state.generation,
+            domain: Domain::Templates,
+            payload: MisePayload::Templates(vec![]),
+            log_entry: None,
+        }));
+        app.handle_event(key(KeyCode::Char('r')));
+        assert!(render_frame(&mut app, 160, 40).contains("press r again"));
+        assert_eq!(app.state.jobs.len(), jobs);
+        assert!(app.state.pending_foreground().is_none());
         load_workspace(&mut app);
+        app.state.toasts.clear();
         app.handle_event(key(KeyCode::Char('r')));
         assert!(render_frame(&mut app, 160, 40).contains("press r again"));
         assert_eq!(app.state.jobs.len(), jobs);

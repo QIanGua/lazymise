@@ -3049,6 +3049,10 @@ fn rerun_task(
     name: String,
     replay: Option<TaskReplay>,
 ) {
+    if state.is_domain_loading(Domain::Tasks) {
+        state.push_toast(ToastLevel::Info, "Wait for task data, then press r again.");
+        return;
+    }
     let Some(task) = state.current_task(&name).cloned() else {
         state.push_toast(ToastLevel::Warning, "Task unavailable in this profile");
         return;
